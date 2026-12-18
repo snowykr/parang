@@ -53,7 +53,12 @@ export interface RepositoryHostBindingCliApi {
   ): Promise<LegacyRepositoryHostBindingV1> | LegacyRepositoryHostBindingV1;
 }
 
+import type { CiInspector } from "../control/protocol.js";
+import { collectPullRequestRollup } from "../github-user/gh-gateway-pr.js";
+import { inspectQueuedCheck } from "../github-user/queued-check-inspection.js";
+
 export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
+  readonly inspectCi?: CiInspector;
   /** Void adapters support new repositories only; production returns the durable policy. */
   add(repository: RepositoryConfig): Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
   addFromSlug?(
@@ -925,6 +930,27 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     },
     status(id?: string): unknown {
       return { repositories: options.repositories.repositoryStatus(id) };
+    },
+    async inspectCi(request) {
+      const { repository, pullRequestNumber, headSha } = request;
+      if (repository.host !== githubHost) throw new Error("GitHub inspection host mismatch");
+      const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+      const { gateway } = options;
+      return inspectQueuedCheck(
+        request,
+        async () => {
+          const observation = await collectPullRequestRollup(gateway.run, pr, headSha);
+          const latest = await gateway.getPullRequest(pr);
+          if (
+            latest.state !== "OPEN" ||
+            latest.headRefOid !== observation.head ||
+            latest.baseRefOid !== observation.base
+          )
+            throw new Error("Pull request changed during CI inspection");
+          return observation;
+        },
+        async (path) => parseJson((await gateway.run(["api", path, "--method", "GET"])).stdout),
+      );
     },
     retryReview,
   };

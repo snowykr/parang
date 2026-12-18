@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { CiReadOptions, ControlPlaneRuntime } from "../cli/daemon/lifecycle.js";
+import type { CiReadOptions, ControlPlaneRuntime, DaemonDiagnostic } from "../cli/daemon/lifecycle.js";
 import type { ReviewWorkerRuntime } from "../cli/daemon/review-worker.js";
 import { resolveGjcPreset } from "../config/gjc-preset.js";
 import { configuredGitHubHost, loadConfigFile } from "../config/load.js";
@@ -19,7 +19,12 @@ import {
 } from "../github-user/gh-gateway.js";
 import type { CoherentPullRequestObservation, PullRequestChecksObservation } from "../github-user/gh-gateway-pr.js";
 import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js";
-import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../github-user/pr-intent.js";
+import {
+  CoherentPullRequestObservationError,
+  createCoherentPullRequestDiagnostic,
+  createDescriptionObservationV1,
+  type DescriptionObservationV1,
+} from "../github-user/pr-intent.js";
 import { type MutationTarget, PublicationFailure, reconcilePublishedVerdict } from "../github-user/publisher.js";
 import { classifyGhError, isTransientGhError, RateLimitGate, rateLimitDeadline } from "../github-user/rate-limit.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
@@ -135,6 +140,34 @@ export const MAX_REVIEW_DEADLINE_MINUTES = Math.floor((2 ** 31 - 1) / 60_000);
  * 600-second command timeout while the worktree and custody are still held.
  */
 const TERMINAL_CLOSURE_PROBE_MS = 500;
+
+const diagnosticShaPrefix = /^[a-f0-9]{12}$/;
+const diagnosticCorrelationKey = /^[A-Za-z0-9:._-]{1,64}$/;
+const diagnosticReason = /^[a-z0-9_]{1,64}$/;
+
+function boundedDiagnosticLogFields(diagnostic: DaemonDiagnostic): Readonly<Record<string, unknown>> {
+  const fields: Record<string, unknown> = { component: diagnostic.component, error: diagnostic.error };
+  if (diagnostic.operation === "discovery" || diagnostic.operation === "refresh")
+    fields.operation = diagnostic.operation;
+  if (typeof diagnostic.repositoryId === "string" && diagnostic.repositoryId.length > 0)
+    fields.repositoryId = diagnostic.repositoryId.slice(0, 128);
+  if (
+    typeof diagnostic.pullRequestNumber === "number" &&
+    Number.isSafeInteger(diagnostic.pullRequestNumber) &&
+    diagnostic.pullRequestNumber > 0
+  )
+    fields.pullRequestNumber = diagnostic.pullRequestNumber;
+  if (diagnostic.phase === "initial_head" || diagnostic.phase === "reread") fields.phase = diagnostic.phase;
+  if (typeof diagnostic.reason === "string" && diagnosticReason.test(diagnostic.reason))
+    fields.reason = diagnostic.reason;
+  if (diagnostic.expectedHeadPrefix !== undefined && diagnosticShaPrefix.test(diagnostic.expectedHeadPrefix))
+    fields.expectedHeadPrefix = diagnostic.expectedHeadPrefix;
+  if (diagnostic.observedHeadPrefix !== undefined && diagnosticShaPrefix.test(diagnostic.observedHeadPrefix))
+    fields.observedHeadPrefix = diagnostic.observedHeadPrefix;
+  if (diagnostic.correlationKey !== undefined && diagnosticCorrelationKey.test(diagnostic.correlationKey))
+    fields.correlationKey = diagnostic.correlationKey;
+  return fields;
+}
 
 function boundedReviewCheckContext(checks: readonly PullRequestCheck[]) {
   const retained: JsonValue[] = [];
@@ -637,6 +670,30 @@ async function createProductionRoleRuntime(
       if (activeDashboardReads.get(key) === token) activeDashboardReads.delete(key);
     }
   };
+  const attachCoherentDiagnostic = (
+    error: CoherentPullRequestObservationError,
+    context: Readonly<{
+      pullRequestNumber: number;
+      expectedHeadSha: string;
+      observedHeadSha?: string;
+    }>,
+  ): void => {
+    const current = error.diagnostic;
+    error.diagnostic = createCoherentPullRequestDiagnostic({
+      reason: current.reason ?? error.kind,
+      phase: current.phase ?? (error.kind === "expected_head_mismatch" ? "initial_head" : "reread"),
+      pullRequestNumber: current.pullRequestNumber ?? context.pullRequestNumber,
+      ...(current.expectedHeadPrefix !== undefined
+        ? { expectedHeadPrefix: current.expectedHeadPrefix }
+        : { expectedHeadSha: context.expectedHeadSha }),
+      ...(current.observedHeadPrefix !== undefined
+        ? { observedHeadPrefix: current.observedHeadPrefix }
+        : context.observedHeadSha === undefined
+          ? {}
+          : { observedHeadSha: context.observedHeadSha }),
+      ...(current.correlationKey === undefined ? {} : { correlationKey: current.correlationKey }),
+    });
+  };
   const observeCoherentPullRequest = async (
     caller: DashboardHeadCaller,
     readGateway: GhGateway,
@@ -723,19 +780,20 @@ async function createProductionRoleRuntime(
           const mergeabilityObservedAt = new Date().toISOString();
           if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase())
             throw new CoherentPullRequestObservationError("head_drift");
-          if (
-            after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
-            after.state !== before.state ||
-            after.isDraft !== before.isDraft ||
-            after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase() ||
-            typeof after.title !== "string" ||
-            typeof after.body !== "string"
-          ) {
-            throw new Error("Pull request changed while observing CI");
+          if (after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase())
+            throw new CoherentPullRequestObservationError("base_drift");
+          if (after.state !== before.state || after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase())
+            throw new CoherentPullRequestObservationError("state_drift");
+          if (after.isDraft !== before.isDraft) throw new CoherentPullRequestObservationError("draft_drift");
+          let confirmedDescription: DescriptionObservationV1 | undefined;
+          try {
+            if (typeof after.title === "string" && typeof after.body === "string")
+              confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
+          } catch {
+            // A description that no longer projects changed too.
           }
-          const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
-          if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
-            throw new Error("Pull request description changed while observing CI");
+          if (confirmedDescription?.observedDescriptionDigest !== description.observedDescriptionDigest)
+            throw new CoherentPullRequestObservationError("description_drift", after.baseRefOid);
           return {
             pullRequest: after,
             checks,
@@ -753,6 +811,12 @@ async function createProductionRoleRuntime(
         deferHeadEffect ?? deferEffect,
       );
     } catch (error) {
+      if (error instanceof CoherentPullRequestObservationError)
+        attachCoherentDiagnostic(error, {
+          pullRequestNumber,
+          expectedHeadSha,
+          ...(observedHead === undefined ? {} : { observedHeadSha: observedHead }),
+        });
       const fence = () => {
         if (managementCurrent)
           writeWhileManagementCurrent(repository.id, managementCurrent, () =>
@@ -1904,6 +1968,19 @@ async function createProductionRoleRuntime(
             writeWhileManagementCurrent(repository.id, managementCurrent, () =>
               settleChangedDuringRead(entry.displayAuthority, lifetimeMs, error),
             );
+            // A pending head already superseded by a newer listing is an isolated stale
+            // candidate, not a failed read; only a drift observed across a coherent read
+            // carries a diagnosis.
+            const superseded =
+              error.kind === "expected_head_mismatch" &&
+              options.repositories
+                .listOpenReviewRequests(repository.id)
+                .some(
+                  (request) =>
+                    request.pullRequestNumber === entry.pullRequestNumber &&
+                    request.headSha.toLowerCase() !== entry.headSha.toLowerCase(),
+                );
+            if (!superseded) read.reportCoherentDiagnostic?.(repository.id, error);
             output.set(key, undefined);
             continue;
           }
@@ -2001,6 +2078,7 @@ async function createProductionRoleRuntime(
     allowDraft = false,
     {
       readGateway = gateway,
+      reportCoherentDiagnostic,
       reuseNegativeCheckDiagnostics = false,
       waitingMergeabilityLifetimeMs: lifetimeMs,
       readOnly = false,
@@ -2022,6 +2100,8 @@ async function createProductionRoleRuntime(
     // The base the latest read of the pull request saw, for a read that fails after it.
     let readBase: string | undefined;
     let bracketAuthority: ReturnType<typeof captureQueuedCiRefreshAuthority>;
+    let useBracket = false;
+    let observedHead: string | undefined;
     try {
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
@@ -2032,7 +2112,7 @@ async function createProductionRoleRuntime(
             options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, initial.authorLogin),
           );
       };
-      const useBracket =
+      useBracket =
         role === "control" &&
         options.seams?.gateway === undefined &&
         readGateway.getPullRequestCiRefreshObservation !== undefined;
@@ -2062,6 +2142,22 @@ async function createProductionRoleRuntime(
           writeWhileManagementCurrent(repository.id, managementCurrent, () =>
             clearWaitingDisplay(displayAuthority, lifetimeMs),
           );
+        const superseded = options.repositories
+          .listOpenReviewRequests(repository.id)
+          .some(
+            (request) =>
+              request.pullRequestNumber === pullRequestNumber &&
+              request.headSha.toLowerCase() !== headSha.toLowerCase(),
+          );
+        if (!superseded && managementCurrent()) {
+          const mismatch = new CoherentPullRequestObservationError("expected_head_mismatch");
+          attachCoherentDiagnostic(mismatch, {
+            pullRequestNumber,
+            expectedHeadSha: headSha,
+            observedHeadSha: pr.headRefOid,
+          });
+          reportCoherentDiagnostic?.(repository.id, mismatch);
+        }
         return undefined;
       }
       if (pr.state === "CLOSED" || pr.state === "MERGED") {
@@ -2086,7 +2182,6 @@ async function createProductionRoleRuntime(
         return undefined;
       }
       const displayCiObservedAt = new Date().toISOString();
-      let observedHead: string | undefined;
       if (useBracket) bracketAuthority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, headSha);
       const coherent = useBracket
         ? await dashboardHeadRead(
@@ -2237,6 +2332,12 @@ async function createProductionRoleRuntime(
       };
     } catch (error) {
       options.metrics?.api("refresh_ci", classifyGhError(error) ? "rate_limited" : "failure");
+      if (useBracket && error instanceof CoherentPullRequestObservationError)
+        attachCoherentDiagnostic(error, {
+          pullRequestNumber,
+          expectedHeadSha: headSha,
+          ...(observedHead === undefined ? {} : { observedHeadSha: observedHead }),
+        });
       if (!managementCurrent()) throw error;
       const settle = () =>
         writeWhileManagementCurrent(repository.id, managementCurrent, () => {
@@ -4307,8 +4408,8 @@ async function createProductionRoleRuntime(
           activeJobAborters.delete(claimToken);
         }
       },
-      diagnose: ({ component, error }) =>
-        new StructuredLogger().error("production review worker failed", { component, error }),
+      diagnose: (diagnostic) =>
+        new StructuredLogger().error("production review worker failed", boundedDiagnosticLogFields(diagnostic)),
     };
   };
   if (role === "review-worker") return createWorker();
@@ -4870,7 +4971,7 @@ async function createProductionRoleRuntime(
         ];
       });
     },
-    diagnose: ({ component, error }) =>
-      new StructuredLogger().error("production daemon worker failed", { component, error }),
+    diagnose: (diagnostic) =>
+      new StructuredLogger().error("production daemon worker failed", boundedDiagnosticLogFields(diagnostic)),
   };
 }

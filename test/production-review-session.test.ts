@@ -15,7 +15,11 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import { createGhGateway, type GhGateway, type PullRequestReview } from "../src/github-user/gh-gateway.js";
-import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import {
+  CoherentPullRequestObservationError,
+  coherentPullRequestDiagnosticOf,
+  createDescriptionObservationV1,
+} from "../src/github-user/pr-intent.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
@@ -9098,10 +9102,88 @@ async function ciRefreshBracketFixture(
     calls.length = 0;
     return runtime.refreshCi(configured, 7, expectedHeadSha, false, { reuseNegativeCheckDiagnostics });
   };
-  return { calls, configured, refresh, remote, repositories, requestedAt, registry };
+  return { calls, configured, refresh, remote, repositories, requestedAt, registry, runtime };
 }
 
 const ciRefreshBracketCalls = ["pr view", "api graphql", "pr view"];
+
+type CiRefreshBracketFixture = Awaited<ReturnType<typeof ciRefreshBracketFixture>>;
+
+async function bracketRefreshLifecycleDiagnostic(
+  database: ParangDatabase,
+  mutateRemote: (remote: CiRefreshBracketFixture["remote"]) => void,
+) {
+  const fixture = await ciRefreshBracketFixture(database);
+  const { configured, repositories, remote, calls, runtime } = fixture;
+  repositories.recordCiSnapshot(configured.id, 7, headSha, "PENDING", undefined, false, undefined, configured);
+  const generation = repositories.captureDashboardHeadRead(configured.id, 7);
+  expect(repositories.commitDashboardHeadRead(configured.id, 7, generation, headSha)).toBeTrue();
+  const authority = repositories.captureWaitingMergeabilityAuthority(configured.id, 7, headSha);
+  if (!authority) throw new Error("expected waiting display authority");
+  expect(
+    repositories.commitWaitingMergeabilityIfCurrent(authority, {
+      headSha,
+      baseSha,
+      mergeability: "CONFLICTING",
+      observedAt: new Date().toISOString(),
+    }),
+  ).toBe("applied");
+  mutateRemote(remote);
+  calls.length = 0;
+  const before = {
+    ci: database.sqlite.query("SELECT * FROM ci_snapshots").all(),
+    jobs: database.sqlite.query("SELECT * FROM review_jobs").all(),
+    requests: repositories.listOpenReviewRequests(configured.id),
+  };
+  const diagnoses: Record<string, unknown>[] = [];
+  const stop = startDaemonLifecycle(repositories, {
+    refreshCi: runtime.refreshCi,
+    ...(runtime.rateLimitGate === undefined ? {} : { rateLimitGate: runtime.rateLimitGate }),
+    reconciliationIntervalMs: 600_000,
+    diagnose: (diagnostic) => diagnoses.push(diagnostic as unknown as Record<string, unknown>),
+  });
+  try {
+    await stop.startupReady;
+  } finally {
+    await stop();
+  }
+  return { ...fixture, diagnoses, before };
+}
+
+function assertBracketRefreshDiagnosticDidNotPromote(
+  database: ParangDatabase,
+  fixture: Awaited<ReturnType<typeof bracketRefreshLifecycleDiagnostic>>,
+  observedHead: string,
+  rejectedBase?: string,
+) {
+  expect(
+    database.sqlite
+      .query(
+        "SELECT COUNT(*) AS count FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7 AND lower(head_sha) = ? AND confirmed_at IS NOT NULL",
+      )
+      .get(fixture.configured.id, observedHead),
+  ).toEqual({ count: 0 });
+  expect(
+    database.sqlite
+      .query("SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
+      .all(fixture.configured.id),
+  ).toEqual([{ head_sha: headSha }]);
+  expect(
+    database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots WHERE lower(head_sha) = ?").get(observedHead),
+  ).toEqual({ count: 0 });
+  const display = database.sqlite
+    .query(
+      "SELECT head_sha, base_sha FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = 7",
+    )
+    .all(fixture.configured.id) as { head_sha: string; base_sha: string }[];
+  for (const row of display) {
+    expect(row.head_sha).not.toBe(observedHead);
+    if (rejectedBase !== undefined) expect(row.base_sha).not.toBe(rejectedBase);
+  }
+  expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(fixture.before.ci);
+  expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(fixture.before.jobs);
+  expect(fixture.repositories.listOpenReviewRequests(fixture.configured.id)).toEqual(fixture.before.requests);
+}
 
 test.each([
   "rest_check_runs",
@@ -9225,6 +9307,67 @@ test.each(["rollupHead", "rollupBase"] as const)("exact refreshCi refuses Aâ†’Bâ
     remote[field] = field === "rollupHead" ? headSha : baseSha;
     await expect(refresh()).resolves.toMatchObject({ status: "PASSED", baseSha });
     expect(calls).toEqual(ciRefreshBracketCalls);
+  } finally {
+    database.close();
+  }
+});
+
+test("concrete control refresh rollup head mismatch diagnoses head drift without promoting evidence or extra reads", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const observedHead = "c".repeat(40);
+    const fixture = await bracketRefreshLifecycleDiagnostic(database, (remote) => {
+      remote.rollupHead = observedHead;
+    });
+    expect(fixture.calls).toEqual(["pr view", "api graphql"]);
+    expect(fixture.diagnoses).toHaveLength(1);
+    expect(fixture.diagnoses[0]).toMatchObject({
+      component: "reconciliation",
+      operation: "refresh",
+      repositoryId: fixture.configured.id,
+      pullRequestNumber: 7,
+      phase: "reread",
+      reason: "head_drift",
+      expectedHeadPrefix: headSha.slice(0, 12),
+      observedHeadPrefix: observedHead.slice(0, 12),
+    });
+    const error = fixture.diagnoses[0]!.error;
+    expect(error).toBeInstanceOf(Error);
+    if (!(error instanceof Error)) throw new Error("Missing diagnostic exception");
+    expect(error.message).toContain("Pull request head does not match the requested exact SHA");
+    assertBracketRefreshDiagnosticDidNotPromote(database, fixture, observedHead);
+  } finally {
+    database.close();
+  }
+});
+
+test("concrete control base recheck head drift diagnoses the PR and prefixes without promoting evidence or extra reads", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const observedHead = "c".repeat(40);
+    const rejectedBase = "d".repeat(40);
+    const fixture = await bracketRefreshLifecycleDiagnostic(database, (remote) => {
+      remote.rollupHead = headSha;
+      remote.rollupBase = rejectedBase;
+      remote.after = { headRefOid: observedHead, baseRefOid: rejectedBase };
+    });
+    expect(fixture.calls).toEqual(ciRefreshBracketCalls);
+    expect(fixture.diagnoses).toHaveLength(1);
+    expect(fixture.diagnoses[0]).toMatchObject({
+      component: "reconciliation",
+      operation: "refresh",
+      repositoryId: fixture.configured.id,
+      pullRequestNumber: 7,
+      phase: "reread",
+      reason: "head_drift",
+      expectedHeadPrefix: headSha.slice(0, 12),
+      observedHeadPrefix: observedHead.slice(0, 12),
+    });
+    const error = fixture.diagnoses[0]!.error;
+    expect(error).toBeInstanceOf(Error);
+    if (!(error instanceof Error)) throw new Error("Missing diagnostic exception");
+    expect(error.message).toContain("Pull request head changed while observing CI");
+    assertBracketRefreshDiagnosticDidNotPromote(database, fixture, observedHead, rejectedBase);
   } finally {
     database.close();
   }
@@ -16000,5 +16143,72 @@ test("non-bracket REST and GraphQL observation callbacks stay single and a rollu
     } finally {
       database.close();
     }
+  }
+});
+
+test("#399 standalone refreshCi reports an opening head mismatch without changing its result, display, or reads", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const fixture = await ciRefreshBracketFixture(database);
+    const { calls, configured, remote, repositories, runtime } = fixture;
+    const observedHead = "c".repeat(40);
+    const display = () =>
+      database.sqlite
+        .query(
+          "SELECT mergeability FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = 7",
+        )
+        .get(configured.id);
+    const authority = repositories.captureWaitingMergeabilityAuthority(configured.id, 7, headSha);
+    if (!authority) throw new Error("expected waiting display authority");
+    expect(
+      repositories.commitWaitingMergeabilityIfCurrent(authority, {
+        headSha,
+        baseSha,
+        mergeability: "CONFLICTING",
+        observedAt: new Date().toISOString(),
+      }),
+    ).toBe("applied");
+    expect(display()).toMatchObject({ mergeability: "CONFLICTING" });
+    remote.before = { headRefOid: observedHead };
+    calls.length = 0;
+    const reported: { repositoryId: string; error: unknown }[] = [];
+    const observation = await runtime.refreshCi(configured, 7, headSha, false, {
+      reportCoherentDiagnostic: (repositoryId, error) => reported.push({ repositoryId, error }),
+    });
+    expect(observation).toBeUndefined();
+    expect(calls).toEqual(["pr view"]);
+    expect(display()).toMatchObject({ mergeability: null });
+    expect(reported).toHaveLength(1);
+    expect(reported[0]).toMatchObject({ repositoryId: configured.id });
+    expect(reported[0]!.error).toBeInstanceOf(Error);
+    expect(coherentPullRequestDiagnosticOf(reported[0]!.error)).toMatchObject({
+      pullRequestNumber: 7,
+      phase: "initial_head",
+      reason: "expected_head_mismatch",
+      expectedHeadPrefix: headSha.slice(0, 12),
+      observedHeadPrefix: observedHead.slice(0, 12),
+    });
+    expect(calls).toEqual(["pr view"]);
+
+    // A newer open request for the same pull request supersedes this pending head.
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha: "d".repeat(40),
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt: "2026-12-02T00:00:00.000Z",
+      requestEpoch: "2026-12-02T00:00:00.000Z",
+    });
+    calls.length = 0;
+    await expect(
+      runtime.refreshCi(configured, 7, headSha, false, {
+        reportCoherentDiagnostic: (repositoryId, error) => reported.push({ repositoryId, error }),
+      }),
+    ).resolves.toBeUndefined();
+    expect(calls).toEqual(["pr view"]);
+    expect(reported).toHaveLength(1);
+  } finally {
+    database.close();
   }
 });

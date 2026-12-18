@@ -248,6 +248,7 @@ async function world(
     return { exitCode: 1, stdout: "", stderr: `unexpected gh command: ${args.join(" ").slice(0, 120)}` };
   };
   const diagnostics: string[] = [];
+  const moves: unknown[] = [];
   /** A daemon process on the database: its runtime, and its startup pass. */
   const start = async () => {
     const runtime = await createProductionControlRuntime({
@@ -262,8 +263,18 @@ async function world(
       {
         ...runtime,
         reconciliationIntervalMs: 120_000,
-        diagnose: ({ component, error }) =>
-          diagnostics.push(`${component}: ${error instanceof Error ? error.message : String(error)}`),
+        diagnose: (event) => {
+          const { component, error } = event;
+          if (event.reason === "expected_head_mismatch")
+            moves.push([
+              event.operation,
+              event.repositoryId,
+              event.pullRequestNumber,
+              event.expectedHeadPrefix,
+              event.observedHeadPrefix,
+            ]);
+          diagnostics.push(`${component}: ${error instanceof Error ? error.message : String(error)}`);
+        },
       },
       createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
     );
@@ -309,6 +320,7 @@ async function world(
         .map(({ component }) => component),
     unexpected,
     diagnostics,
+    moves,
     /** A review of the head asked for by hand: it is queued whatever CI says. */
     queueManualReview: (number: number) =>
       repositories.recordCiAndEnqueue(
@@ -855,6 +867,7 @@ test("a push between a pass's listing and its reads keeps the request for that p
     expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
     // Listed at the heads commented on; read at new ones: CI passes on one, one still conflicts, one still fails.
     // The fourth pull request stays where it is, and its CI passes.
+    expect(w.diagnostics).toEqual([]);
     w.afterListing(() => {
       pulls[1] = { head: head("a"), mergeable: "MERGEABLE", rollup: passed(12) };
       pulls[2] = { head: head("d"), mergeable: "CONFLICTING", rollup: null };
@@ -881,7 +894,18 @@ test("a push between a pass's listing and its reads keeps the request for that p
     expect(w.comments[2]!.body).toContain("- <del>Head: `3333333`</del>");
     expect(w.comments[2]!.body).toContain("- Head: `eeeeeee`");
     expect(w.notices()).toEqual(["#1 ci_failed RESOLVED", "#2 merge_conflict ACTIVE", "#3 ci_failed ACTIVE"]);
-    expect(w.diagnostics).toEqual([]);
+    expect(w.moves).toEqual(
+      (
+        [
+          [1, "a"],
+          [2, "d"],
+          [3, "e"],
+        ] as const
+      ).map(([pr, sha]) => ["refresh", "repo-1", pr, head(String(pr)).slice(0, 12), head(sha).slice(0, 12)]),
+    );
+    expect(w.diagnostics).toEqual(
+      Array(3).fill("reconciliation: Pull request head does not match the expected exact SHA"),
+    );
     expect(w.unexpected).toEqual([]);
   } finally {
     await w.close();
@@ -1048,6 +1072,7 @@ test("a CI-failed comment the write budget kept back is not posted about a head 
     // Four comments are due and three are written; the fourth is kept for the next pass.
     expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
     expect(w.notices()).toContain("#4 ci_failed PENDING");
+    expect(w.diagnostics).toEqual([]);
     w.afterListing(() => {
       pulls[4] = { head: head("e"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "IN_PROGRESS", null, 42)] };
     });
@@ -1064,7 +1089,8 @@ test("a CI-failed comment the write budget kept back is not posted about a head 
     const comment = w.comments.find(({ number }) => number === 4)!;
     expect(comment.body).toContain("- Head: `eeeeeee`");
     expect(comment.body).not.toContain("4444444");
-    expect(w.diagnostics).toEqual([]);
+    expect(w.moves).toEqual([["refresh", "repo-1", 4, head("4").slice(0, 12), head("e").slice(0, 12)]]);
+    expect(w.diagnostics).toEqual(["reconciliation: Pull request head does not match the expected exact SHA"]);
     expect(w.unexpected).toEqual([]);
   } finally {
     await w.close();

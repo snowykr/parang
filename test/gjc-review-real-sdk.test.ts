@@ -574,6 +574,36 @@ function failures(byCause: Partial<Record<ReviewCriticFailureCause, number>> = {
   } as ReviewCriticFailures;
 }
 
+type ControlAxis = (typeof AXES)[number];
+type ControlAttempt = {
+  order: number;
+  phase: "launch" | "initial_cohort" | "replacement";
+  action: "steer" | "resume" | "pause" | "cancel" | "missing_or_unknown";
+  proof: "blocked_before_dispatch" | "dispatched" | "unknown";
+  missingAxes: ControlAxis[];
+  watchdog: "stall" | "runtime" | null;
+};
+type ControlRecovery = {
+  limit: number;
+  omittedAttempts: number;
+  attempts: ControlAttempt[];
+  replacement: { scheduled: number; axes: ControlAxis[] };
+  outcome: "none" | "pending" | "recovered" | "rejected";
+};
+const CONTROL_RECOVERY_LIMIT = 16;
+const emptyControlRecovery = (): ControlRecovery => ({
+  limit: CONTROL_RECOVERY_LIMIT,
+  omittedAttempts: 0,
+  attempts: [],
+  replacement: { scheduled: 0, axes: [] },
+  outcome: "none",
+});
+const controlRecoveryOf = (result: RealReview): ControlRecovery => {
+  const evidence = result.snapshot.criticEvidence;
+  if (!evidence) throw new Error("Expected critic evidence");
+  return evidence.controlRecovery;
+};
+
 /** The fixed steering counters, all zero except the reasons given. */
 function steered(
   byReason: Partial<Record<ReviewSteeringReason, number>> = {},
@@ -599,6 +629,7 @@ function expectAdmitted(
   admitted = FINAL,
   /** False when a critic answered prose and the SDK reminded it to yield: those reminders are requests too. */
   oneRequestPerCritic = true,
+  controlRecovery: ControlRecovery = emptyControlRecovery(),
 ): void {
   // Report the actual rejected axis/termination counts before the generic process error.
   expect(result.snapshot.criticEvidence).toEqual({
@@ -606,6 +637,7 @@ function expectAdmitted(
     unscheduledInitialCalls,
     lastRefusal,
     criticFailures,
+    controlRecovery,
   });
   expect(result.stderr).toBe("");
   expect(result.exitCode).toBe(0);
@@ -639,9 +671,16 @@ function expectRejected(
   lastRefusal: ReviewTaskRefusal | null = null,
   criticFailures = failures(),
   steering = steered(),
+  controlRecovery: ControlRecovery = emptyControlRecovery(),
 ): void {
   expectFailed(result, "Review required critic evidence is incomplete or invalid", steering);
-  expect(result.snapshot.criticEvidence).toEqual({ rejection, unscheduledInitialCalls, lastRefusal, criticFailures });
+  expect(result.snapshot.criticEvidence).toEqual({
+    rejection,
+    unscheduledInitialCalls,
+    lastRefusal,
+    criticFailures,
+    controlRecovery,
+  });
 }
 
 // The SDK's await races the critics against a `Bun.sleep(timeout_ms)` it never
@@ -757,6 +796,7 @@ function expectIgnored(result: RealReview, byCause: Partial<Record<ReviewCriticF
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures(byCause),
+    controlRecovery: emptyControlRecovery(),
   });
   const steering = result.snapshot.steering!;
   expect(steering.turns).toBe(3);
@@ -1357,6 +1397,7 @@ test(
       unscheduledInitialCalls: 0,
       lastRefusal: null,
       criticFailures: failures(),
+      controlRecovery: emptyControlRecovery(),
     });
     expect(result.snapshot.steering).toEqual(steered());
     expect(result.snapshot.criticWatchdog).toEqual(cancelled({ stall: 1 }));
@@ -1439,6 +1480,7 @@ function expectFollowupAdmitted(result: RealReview, critics: number): void {
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures(),
+    controlRecovery: emptyControlRecovery(),
   });
   expect(result.snapshot.steering).toEqual(steered());
   expect(criticStats(result).lifecycle).toMatchObject({ started: critics, completed: critics, failed: 0 });
@@ -1572,6 +1614,207 @@ test.concurrent(
     );
     expectAdmitted(result, 0, null, failures({ yield_rejected: 1 }, 1));
     expect(criticStats(result).lifecycle).toMatchObject({ started: 6, completed: 5, failed: 1 });
+  },
+  RUN_TIMEOUT,
+);
+
+const subagentControls = (calls: Array<Record<string, unknown>>): Turn => ({
+  tools: calls.map((arguments_) => ({ name: "subagent", arguments: arguments_ })),
+});
+
+/** A blocked control action must not enter the subagent tool, which would format a snapshot result. */
+function expectBlockedControlResults(toolResults: string[]): void {
+  expect(toolResults.length).toBeGreaterThan(0);
+  for (const toolResult of toolResults) {
+    expect(toolResult).not.toContain("not_found");
+    expect(toolResult).not.toMatch(/^## Subagent (?:steer|resume|pause|cancellation) \(/m);
+    // Positive veto guidance proves the pre-dispatch coordinator veto answered the call.
+    expect(toolResult).toContain("blocked before dispatch until all five initial review axes have completed");
+    expect(toolResult).toContain("Use list, inspect or await, or relaunch a failed axis with a fresh critic task.");
+  }
+}
+
+test.concurrent(
+  "forbidden control calls before the initial cohort are blocked before dispatch and leave launch possible",
+  async () => {
+    const controls = subagentControls([
+      { action: "steer", id: "0-A1", message: "Early steer." },
+      { action: "resume", id: "0-A1", message: "Early resume." },
+      { action: "pause", ids: ["0-A1"] },
+      { action: "cancel", ids: ["0-A1"] },
+    ]);
+    const result = await runRealReview(
+      [
+        controls,
+        // Four blocked control results advance the scripted coordinator by four tool results.
+        final,
+        final,
+        final,
+        initialTask,
+        awaitCritics,
+        final,
+      ],
+      yieldingCritic,
+    );
+    const recovery: ControlRecovery = {
+      limit: CONTROL_RECOVERY_LIMIT,
+      omittedAttempts: 0,
+      attempts: [
+        {
+          order: 1,
+          phase: "launch",
+          action: "steer",
+          proof: "blocked_before_dispatch",
+          missingAxes: [...AXES],
+          watchdog: null,
+        },
+        {
+          order: 2,
+          phase: "launch",
+          action: "resume",
+          proof: "blocked_before_dispatch",
+          missingAxes: [...AXES],
+          watchdog: null,
+        },
+        {
+          order: 3,
+          phase: "launch",
+          action: "pause",
+          proof: "blocked_before_dispatch",
+          missingAxes: [...AXES],
+          watchdog: null,
+        },
+        {
+          order: 4,
+          phase: "launch",
+          action: "cancel",
+          proof: "blocked_before_dispatch",
+          missingAxes: [...AXES],
+          watchdog: null,
+        },
+      ],
+      replacement: { scheduled: 0, axes: [] },
+      outcome: "recovered",
+    };
+    expect(controlRecoveryOf(result)).toEqual(recovery);
+    expect(
+      controlRecoveryOf(result).attempts.every((attempt) => attempt.proof === "blocked_before_dispatch"),
+    ).toBeTrue();
+    expectAdmitted(result, 0, null, failures(), steered(), FINAL, true, recovery);
+    const afterControls = result.requests.filter((request) => !request.critic)[1];
+    expect(afterControls?.toolResults).toHaveLength(4);
+    expectBlockedControlResults(afterControls?.toolResults ?? []);
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(5);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "four completions and one aborted axis survive blocked controls, then only the aborted axis is relaunched",
+  async () => {
+    const critic: Critic = async (axis, toolResults, call, user) => {
+      const replacement = user?.includes("Relaunched.") === true;
+      if (axis === "A5" && !replacement) return toolResults.length === 0 ? yieldError : submitted;
+      if (!replacement && (axis === "A1" || axis === "A2") && toolResults.length === 0) await Bun.sleep(2_000);
+      return yieldingCritic(axis, toolResults, call, user);
+    };
+    const result = await runRealReview(
+      [
+        initialTask,
+        subagentControls([
+          { action: "pause", ids: ["0-A1"] },
+          { action: "cancel", ids: ["0-A2"] },
+        ]),
+        final,
+        awaitCritics,
+        {
+          tools: [
+            { name: "subagent", arguments: { action: "resume", id: "0-A5", message: "Resume axis A5." } },
+            { name: "subagent", arguments: { action: "steer", id: "0-A5", message: "Steer axis A5." } },
+            {
+              name: "task",
+              arguments: {
+                agent: "critic",
+                tasks: [
+                  {
+                    id: "A5",
+                    description: "A5",
+                    assignment: "Review axis A5. Relaunched.",
+                    inheritContext: "none",
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        final,
+        final,
+        awaitCritics,
+        final,
+      ],
+      critic,
+    );
+    const recovery = controlRecoveryOf(result);
+    expect(recovery).toMatchObject({
+      limit: CONTROL_RECOVERY_LIMIT,
+      omittedAttempts: 0,
+      replacement: { scheduled: 1, axes: ["A5"] },
+      outcome: "recovered",
+    });
+    expect(recovery.attempts.map(({ order, action, proof, watchdog }) => ({ order, action, proof, watchdog }))).toEqual(
+      [
+        { order: 1, action: "pause", proof: "blocked_before_dispatch", watchdog: null },
+        { order: 2, action: "cancel", proof: "blocked_before_dispatch", watchdog: null },
+        { order: 3, action: "resume", proof: "blocked_before_dispatch", watchdog: null },
+        { order: 4, action: "steer", proof: "blocked_before_dispatch", watchdog: null },
+      ],
+    );
+    for (const attempt of recovery.attempts) {
+      expect(["launch", "initial_cohort", "replacement"]).toContain(attempt.phase);
+      expect(attempt.missingAxes).toEqual([...new Set(attempt.missingAxes)].sort());
+      expect(attempt.missingAxes.every((axis) => AXES.includes(axis))).toBeTrue();
+    }
+    expectAdmitted(result, 0, null, failures({ yield_aborted: 1 }, 1), steered(), FINAL, true, recovery);
+    expect(criticStats(result).lifecycle).toMatchObject({
+      started: 6,
+      completed: 5,
+      aborted: 1,
+      failed: 0,
+      paused: 0,
+    });
+    // A resume or steer that had executed on the terminal A5 would request another critic run.
+    expect(result.requests.filter((request) => request.critic && request.axis === "A5")).toHaveLength(2);
+    const coordinator = result.requests.filter((request) => !request.critic);
+    expectBlockedControlResults(coordinator[2]?.toolResults.slice(1, 3) ?? []);
+    expectBlockedControlResults(coordinator[4]?.toolResults.slice(4, 6) ?? []);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a malformed pre-cohort control action is accepted by the SDK as an argument error but still rejects terminally",
+  async () => {
+    const malformed: Turn = { tools: [{ name: "subagent", arguments: { action: "stop", ids: ["0-A1"] } }] };
+    const result = await runRealReview([malformed, initialTask, awaitCritics, final]);
+    expectRejected(result, "subagent_action", 0, null, failures(), steered(), {
+      limit: CONTROL_RECOVERY_LIMIT,
+      omittedAttempts: 0,
+      attempts: [
+        {
+          order: 1,
+          phase: "launch",
+          action: "missing_or_unknown",
+          proof: "blocked_before_dispatch",
+          missingAxes: [...AXES],
+          watchdog: null,
+        },
+      ],
+      replacement: { scheduled: 0, axes: [] },
+      outcome: "rejected",
+    });
+    expect(result.snapshot.criticEvidence?.rejection).toBe("subagent_action");
+    expect(controlRecoveryOf(result).outcome).toBe("rejected");
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(0);
   },
   RUN_TIMEOUT,
 );

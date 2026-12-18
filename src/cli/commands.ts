@@ -311,26 +311,30 @@ const controlCommands: readonly OperationalCommand[] = [
   {
     kind: "control",
     path: ["review", "status"],
-    usage: "review status <url> [--limit <n>] [--offset <n>]",
+    usage: "review status <url> [--limit <n>] [--offset <n>] [--inspect-ci]",
     summary: "Show the last locally observed PR head, disposition and review history without requesting a review.",
     details: [
-      "Read-only daemon data: never fetches GitHub, registers repositories or admits reviews. Remote access and current remote head are not checked.",
+      "By default, read-only daemon data: never fetches GitHub, registers repositories or admits reviews. Remote access and current remote head are not checked by default.",
       "Distinguishes never_seen, registered_no_review, stale_head, ambiguous_head, active, queued, completed, failed, stopped and blocked.",
       "Equal-time conflicting request and CI observations have an ambiguous head and no current job; remote head is not inferred.",
       "Current job is the newest request for the observed head, independent of history pagination; completed does not guarantee publication.",
       "History defaults to 20 jobs (1..500), newest requests first; offset defaults to 0. Old-head jobs remain evidence, not current status.",
       "Publication fields describe the job's current evidence epoch; older retained publication records are not projected.",
+      "--inspect-ci explicitly performs a bounded, read-only GitHub check for a queued check under a successful Actions attempt; it never retries jobs or changes review eligibility.",
+      "Job publication fields include publication {id, state, target, verdict} and, for a validated native review pre-POST pair, publication.prePostDisposition: LIVE, SUPERSEDED_PRE_POST or UNKNOWN. LIVE matches the running owner job and run with an active lease; SUPERSEDED_PRE_POST requires the canceled head_changed owner and another head requested (uncleared request, or a live other-head QUEUED/RUNNING job when that request is cleared) with none on the pair's head; UNKNOWN is only for validated pairs whose liveness or supersession cannot be established (including A->B->A). An unclassifiable pair omits prePostDisposition and may keep raw top-level PENDING, which is not evidence of actionable work. A proven SUPERSEDED_PRE_POST pair omits top-level publicationState while publication.state stays raw; the label is read-only evidence, not action authority.",
     ],
     operation: "review.status",
     positionals: [positional("url", "HTTPS GitHub pull-request URL", urlValue)],
     options: [
       option("limit", "Maximum history jobs (default 20)", integerValue(1, 500), "1..500"),
       option("offset", "Skip history jobs (default 0)", nonnegativeIntegerValue, "nonnegative-int"),
+      flag("inspect-ci", "Explicit read-only GitHub queued-check inspection"),
     ],
     input: ({ positionals, options }) => ({
       url: positionals[0] as string,
       ...(options.limit === undefined ? {} : { limit: options.limit as number }),
       ...(options.offset === undefined ? {} : { offset: options.offset as number }),
+      ...(options["inspect-ci"] === true ? { inspectCi: true } : {}),
     }),
   },
   {
@@ -371,6 +375,7 @@ const controlCommands: readonly OperationalCommand[] = [
     details: [
       "States: QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED, BLOCKED. Newest requests first; filters apply before pagination.",
       "Default limit is 200 (1..500); offset defaults to 0. review show looks up a known id regardless of page boundaries.",
+      "Job publication fields include publication {id, state, target, verdict} and, for a validated native review pre-POST pair, publication.prePostDisposition: LIVE, SUPERSEDED_PRE_POST or UNKNOWN. UNKNOWN is only for validated pairs whose liveness or supersession cannot be established (including A->B->A), not for unclassifiable pairs: an unclassifiable pair omits prePostDisposition and may keep raw top-level PENDING, which is not evidence of actionable work. SUPERSEDED_PRE_POST requires another head requested (uncleared request, or a live other-head QUEUED/RUNNING job when that request is cleared) with no same-head active request or live work, and omits top-level publicationState while publication.state stays raw. The label is read-only evidence, not permission to publish, retry, recover or mutate.",
     ],
     operation: "review.list",
     positionals: noPositionals,
@@ -401,6 +406,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "Example: parang review show <job-id>",
       "The result includes cancellation: {kind: execution, attempt} or {kind: queued, queuedAt, afterAttempt}.",
       "Use that identity with review cancel; refresh this view after a stale-identity conflict.",
+      "publication.prePostDisposition (LIVE, SUPERSEDED_PRE_POST or UNKNOWN) classifies a validated native review pre-POST pair; proven SUPERSEDED_PRE_POST (another head requested via an uncleared request, or a live other-head job when that request is cleared, with none on this head) omits top-level publicationState while publication.state stays raw. UNKNOWN is only for validated pairs whose liveness or supersession cannot be established (including A->B->A); an unclassifiable pair omits prePostDisposition and may keep raw PENDING, which is not evidence of actionable work. The label is read-only evidence, not permission to publish, retry, recover or mutate.",
     ],
     operation: "review.show",
     positionals: [positional("job-id", "Review job id")],
