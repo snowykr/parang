@@ -31,9 +31,10 @@ function consistentContexts(contexts: Observation["contexts"]): boolean {
   const checkIds = new Set<number>();
   const links = new Set<string>();
   for (const { databaseId, check } of contexts) {
-    if (databaseId === null) continue;
-    if (!Number.isSafeInteger(databaseId) || databaseId < 1 || checkIds.has(databaseId)) return false;
-    checkIds.add(databaseId);
+    if (databaseId !== null) {
+      if (!Number.isSafeInteger(databaseId) || databaseId < 1 || checkIds.has(databaseId)) return false;
+      checkIds.add(databaseId);
+    }
     if (check.link === null) continue;
     if (links.has(check.link)) return false;
     links.add(check.link);
