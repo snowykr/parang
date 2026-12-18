@@ -3481,6 +3481,8 @@ async function createProductionRoleRuntime(
         const timeout = Promise.withResolvers<{ readonly kind: "timeout" }>();
         let executionClockStarted = false;
         let executionEndsAt: number | undefined;
+        let remoteAdmissionDeadlineAt: number | undefined;
+        let remoteExecutionClockRestored = false;
         const expireExecution = (progressReason?: string): void => {
           if (timedOut) return;
           timedOut = true;
@@ -3504,6 +3506,45 @@ async function createProductionRoleRuntime(
           executionEndsAt = performance.now() + remainingMs;
           if (remainingMs <= 0) expireExecution();
           else timeoutTimer = setTimeout(expireExecution, remainingMs);
+        };
+        const remoteAdmissionDeadline = (): number | undefined => {
+          if (remoteAdmissionDeadlineAt !== undefined) return remoteAdmissionDeadlineAt;
+          try {
+            const clock = options.repositories.readReviewExecutionClock(job.id, attemptId);
+            return clock === null ? undefined : performance.now() + (clock.deadlineMs - Date.now());
+          } catch {
+            return undefined;
+          }
+        };
+        const restoreRemoteExecutionClock = (): void => {
+          if (!remote || sealed !== null || remoteExecutionClockRestored) return;
+          if (reviewAborter.signal.aborted || timedOut) return;
+          const softDeadlineAt = remoteAdmissionDeadline();
+          if (softDeadlineAt === undefined) return;
+          remoteExecutionClockRestored = true;
+          const restoredAt = performance.now();
+          let deadlineAt = softDeadlineAt;
+          try {
+            const grant = options.repositories.getReviewExtensionGrant(job.id, attemptId);
+            if (
+              grant !== null &&
+              grant.claimToken === attemptId &&
+              grant.attemptId === attemptId &&
+              grant.agentIncarnation === job.environmentIncarnation &&
+              Number.isSafeInteger(grant.extensionMs) &&
+              grant.extensionMs > 0
+            ) {
+              // The single durable extension moves only the hard cap; it never chains.
+              deadlineAt = softDeadlineAt + grant.extensionMs;
+            } else if (restoredAt > softDeadlineAt) {
+              // A terminal result accepted inside the manager's bounded
+              // soft-deadline decision window keeps only that original grace.
+              deadlineAt = softDeadlineAt + REVIEW_EXECUTION_DECISION_WINDOW_MS;
+            }
+          } catch {
+            // The admission deadline remains the conservative bound.
+          }
+          runExecutionClock(deadlineAt - performance.now());
         };
         const authorizeLocalExtension = async (input: {
           readonly signal: AbortSignal;
@@ -3739,15 +3780,20 @@ async function createProductionRoleRuntime(
                 throw failure;
               }
             };
-            // The result is already durable on the executor, so its execution
-            // budget stops while the controller finishes its own evidence.
+            // The supervisor drains with its result, so keep the job lease
+            // alive while the controller finishes its own evidence. A remote
+            // attempt's admission-anchored execution deadline stays armed.
             const joinEvidence = async (
               evidence: Promise<RetainedRepositoryEvidence>,
               aborter: AbortController,
             ): Promise<RetainedRepositoryEvidence> => {
               if (remoteEvidence !== undefined) return remoteEvidence;
-              clearTimeout(timeoutTimer);
-              const remainingMs = executionEndsAt === undefined ? undefined : executionEndsAt - performance.now();
+              const resumesControllerClock = !remote || sealed !== null;
+              if (resumesControllerClock) clearTimeout(timeoutTimer);
+              const remainingMs =
+                resumesControllerClock && executionEndsAt !== undefined
+                  ? executionEndsAt - performance.now()
+                  : undefined;
               const renew = (): void => {
                 try {
                   options.repositories.renewRemoteResultClaim(job.id, attemptId);
@@ -3769,7 +3815,7 @@ async function createProductionRoleRuntime(
               } finally {
                 clearInterval(renewal);
                 clearTimeout(limit);
-                if (remainingMs !== undefined && !reviewAborter.signal.aborted && (!remote || sealed !== null))
+                if (remainingMs !== undefined && !reviewAborter.signal.aborted && resumesControllerClock)
                   runExecutionClock(remainingMs);
               }
             };
@@ -3836,11 +3882,16 @@ async function createProductionRoleRuntime(
                     if (executionClockStarted) return;
                     if (remote) {
                       // The SSH session manager owns the execution clock, one-time
-                      // extension decision, and absolute cap. Production only ends
-                      // preparation ownership so its own soft timer cannot fire.
+                      // extension decision, and absolute cap while it runs. End
+                      // preparation ownership and remember the admission-anchored
+                      // deadline for the controller timer restored on result.
                       executionClockStarted = true;
                       clearTimeout(remotePreparationTimer);
-                      if (remainingMs <= 0) expireExecution();
+                      if (remainingMs <= 0) {
+                        expireExecution();
+                        return;
+                      }
+                      remoteAdmissionDeadlineAt = performance.now() + remainingMs;
                       return;
                     }
                     startExecutionClock(remainingMs);
@@ -3905,6 +3956,7 @@ async function createProductionRoleRuntime(
                 if (error instanceof RemoteReviewEnvironmentError) throw error;
                 throw new RemoteReviewEnvironmentError("Remote compute transport failed", { cause: error });
               });
+              restoreRemoteExecutionClock();
               if (result.kind === "checkout_policy_blocked") {
                 const source = await verifiedEvidence();
                 let checkoutPolicyBlock: Awaited<ReturnType<typeof verifyRemoteCheckoutPolicyBlock>>;

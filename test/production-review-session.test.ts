@@ -600,6 +600,7 @@ test.each([
   "evidence_failed_running",
   "evidence_failed_after_result",
   "evidence_undrained",
+  "controller evidence deadline",
 ] as const)("remote production compute boundary: %s", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -612,7 +613,10 @@ test.each([
     expect(job.environmentId).toBe(environment.id);
     const { claimToken, environmentIncarnation, preparationDeadline } = job;
     const descriptorDigest = "d".repeat(64);
-    const executionTimeoutMs = scenario === "deadline" || scenario === "evidence_slow" ? 120 : 5_000;
+    const executionTimeoutMs =
+      scenario === "deadline" || scenario === "evidence_slow" || scenario === "controller evidence deadline"
+        ? 120
+        : 5_000;
     const graph = { headSha, baseSha, mergeBaseSha: baseSha };
     const citationScenario = scenario.startsWith("citation_");
     const stdout =
@@ -667,6 +671,8 @@ test.each([
     let cancellationTime = 0;
     let admittedDeadline = 0;
     let prepareCalls = 0;
+    let remoteResultAt = 0;
+    let evidenceFinishedAt = 0;
     const compute: RemoteReviewCompute = {
       reject: async (rejected) => {
         rejections += 1;
@@ -760,6 +766,14 @@ test.each([
           database.sqlite
             .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
             .run(new Date(Date.now() + 200).toISOString(), job.id);
+        if (scenario === "controller evidence deadline") {
+          remoteResultAt = Date.now();
+          // The result is on time and the lease is renewable, but controller
+          // evidence must still not outlive the execution deadline into publication.
+          database.sqlite
+            .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+            .run(new Date(Date.now() + 200).toISOString(), job.id);
+        }
         if (
           scenario === "deadline" ||
           scenario === "closed" ||
@@ -873,12 +887,31 @@ test.each([
         prepareRemoteEvidence: async (input) => {
           prepareCalls += 1;
           expect(input.preparationDeadlineMs).toBeGreaterThanOrEqual(Date.parse(preparationDeadline));
-          if (scenario.startsWith("evidence_")) {
+          if (scenario === "controller evidence deadline") {
+            await launched.promise;
+            await Bun.sleep(400);
+            evidenceFinishedAt = Date.now();
+          } else if (scenario.startsWith("evidence_")) {
             await launched.promise;
             if (scenario === "evidence_failed_running") throw new RemoteReviewSourceFetchError("fetch failed");
             if (scenario === "evidence_undrained") throw new UndrainedCommandError("native writer");
+            if (scenario === "evidence_slow")
+              input.signal.addEventListener(
+                "abort",
+                () => {
+                  cancelled = true;
+                  cancellationTime = Date.now();
+                },
+                { once: true },
+              );
             await Bun.sleep(400);
-            expect(input.signal.aborted).toBeFalse();
+            if (scenario === "evidence_slow") {
+              expect(input.signal.aborted).toBeTrue();
+              expect(cancelled).toBeTrue();
+              expect(cancellationTime).toBeGreaterThanOrEqual(admittedDeadline);
+              expect(cancellationTime).toBeLessThan(admittedDeadline + 1_000);
+              expect(Date.now()).toBeGreaterThan(admittedDeadline);
+            } else expect(input.signal.aborted).toBeFalse();
             expect({ acknowledgements, posts }).toEqual({ acknowledgements: 0, posts: 0 });
             if (scenario === "evidence_failed_after_result") throw new Error("graph mismatch");
           }
@@ -950,8 +983,18 @@ test.each([
                       : scenario === "closed"
                         ? "pull_request_closed"
                         : "published";
-      if (scenario === "success" || scenario === "evidence_slow")
-        expect(execution.completion?.kind).toBe("completed_publication");
+      if (scenario === "controller evidence deadline") {
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_session_stale",
+        });
+      } else if (scenario === "success") expect(execution.completion?.kind).toBe("completed_publication");
+      else if (scenario === "evidence_slow")
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_session_stale",
+          retry: "defer",
+        });
       else expect(execution.completion?.code).toBe(expectedCode);
       if (scenario === "result_rejected") {
         expect(execution.completion?.retry).toBe("defer");
@@ -989,13 +1032,30 @@ test.each([
       expect(repositories.readAcceptedComputeResult(job.claimToken!)).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
     }
-    const published = scenario === "success" || scenario === "evidence_slow";
+    const published = scenario === "success";
     expect(acknowledgements).toBe(published || scenario === "ack_lost" ? 1 : 0);
     expect(posts).toBe(published ? 1 : 0);
     if (scenario.startsWith("evidence_") && !published) {
       expect(cancelled).toBe(scenario !== "evidence_failed_after_result");
       expect(repositories.readNegativeComputeResult(claimToken)).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    }
+    if (scenario === "evidence_slow") {
+      expect(repositories.readAcceptedComputeResult(claimToken)).toBeNull();
+      expect(repositories.computeEnvironments.listReservations(environment.id)[0]?.state).toBe("RUNNING");
+    }
+    if (scenario === "controller evidence deadline") {
+      expect(remoteResultAt).toBeLessThan(admittedDeadline);
+      expect(evidenceFinishedAt).toBeGreaterThan(admittedDeadline);
+      expect(evidenceReady).toBeTrue();
+      const lease = database.sqlite
+        .query<{ lease_expires_at: string }, [string]>("SELECT lease_expires_at FROM review_jobs WHERE id=?")
+        .get(job.id);
+      expect(lease).not.toBeNull();
+      expect(Date.parse(lease!.lease_expires_at)).toBeGreaterThan(admittedDeadline + 1_000);
+      expect(repositories.readAcceptedComputeResult(claimToken)).toBeNull();
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+      expect(repositories.computeEnvironments.listReservations(environment.id)[0]?.state).toBe("RUNNING");
     }
     if (scenario === "deadline" || scenario === "closed") {
       expect(cancelled).toBeTrue();
