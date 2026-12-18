@@ -483,14 +483,19 @@ test(
     const otherRest = (segments: readonly string[][]) =>
       segments.flat().filter((call) => /^(list|reviews|timeline|user)/.test(call)).length;
     expect(otherRest(after.segments)).toBe(otherRest(before.segments));
-    // GraphQL-backed reads (`pr view` and the rollup query): a window read is 4,
-    // a full-pass read 6 (discovery's view, then refreshCi's own view and 4).
+    // A pending-window observation still uses four GraphQL-backed reads. A full
+    // pass also uses four: discovery's view, then the eligibility view reused
+    // as the opening bracket, the rollup query, and the closing view.
     const graphQl = (segments: readonly string[][]) =>
-      segments.flat().filter((call) => /^(graphql|view) /.test(call)).length;
+      segments.map((segment) => segment.filter((call) => /^(graphql|view) /.test(call)).length);
+    const observedFailed = new Set([0, 1, ...full]);
+    expect(graphQl(before.segments)).toEqual(all.map(() => 12));
+    expect(graphQl(after.segments)).toEqual(all.map((cadence) => (observedFailed.has(cadence) ? 12 : 4)));
     // Per 24 cadences (48 minutes at the default 2-minute poll interval).
     expect(before.segments.flat().filter((call) => /^(detail|annotations) /.test(call))).toHaveLength(288);
     expect(after.segments.flat().filter((call) => /^(detail|annotations) /.test(call))).toHaveLength(12);
-    expect({ before: graphQl(before.segments), after: graphQl(after.segments) }).toEqual({ before: 324, after: 188 });
+    expect(graphQl(before.segments).reduce((sum, count) => sum + count, 0)).toBe(288);
+    expect(graphQl(after.segments).reduce((sum, count) => sum + count, 0)).toBe(152);
   },
   LIFECYCLE_TIMEOUT_MS,
 );

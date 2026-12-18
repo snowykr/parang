@@ -2,9 +2,11 @@ import { createIssueComment, type IssueComment, listIssueComments, updateIssueCo
 import { object, parseGitHubUserJson, parseJson, string } from "./gh-gateway-json.js";
 import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
 import {
+  type CiRefreshReadOptions,
   type CoherentPullRequestObservation,
   getCoherentPullRequestObservation,
   getPullRequest,
+  getPullRequestCiRefreshObservation,
   getPullRequestCommitMessages,
   getPullRequestCommitShas,
   getPullRequestGraphQlChecks,
@@ -119,6 +121,12 @@ export interface GhGateway {
     /** Told the base of each read of the pull request as it returns, also when the observation then fails. */
     onBaseRead?: (baseSha: string) => void,
     onHeadRead?: (headSha: string) => void,
+  ): Promise<CoherentPullRequestObservation>;
+  /** Completes a single-head control refresh after the opening view has revoked stale display evidence. */
+  getPullRequestCiRefreshObservation?(
+    pr: PullRequestRef,
+    expectedHeadSha: string,
+    options: CiRefreshReadOptions,
   ): Promise<CoherentPullRequestObservation>;
   /**
    * With `reuseNegativeDiagnostics`, a failed check run this gateway already read
@@ -307,6 +315,15 @@ export function createGhGateway(
     ): Promise<CoherentPullRequestObservation> {
       try {
         return await getCoherentPullRequestObservation(run, pr, expectedHeadSha, observeChecks, onBaseRead, onHeadRead);
+      } catch (error) {
+        const blocked = await tripGate(error);
+        if (blocked) throw blocked;
+        throw error;
+      }
+    },
+    async getPullRequestCiRefreshObservation(pr, expectedHeadSha, options) {
+      try {
+        return await getPullRequestCiRefreshObservation(run, pr, expectedHeadSha, options, negativeCheckDiagnostics);
       } catch (error) {
         const blocked = await tripGate(error);
         if (blocked) throw blocked;
