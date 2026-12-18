@@ -1,7 +1,11 @@
 import { type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { sha256Hex } from "../../contracts/canonical.js";
 import { isGhNotFound } from "../../github-user/gh-gateway-repository.js";
-import type { PullRequestIntentProjectionV1 } from "../../github-user/pr-intent.js";
+import {
+  COHERENT_PULL_REQUEST_OBSERVATION_FAILURES,
+  CoherentPullRequestObservationError,
+  type PullRequestIntentProjectionV1,
+} from "../../github-user/pr-intent.js";
 import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
 import type { ReviewIngressDispatcher } from "../../ingress/dispatch.js";
@@ -29,9 +33,64 @@ import {
 import type { PullRequestNoticeUndecided } from "../../workers/pull-request-notice.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
+export type DaemonDiagnosticOperation = "discovery" | "refresh";
+export type DaemonDiagnosticPhase = "initial_head" | "reread";
 export interface DaemonDiagnostic {
   readonly component: "webhook" | "reconciliation" | "review-worker" | "outbox" | "cleanup" | "control-service";
   readonly error: unknown;
+  readonly operation?: DaemonDiagnosticOperation;
+  readonly repositoryId?: string;
+  readonly pullRequestNumber?: number;
+  readonly phase?: DaemonDiagnosticPhase;
+  readonly reason?: string;
+  readonly expectedHeadPrefix?: string;
+  readonly observedHeadPrefix?: string;
+  readonly correlationKey?: string;
+}
+type DiagnosticContext = Partial<Omit<DaemonDiagnostic, "component" | "error">> & { readonly coherent?: boolean };
+const diagnosticShaPrefix = /^[a-f0-9]{12}$/;
+const diagnosticCorrelationKey = /^[A-Za-z0-9:._-]{1,64}$/;
+const diagnosticReason = /^[a-z0-9_]{1,64}$/;
+const coherentFailureReasons = new Set<string>(COHERENT_PULL_REQUEST_OBSERVATION_FAILURES);
+
+function coherentDiagnosticFields(error: unknown): DiagnosticContext | undefined {
+  if (!(error instanceof CoherentPullRequestObservationError)) return undefined;
+  const diagnostic = error.diagnostic;
+  const fields: {
+    reason: string;
+    phase: DaemonDiagnosticPhase;
+    pullRequestNumber?: number;
+    expectedHeadPrefix?: string;
+    observedHeadPrefix?: string;
+    correlationKey?: string;
+    coherent: true;
+  } = {
+    reason: error.kind,
+    phase: error.kind === "expected_head_mismatch" ? "initial_head" : "reread",
+    coherent: true,
+  };
+  if (diagnostic.phase === "initial_head" || diagnostic.phase === "reread") fields.phase = diagnostic.phase;
+  if (
+    typeof diagnostic.pullRequestNumber === "number" &&
+    Number.isSafeInteger(diagnostic.pullRequestNumber) &&
+    diagnostic.pullRequestNumber > 0
+  )
+    fields.pullRequestNumber = diagnostic.pullRequestNumber;
+  if (diagnostic.expectedHeadPrefix !== undefined && diagnosticShaPrefix.test(diagnostic.expectedHeadPrefix))
+    fields.expectedHeadPrefix = diagnostic.expectedHeadPrefix;
+  if (diagnostic.observedHeadPrefix !== undefined && diagnosticShaPrefix.test(diagnostic.observedHeadPrefix))
+    fields.observedHeadPrefix = diagnostic.observedHeadPrefix;
+  if (diagnostic.correlationKey !== undefined && diagnosticCorrelationKey.test(diagnostic.correlationKey))
+    fields.correlationKey = diagnostic.correlationKey;
+  return fields;
+}
+
+function failureReason(error: unknown): string {
+  if (error instanceof CoherentPullRequestObservationError) return error.kind;
+  if (classifyGhError(error)) return "rate_limited";
+  if (isTransientGhError(error)) return "transient";
+  if (isGhNotFound(error)) return "not_found";
+  return "error";
 }
 /** One lifecycle discovery read of a repository; see `ControlPlaneRuntime.discoverOpenPullRequests`. */
 export interface DiscoveryPass {
@@ -143,6 +202,8 @@ export interface CiReadOptions {
   readonly deferFailureEffect?: (effect: () => void) => void;
   /** Buffer authenticated head observations independently of admission effects. */
   readonly deferHeadEffect?: (effect: () => void) => void;
+  /** Report a coherent rejection that a batch isolates without changing its result or health. */
+  readonly reportCoherentDiagnostic?: (repositoryId: string, error: unknown) => void;
 }
 
 /** What the control-plane lifecycle uses; review execution has its own `ReviewWorkerRuntime`. */
@@ -602,10 +663,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
    * Starts a pass. Nothing is carried over from the pass before: a head is shown, and a
    * merge conflict written about, only from what this pass reads from here on.
    */
+  const passCoherentDiagnosticKeys = new Set<string>();
   const beginPass = (): string => {
     displayedThisPass.clear();
     storedThisPass.clear();
     movedThisPass.clear();
+    passCoherentDiagnosticKeys.clear();
     return new Date().toISOString();
   };
 
@@ -613,20 +676,83 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     error instanceof Error &&
     (/\bSQLITE_BUSY(?:_\w+)?\b/.test(String((error as Error & { code?: string }).code)) ||
       /database is locked/i.test(error.message));
-  const diagnose = (component: DaemonDiagnostic["component"], error: unknown): void => {
+  const coalescedCoherentDiagnostics = new Map<string, Set<string>>();
+  const resetCoherentDiagnostics = (
+    operation: DaemonDiagnosticOperation,
+    repositoryId: string,
+    pullRequestNumber?: number,
+  ): void => {
+    const bucketKey = `${operation}\u0000${repositoryId}`;
+    if (pullRequestNumber === undefined) {
+      coalescedCoherentDiagnostics.delete(bucketKey);
+      return;
+    }
+    const bucket = coalescedCoherentDiagnostics.get(bucketKey);
+    if (bucket === undefined) return;
+    const prefix = `${pullRequestNumber}\u0000`;
+    for (const key of bucket) if (key.startsWith(prefix)) bucket.delete(key);
+    if (bucket.size === 0) coalescedCoherentDiagnostics.delete(bucketKey);
+  };
+  const diagnose = (
+    component: DaemonDiagnostic["component"],
+    error: unknown,
+    context: DiagnosticContext = {},
+  ): void => {
     if (
       stopped &&
       /database (?:has )?closed|closed database/i.test(error instanceof Error ? error.message : String(error))
     )
       return;
+    let finalError = error;
+    let reason = context.reason ?? failureReason(error);
     if (isSqliteBusy(error)) {
       // Re-observe on the next turn, not by replaying partially applied writes.
       discoveryPass = 0;
       lastCompletedRefreshAt = 0;
-      error = new Error("SQLite busy: durable observation update failed; re-observe next turn", { cause: error });
+      finalError = new Error("SQLite busy: durable observation update failed; re-observe next turn", { cause: error });
+      reason = "sqlite_busy";
     }
-    if (runtime.diagnose) runtime.diagnose({ component, error });
-    else (runtime.logger ?? new StructuredLogger()).error("daemon worker failed", { component, error });
+    const fields: {
+      component: DaemonDiagnostic["component"];
+      error: unknown;
+      operation?: DaemonDiagnosticOperation;
+      repositoryId?: string;
+      pullRequestNumber?: number;
+      phase?: DaemonDiagnosticPhase;
+      reason?: string;
+      expectedHeadPrefix?: string;
+      observedHeadPrefix?: string;
+      correlationKey?: string;
+    } = { component, error: finalError };
+    if (context.operation === "discovery" || context.operation === "refresh") fields.operation = context.operation;
+    if (typeof context.repositoryId === "string" && context.repositoryId.length > 0)
+      fields.repositoryId = context.repositoryId.slice(0, 128);
+    if (
+      typeof context.pullRequestNumber === "number" &&
+      Number.isSafeInteger(context.pullRequestNumber) &&
+      context.pullRequestNumber > 0
+    )
+      fields.pullRequestNumber = context.pullRequestNumber;
+    if (context.phase === "initial_head" || context.phase === "reread") fields.phase = context.phase;
+    if (diagnosticReason.test(reason)) fields.reason = reason;
+    if (context.expectedHeadPrefix !== undefined && diagnosticShaPrefix.test(context.expectedHeadPrefix))
+      fields.expectedHeadPrefix = context.expectedHeadPrefix;
+    if (context.observedHeadPrefix !== undefined && diagnosticShaPrefix.test(context.observedHeadPrefix))
+      fields.observedHeadPrefix = context.observedHeadPrefix;
+    if (context.correlationKey !== undefined && diagnosticCorrelationKey.test(context.correlationKey))
+      fields.correlationKey = context.correlationKey;
+    if (context.coherent === true && coherentFailureReasons.has(fields.reason ?? "")) {
+      const identity = `${fields.repositoryId ?? ""}\u0000${fields.pullRequestNumber ?? ""}\u0000${fields.phase ?? ""}\u0000${fields.reason ?? ""}\u0000${fields.expectedHeadPrefix ?? ""}\u0000${fields.observedHeadPrefix ?? ""}`;
+      if (passCoherentDiagnosticKeys.has(identity)) return;
+      passCoherentDiagnosticKeys.add(identity);
+      const bucketKey = `${fields.operation ?? ""}\u0000${fields.repositoryId ?? ""}`;
+      const bucket = coalescedCoherentDiagnostics.get(bucketKey) ?? new Set<string>();
+      if (bucket.has(identity)) return;
+      bucket.add(identity);
+      coalescedCoherentDiagnostics.set(bucketKey, bucket);
+    }
+    if (runtime.diagnose) runtime.diagnose(fields);
+    else (runtime.logger ?? new StructuredLogger()).error("daemon worker failed", { ...fields });
   };
   const inFlight = new Set<Promise<void>>();
   const track = (work: Promise<void>): void => {
@@ -661,18 +787,29 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   };
   // A failure of one repository is recorded as its health and the pass goes on with the next
   // one. A rate limit, a busy database or a stop ends the whole pass: rethrown to its caller.
-  const repositoryFailed = (repositoryId: string, component: DiscoveryHealthComponent, error: unknown): void => {
+  const repositoryFailed = (
+    repositoryId: string,
+    component: DiscoveryHealthComponent,
+    error: unknown,
+    operation: DaemonDiagnosticOperation,
+  ): void => {
     if (stopped || isSqliteBusy(error) || classifyGhError(error)) throw error;
     repositories.recordDiscoveryHealth(
       repositoryId,
       component,
       isGhNotFound(error) ? "not_found" : isTransientGhError(error) ? "transient" : "error",
     );
+    const coherent = coherentDiagnosticFields(error);
     diagnose(
       "reconciliation",
       new Error(`Repository ${repositoryId}: ${error instanceof Error ? error.message : String(error)}`, {
         cause: error,
       }),
+      {
+        operation,
+        repositoryId,
+        ...(coherent ?? { reason: failureReason(error) }),
+      },
     );
   };
   // An operator's Refresh (`fresh`) reads every failed check run again.
@@ -681,6 +818,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     const full = discoveryPass % WAITING_MERGEABILITY_POLL_CYCLE_SIZE === 0;
     discoveryPass += 1;
     discovering = true;
+    let failedRepositoryId: string | undefined;
     try {
       for (const stored of repositories.listEnabledRepositories()) {
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
@@ -867,9 +1005,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           if (!managementCurrent()) continue;
           appliedListings.set(repository.id, { revision: stored.managementRevision, listing });
           discoveryCiFailures.delete(repository.id);
+          resetCoherentDiagnostics("discovery", repository.id);
           runtime.metrics?.api("discover_open", "success");
         } catch (error) {
-          repositoryFailed(stored.id, reading, error);
+          failedRepositoryId = stored.id;
+          repositoryFailed(stored.id, reading, error, "discovery");
           if (reading === "ci") discoveryCiFailures.add(stored.id);
           runtime.metrics?.api("discover_open", "failure");
         }
@@ -878,7 +1018,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       if (stopped) return;
       if (isSqliteBusy(error)) {
         runtime.metrics?.api("discover_open", "failure");
-        diagnose("reconciliation", error);
+        diagnose("reconciliation", error, {
+          operation: "discovery",
+          ...(failedRepositoryId === undefined ? {} : { repositoryId: failedRepositoryId }),
+          reason: "sqlite_busy",
+        });
         return;
       }
       // A rate limit stops the pass for every repository; a full pass is retried in full next cadence.
@@ -888,7 +1032,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       for (const repository of repositories.listEnabledRepositories())
         repositories.recordDiscoveryHealth(repository.id, "open_prs", kind ?? "error");
       runtime.metrics?.api("discover_open", kind === "rate_limited" ? "rate_limited" : "failure");
-      diagnose("reconciliation", error);
+      diagnose("reconciliation", error, {
+        operation: "discovery",
+        ...(failedRepositoryId === undefined ? {} : { repositoryId: failedRepositoryId }),
+        reason: kind ?? failureReason(error),
+      });
     } finally {
       discovering = false;
     }
@@ -1020,8 +1168,17 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     const read: CiReadOptions = {
       reuseNegativeCheckDiagnostics: !fresh,
       waitingMergeabilityLifetimeMs: displayLifetimeMs,
+      reportCoherentDiagnostic: (repositoryId, error) => {
+        const coherent = coherentDiagnosticFields(error);
+        diagnose("reconciliation", error, {
+          operation: "refresh",
+          repositoryId,
+          ...(coherent ?? { reason: failureReason(error) }),
+        });
+      },
     };
     refreshingCi = true;
+    let failedRefreshRepositoryId: string | undefined;
     // A pass that reached its end records success for every enabled repository that did not fail,
     // so an earlier failure clears also for a repository with nothing pending now.
     const failed = new Set<string>();
@@ -1132,14 +1289,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               const observation = refreshed.get(
                 `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
               );
-              if (observation)
+              if (observation) {
                 await applyCiObservation(
                   entry.repository,
                   { ...entry.pending, assignmentMutationGeneration: assignmentGenerations[index]! },
                   observation,
                   management.managementRevision,
                 );
-              else clearCapturedDisplay(displayAuthorities[index]);
+                resetCoherentDiagnostics("refresh", entry.pending.repositoryId, entry.pending.pullRequestNumber);
+              } else clearCapturedDisplay(displayAuthorities[index]);
             }
             repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
           } catch (error) {
@@ -1149,7 +1307,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             // that said nothing, and never recapture buffered results.
             for (const [index, authority] of displayAuthorities.entries())
               clearCapturedDisplay(authority, seenBases[index]);
-            repositoryFailed(eligible[0]!.pending.repositoryId, "ci", error);
+            failedRefreshRepositoryId = eligible[0]!.pending.repositoryId;
+            repositoryFailed(eligible[0]!.pending.repositoryId, "ci", error, "refresh");
             failed.add(eligible[0]!.pending.repositoryId);
           }
         }
@@ -1211,10 +1370,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             observation,
             repository.managementRevision,
           );
+          resetCoherentDiagnostics("refresh", pending.repositoryId, pending.pullRequestNumber);
         } catch (error) {
           if (!managementCurrent()) continue;
           clearCapturedDisplay(displayAuthority, observedBase);
-          repositoryFailed(pending.repositoryId, "ci", error);
+          failedRefreshRepositoryId = pending.repositoryId;
+          repositoryFailed(pending.repositoryId, "ci", error, "refresh");
           failed.add(pending.repositoryId);
         }
       }
@@ -1222,14 +1383,22 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     } catch (error) {
       if (stopped) return;
       if (isSqliteBusy(error)) {
-        diagnose("reconciliation", error);
+        diagnose("reconciliation", error, {
+          operation: "refresh",
+          ...(failedRefreshRepositoryId === undefined ? {} : { repositoryId: failedRefreshRepositoryId }),
+          reason: "sqlite_busy",
+        });
         return;
       }
       const kind = transientFailureKind(error);
       if (kind) recordRateMetric(error);
       for (const repository of repositories.listEnabledRepositories())
         repositories.recordDiscoveryHealth(repository.id, "ci", kind ?? "error");
-      diagnose("reconciliation", error);
+      diagnose("reconciliation", error, {
+        operation: "refresh",
+        ...(failedRefreshRepositoryId === undefined ? {} : { repositoryId: failedRefreshRepositoryId }),
+        reason: kind ?? failureReason(error),
+      });
     } finally {
       refreshingCi = false;
     }
@@ -1254,7 +1423,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         if (!current || current.managed === false || current.managementRevision !== repository.managementRevision)
           continue;
         clearCapturedDisplay(authority);
-        repositoryFailed(authority.repositoryId, "ci", error);
+        repositoryFailed(authority.repositoryId, "ci", error, "refresh");
       }
     }
   };
@@ -1385,7 +1554,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                 observation.headSha,
               );
             } catch (error) {
-              repositoryFailed(repository.id, "completed_reviews", error);
+              repositoryFailed(repository.id, "completed_reviews", error, "discovery");
               recheckFailed = true;
               continue;
             }
@@ -1402,7 +1571,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           if (scope === "all") repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
           runtime.metrics?.api("discover_completed", "success");
         } catch (error) {
-          repositoryFailed(stored.id, "completed_reviews", error);
+          repositoryFailed(stored.id, "completed_reviews", error, "discovery");
           runtime.metrics?.api("discover_completed", "failure");
         }
       }
@@ -1410,7 +1579,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       if (stopped) return;
       if (isSqliteBusy(error)) {
         runtime.metrics?.api("discover_completed", "failure");
-        diagnose("reconciliation", error);
+        diagnose("reconciliation", error, { operation: "discovery", reason: "sqlite_busy" });
         return;
       }
       const kind = transientFailureKind(error);
@@ -1418,7 +1587,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       for (const repository of repositories.listEnabledRepositories())
         repositories.recordDiscoveryHealth(repository.id, "completed_reviews", kind ?? "error");
       runtime.metrics?.api("discover_completed", kind === "rate_limited" ? "rate_limited" : "failure");
-      diagnose("reconciliation", error);
+      diagnose("reconciliation", error, {
+        operation: "discovery",
+        reason: kind ?? failureReason(error),
+      });
     } finally {
       refreshingCompleted = false;
     }

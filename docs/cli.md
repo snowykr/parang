@@ -8,7 +8,9 @@
 | :--- | :--- |
 | `parang status` | Control-plane status |
 | `parang review request <url>` | Queue a manual review of any pull request the account can read |
-| `parang review status <url>` | What the daemon last observed for a pull request, without requesting anything |
+| `parang review status <url>` | Show the daemon's last observation without querying GitHub |
+| `parang review status <url> --inspect-ci` | Compare queued checks with successful Actions attempts using read-only GitHub requests |
+| `ciInspection.reason` | `queued_check_in_successful_actions_attempt` means GitHub still reports a queued job in the same successful workflow attempt. Missing permissions or a changed attempt can leave `status: unknown`. Inspection never overrides CI or restarts work. |
 | `parang review list` / `review show <job-id>` | Review jobs, newest first, and one job with its cancellation identity |
 | `parang review cancel <job-id>` / `review retry <job-id>` | Stop a review; queue a fresh attempt (`--unresolved-post` settles an unresolved POST) |
 | `parang review priority <job-id\|url> <level>` | Change a queued review's priority (`critical`, `high`, `normal`, `low` or -100..100) |
@@ -68,6 +70,7 @@ parang repo update YOUR_ORG/YOUR_REPO --use-webhook false --json
 parang repo update YOUR_ORG/YOUR_REPO --enabled false --json
 parang repo update YOUR_ORG/YOUR_REPO --enabled true --json
 parang review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
+parang review status https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --inspect-ci --json
 parang review status https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --limit 20 --offset 0 --json
 parang review list --repo YOUR_ORG/YOUR_REPO --state RUNNING --limit 20 --offset 0 --json
 parang review list --repo YOUR_ORG/YOUR_REPO --state QUEUED --limit 20 --offset 0 --json

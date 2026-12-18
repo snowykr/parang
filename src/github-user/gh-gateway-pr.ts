@@ -7,7 +7,11 @@ import type {
 } from "./gh-gateway.js";
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import {
+  type CoherentPullRequestObservationDiagnostic,
   CoherentPullRequestObservationError,
+  type CoherentPullRequestObservationFailure,
+  type CoherentPullRequestObservationPhase,
+  createCoherentPullRequestDiagnostic,
   createDescriptionObservationV1,
   type DescriptionObservationV1,
 } from "./pr-intent.js";
@@ -569,12 +573,28 @@ export async function getCoherentPullRequestObservation(
   assertHeadSha(expectedHeadSha);
   if (typeof observeChecks !== "function") throw new TypeError("A pull request check observer is required");
 
+  const diagnostic = (
+    kind: CoherentPullRequestObservationFailure,
+    phase: CoherentPullRequestObservationPhase,
+    observedHeadSha: string,
+  ): CoherentPullRequestObservationDiagnostic =>
+    createCoherentPullRequestDiagnostic({
+      reason: kind,
+      phase,
+      pullRequestNumber: pr.number,
+      expectedHeadSha,
+      observedHeadSha,
+    });
   const before = await getPullRequest(run, pr);
   onHeadRead?.(before.headRefOid);
   onBaseRead?.(before.baseRefOid);
   const expectedHead = expectedHeadSha.toLowerCase();
   if (before.headRefOid.toLowerCase() !== expectedHead) {
-    throw new CoherentPullRequestObservationError("expected_head_mismatch");
+    throw new CoherentPullRequestObservationError(
+      "expected_head_mismatch",
+      undefined,
+      diagnostic("expected_head_mismatch", "initial_head", before.headRefOid),
+    );
   }
   const description = descriptionObservation(before);
   const checks = await observeChecks(pr, expectedHeadSha);
@@ -584,16 +604,32 @@ export async function getCoherentPullRequestObservation(
   const mergeabilityObservedAt = new Date(Date.now()).toISOString();
 
   if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase()) {
-    throw new CoherentPullRequestObservationError("head_drift");
+    throw new CoherentPullRequestObservationError(
+      "head_drift",
+      undefined,
+      diagnostic("head_drift", "reread", after.headRefOid),
+    );
   }
   if (after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase()) {
-    throw new CoherentPullRequestObservationError("base_drift");
+    throw new CoherentPullRequestObservationError(
+      "base_drift",
+      undefined,
+      diagnostic("base_drift", "reread", after.headRefOid),
+    );
   }
   if (after.state !== before.state || after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase()) {
-    throw new CoherentPullRequestObservationError("state_drift");
+    throw new CoherentPullRequestObservationError(
+      "state_drift",
+      undefined,
+      diagnostic("state_drift", "reread", after.headRefOid),
+    );
   }
   if (after.isDraft !== before.isDraft) {
-    throw new CoherentPullRequestObservationError("draft_drift");
+    throw new CoherentPullRequestObservationError(
+      "draft_drift",
+      undefined,
+      diagnostic("draft_drift", "reread", after.headRefOid),
+    );
   }
   let afterDigest: string | undefined;
   try {
@@ -602,7 +638,11 @@ export async function getCoherentPullRequestObservation(
     // A description that no longer projects has changed too.
   }
   if (afterDigest !== description.observedDescriptionDigest) {
-    throw new CoherentPullRequestObservationError("description_drift", after.baseRefOid);
+    throw new CoherentPullRequestObservationError(
+      "description_drift",
+      after.baseRefOid,
+      diagnostic("description_drift", "reread", after.headRefOid),
+    );
   }
 
   return Object.freeze({
@@ -827,12 +867,18 @@ async function awaitingWorkflowApproval(
   return false;
 }
 
-async function collectPullRequestRollup(
+export async function collectPullRequestRollup(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
 ): Promise<
-  Readonly<{ head: string; base: string; contexts: readonly MappedRollupContext[]; ciApprovalWaiting: boolean }>
+  Readonly<{
+    head: string;
+    base: string;
+    contexts: readonly MappedRollupContext[];
+    rollupState: string | null;
+    ciApprovalWaiting: boolean;
+  }>
 > {
   assertPullRequestRef(pr);
   if (expectedHeadSha !== undefined) assertHeadSha(expectedHeadSha);
@@ -870,6 +916,8 @@ async function collectPullRequestRollup(
   assertHeadSha(commitOid);
   if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
   const rollup = commit.statusCheckRollup;
+  const rollupState = rollup === null ? null : nullableString(object(rollup).state, "statusCheckRollup.state");
+  let stateMatches = true;
   let page = rollup === null ? null : rollupPage(object(rollup).contexts);
   const contexts = [...(page?.nodes ?? [])];
   let pages = 1;
@@ -901,6 +949,8 @@ async function collectPullRequestRollup(
     if (nextOid !== commitOid) throw new Error("gh GraphQL status-check rollup commit changed during pagination");
     const nextRollup = nextCommit.statusCheckRollup;
     if (nextRollup === null) throw new Error("gh GraphQL status-check rollup disappeared during pagination");
+    const nextRollupState = nullableString(object(nextRollup).state, "statusCheckRollup.state");
+    if (nextRollupState !== rollupState) stateMatches = false;
     page = rollupPage(object(nextRollup).contexts);
     contexts.push(...page.nodes);
     pages += 1;
@@ -910,6 +960,7 @@ async function collectPullRequestRollup(
     head: headRefOid,
     base: baseRefOid,
     contexts: mapped,
+    rollupState: stateMatches ? rollupState : null,
     // The hint applies only when GitHub selected no contexts, or only pending ones.
     ciApprovalWaiting:
       mapped.every(({ check }) => check.bucket === "pending") &&

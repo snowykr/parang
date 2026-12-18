@@ -119,6 +119,42 @@ export interface ControlReviewAttemptFilter {
   readonly offset: number;
 }
 
+/** The bounded local identity passed to an explicit `review.status --inspect-ci` read-only GitHub check. */
+export interface CiInspectionRequest {
+  readonly repository: {
+    readonly id: string;
+    readonly host: string;
+    readonly owner: string;
+    readonly name: string;
+  };
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string | null;
+  readonly observedAt: string;
+}
+
+/** One bounded diagnostic, or unknown when GitHub could not confirm the queued-check explanation. */
+export type CiInspection =
+  | {
+      readonly status: "confirmed";
+      readonly reason: "queued_check_in_successful_actions_attempt";
+      readonly check: { readonly name: string; readonly link: string | null };
+      readonly workflowRunLink: string | null;
+      readonly observedAt: string;
+      readonly message: string;
+    }
+  | {
+      readonly status: "unknown";
+      readonly reason: null;
+      readonly check: null;
+      readonly workflowRunLink: null;
+      readonly observedAt: string;
+      readonly message: null;
+    };
+
+/** Explicit, read-only CI inspection capability injected into the control service. */
+export type CiInspector = (request: CiInspectionRequest) => Promise<CiInspection>;
+
 /** The attempt history page bounds of `review.attempts`. */
 export const reviewAttemptsDefaultLimit = 200;
 export const reviewAttemptsMaximumLimit = 500;

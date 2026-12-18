@@ -311,7 +311,7 @@ const controlCommands: readonly OperationalCommand[] = [
   {
     kind: "control",
     path: ["review", "status"],
-    usage: "review status <url> [--limit <n>] [--offset <n>]",
+    usage: "review status <url> [--limit <n>] [--offset <n>] [--inspect-ci]",
     summary: "Show the last locally observed PR head, disposition and review history without requesting a review.",
     details: [
       "Read-only daemon data: never fetches GitHub, registers repositories or admits reviews. Remote access and current remote head are not checked.",
@@ -320,17 +320,20 @@ const controlCommands: readonly OperationalCommand[] = [
       "Current job is the newest request for the observed head, independent of history pagination; completed does not guarantee publication.",
       "History defaults to 20 jobs (1..500), newest requests first; offset defaults to 0. Old-head jobs remain evidence, not current status.",
       "Publication fields describe the job's current evidence epoch; older retained publication records are not projected.",
+      "--inspect-ci explicitly performs a bounded, read-only GitHub check for a queued check under a successful Actions attempt; it never retries jobs or changes review eligibility.",
     ],
     operation: "review.status",
     positionals: [positional("url", "HTTPS GitHub pull-request URL", urlValue)],
     options: [
       option("limit", "Maximum history jobs (default 20)", integerValue(1, 500), "1..500"),
       option("offset", "Skip history jobs (default 0)", nonnegativeIntegerValue, "nonnegative-int"),
+      flag("inspect-ci", "Explicit read-only GitHub queued-check inspection"),
     ],
     input: ({ positionals, options }) => ({
       url: positionals[0] as string,
       ...(options.limit === undefined ? {} : { limit: options.limit as number }),
       ...(options.offset === undefined ? {} : { offset: options.offset as number }),
+      ...(options["inspect-ci"] === true ? { inspectCi: true } : {}),
     }),
   },
   {

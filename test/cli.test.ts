@@ -264,6 +264,7 @@ test("review status help documents blocked disposition without accessing the dae
     "Distinguishes never_seen, registered_no_review, stale_head, ambiguous_head, active, queued, completed, failed, stopped and blocked.",
   );
   expect(output.stdout.at(-1)).toContain("never fetches GitHub, registers repositories or admits reviews");
+  expect(output.stdout.at(-1)).toContain("--inspect-ci");
   expect(calls).toEqual([]);
   expect(output.stderr).toEqual([]);
 });
@@ -381,6 +382,26 @@ test("every operational command routes exact protocol operation and payload", as
       argv: ["review", "request", "https://github.com/acme/widget/pull/23", "--json"],
       operation: "review.request",
       input: { url: "https://github.com/acme/widget/pull/23" },
+    },
+    {
+      argv: ["review", "status", "https://github.com/acme/widget/pull/23", "--json"],
+      operation: "review.status",
+      input: { url: "https://github.com/acme/widget/pull/23" },
+    },
+    {
+      argv: [
+        "review",
+        "status",
+        "https://github.com/acme/widget/pull/23",
+        "--inspect-ci",
+        "--limit",
+        "5",
+        "--offset",
+        "2",
+        "--json",
+      ],
+      operation: "review.status",
+      input: { url: "https://github.com/acme/widget/pull/23", limit: 5, offset: 2, inspectCi: true },
     },
     {
       argv: ["review", "list", "--repo", "widget", "--state", "RUNNING", "--json"],
@@ -614,6 +635,10 @@ test("syntax and value validation finish before control access", async () => {
     ["review", "cancel", "job", "--queued-at", "not-a-time", "--after-attempt", "0"],
     ["review", "cancel", "job", "--queued-at", "2026-10-12T14:00:00Z"],
     ["review", "request", "not-a-url"],
+    ["review", "status", "--inspect-ci"],
+    ["review", "status", "https://github.com/acme/widget/pull/1", "--inspect-ci=true"],
+    ["review", "status", "https://github.com/acme/widget/pull/1", "--inspect-ci", "false"],
+    ["review", "status", "https://github.com/acme/widget/pull/1", "--inspect-ci", "--inspect-ci"],
     ["review", "priority", "job"],
     ["review", "priority", "job", "urgent"],
     ["review", "priority", "job", "101"],
@@ -4429,6 +4454,163 @@ test("#329 review dismiss refuses a malformed merged generation before the adapt
     database.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("#396 review status --inspect-ci is explicit and keeps local and authenticated endpoint output identical", async () => {
+  const url = "https://github.com/acme/widget/pull/7";
+  const headSha = "a".repeat(40);
+  const baseSha = "b".repeat(40);
+  const observedAt = "2026-12-18T00:00:00.000Z";
+  type CiInspectionFixture =
+    | {
+        readonly status: "confirmed";
+        readonly reason: "queued_check_in_successful_actions_attempt";
+        readonly check: Readonly<{ readonly name: string; readonly link: string | null }>;
+        readonly workflowRunLink: string | null;
+        readonly observedAt: string;
+        readonly message: string;
+      }
+    | {
+        readonly status: "unknown";
+        readonly reason: null;
+        readonly check: null;
+        readonly workflowRunLink: null;
+        readonly observedAt: string;
+        readonly message: null;
+      };
+  const confirmed: CiInspectionFixture = {
+    status: "confirmed",
+    reason: "queued_check_in_successful_actions_attempt",
+    check: {
+      name: "Affected path validation / test:packages/coding-agent/test/sdk-downgrade-rollback.test.ts",
+      link: "https://github.com/acme/widget/runs/153608939094",
+    },
+    workflowRunLink: "https://github.com/acme/widget/actions/runs/49836882299",
+    observedAt: "2026-12-18T01:02:03.000Z",
+    message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+  };
+  const unknown: CiInspectionFixture = {
+    status: "unknown",
+    reason: null,
+    check: null,
+    workflowRunLink: null,
+    observedAt: "2026-12-18T01:02:03.000Z",
+    message: null,
+  };
+  const job = {
+    id: "job-7",
+    repositoryId: "acme/widget",
+    pullRequestNumber: 7,
+    pullRequestUrl: url,
+    headSha,
+    baseSha,
+    state: "QUEUED",
+    priority: 0,
+    requestedAt: observedAt,
+    cancellable: false,
+    cancellation: null,
+  };
+  const reader: ControlReviewReader = {
+    repository: (host, owner, name) =>
+      host === "github.com" && owner.toLowerCase() === "acme" && name.toLowerCase() === "widget"
+        ? { id: "acme/widget", owner: "acme", name: "widget" }
+        : null,
+    observedHead: () => ({ sha: headSha, observedAt, source: "ci_observation" as const }),
+    list: (filter) =>
+      [job]
+        .filter(
+          (value) =>
+            (filter.repositoryId === undefined || value.repositoryId === filter.repositoryId) &&
+            (filter.state === undefined || value.state === filter.state) &&
+            (filter.pullRequestNumber === undefined || value.pullRequestNumber === filter.pullRequestNumber) &&
+            (filter.headSha === undefined || value.headSha.toLowerCase() === filter.headSha.toLowerCase()),
+        )
+        .slice(filter.offset ?? 0, (filter.offset ?? 0) + (filter.limit ?? 200)),
+    get: (jobId) => (jobId === job.id ? job : undefined),
+    attempts: () => [],
+  };
+  const forbidden = () => {
+    throw new Error("Review status is read only");
+  };
+  const requests: unknown[] = [];
+  let inspection: CiInspectionFixture = confirmed;
+  const host = createControlService(
+    new Proxy({} as DashboardControl, { get: forbidden }),
+    { list: async () => [], add: forbidden, remove: () => false, status: forbidden } as unknown as RepositoryCliApi,
+    reader,
+    async (request: unknown) => {
+      requests.push(request);
+      return inspection;
+    },
+  );
+  const token = "control-token-for-inspect-ci-parity";
+  const endpoint = "https://parang.test";
+  const handler = createControlHandler({ token, service: host });
+  const remote = createControlClient({
+    endpoint,
+    token,
+    fetch: async (input, init) => handler(new Request(input, init)),
+  });
+  const run = async (argv: readonly string[]) => {
+    const output = fakeIo();
+    const code = await runCli(argv, {
+      io: output.io,
+      createControl: (value) => {
+        if (value === undefined) return host;
+        expect(value).toBe(endpoint);
+        return remote;
+      },
+    });
+    return { code, output };
+  };
+  const data = (result: Awaited<ReturnType<typeof run>>) => {
+    expect(result.output.stderr).toEqual([]);
+    expect(result.code).toBe(0);
+    return (JSON.parse(result.output.stdout[0]!) as { ok: true; data: Record<string, unknown> }).data;
+  };
+
+  // Ordinary status keeps its shape and makes no inspection call on either path.
+  const localDefault = data(await run(["review", "status", url, "--json"]));
+  const remoteDefault = data(await run(["review", "status", url, "--endpoint", endpoint, "--json"]));
+  expect(remoteDefault).toEqual(localDefault);
+  expect(localDefault).not.toHaveProperty("ciInspection");
+  expect(requests).toEqual([]);
+
+  // The explicit flag forwards inspectCi:true and returns the same bounded projection locally and remotely.
+  const local = data(await run(["review", "status", url, "--inspect-ci", "--json"]));
+  expect(local).toMatchObject({ ciInspection: confirmed });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({
+    repository: { id: "acme/widget", host: "github.com", owner: "acme", name: "widget" },
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    observedAt,
+  });
+  const remoteData = data(await run(["review", "status", url, "--inspect-ci", "--endpoint", endpoint, "--json"]));
+  expect(remoteData).toEqual(local);
+  expect(requests).toHaveLength(2);
+
+  // Human output is the same inspection projection without the JSON envelope.
+  const humanLocal = await run(["review", "status", url, "--inspect-ci"]);
+  expect(humanLocal.code).toBe(0);
+  expect(humanLocal.output.stderr).toEqual([]);
+  expect(JSON.parse(humanLocal.output.stdout[0]!)).toEqual(local);
+  const humanRemote = await run(["review", "status", url, "--inspect-ci", "--endpoint", endpoint]);
+  expect(JSON.parse(humanRemote.output.stdout[0]!)).toEqual(local);
+
+  // Unknown inspection data is serialized identically on both paths.
+  inspection = unknown;
+  const unknownLocal = data(await run(["review", "status", url, "--inspect-ci", "--json"]));
+  expect(unknownLocal).toMatchObject({ ciInspection: unknown });
+  const unknownRemote = data(await run(["review", "status", url, "--inspect-ci", "--endpoint", endpoint, "--json"]));
+  expect(unknownRemote).toEqual(unknownLocal);
+
+  // The daemon validates inspectCi again behind the authenticated endpoint.
+  await expect(remote.execute("review.status", { url, inspectCi: "yes" })).rejects.toMatchObject({ code: "USAGE" });
+  await expect(remote.execute("review.status", { url, inspectCi: true, extra: true })).rejects.toMatchObject({
+    code: "USAGE",
+  });
 });
 
 test("#057reg review attempts refuses explicit null paging behind the authenticated endpoint", async () => {

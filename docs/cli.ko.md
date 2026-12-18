@@ -8,7 +8,9 @@
 | :--- | :--- |
 | `parang status` | control plane 상태 |
 | `parang review request <url>` | 계정이 읽을 수 있는 PR의 수동 리뷰를 대기열에 넣음 |
-| `parang review status <url>` | 아무것도 요청하지 않고, daemon이 그 PR에서 마지막으로 관찰한 내용 |
+| `parang review status <url>` | GitHub를 다시 조회하지 않고 daemon이 마지막으로 관찰한 내용을 표시 |
+| `parang review status <url> --inspect-ci` | GitHub에서 대기 중인 체크와 성공한 Actions 실행을 읽기 전용으로 대조 |
+| `ciInspection.reason` | `queued_check_in_successful_actions_attempt`는 같은 시도의 상위 워크플로가 성공했지만 GitHub에서 개별 작업이 아직 대기 중임을 뜻합니다. `status: unknown`은 권한 부족이나 실행 변경 등으로 확인할 수 없다는 뜻입니다. 조회는 CI 판정을 바꾸거나 작업을 재시작하지 않습니다. |
 | `parang review list` / `review show <job-id>` | 리뷰 작업 목록(최신순)과 취소 식별자를 포함한 작업 하나 |
 | `parang review cancel <job-id>` / `review retry <job-id>` | 리뷰 중지, 새 시도 대기열 추가(`--unresolved-post`는 확정되지 않은 POST를 정리) |
 | `parang review priority <job-id\|url> <level>` | 대기 중인 리뷰의 우선순위 변경(`critical`, `high`, `normal`, `low` 또는 -100..100) |
@@ -68,6 +70,7 @@ parang repo update YOUR_ORG/YOUR_REPO --use-webhook false --json
 parang repo update YOUR_ORG/YOUR_REPO --enabled false --json
 parang repo update YOUR_ORG/YOUR_REPO --enabled true --json
 parang review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
+parang review status https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --inspect-ci --json
 parang review status https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --limit 20 --offset 0 --json
 parang review list --repo YOUR_ORG/YOUR_REPO --state RUNNING --limit 20 --offset 0 --json
 parang review list --repo YOUR_ORG/YOUR_REPO --state QUEUED --limit 20 --offset 0 --json
