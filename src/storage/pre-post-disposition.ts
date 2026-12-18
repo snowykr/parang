@@ -406,12 +406,13 @@ export function readPrePostDispositions(
             AND receipt.reason = 'runtime_pre_post_binding'
             AND receipt.evidence = 'authenticated_publisher_exact_unfenced_intent'
           LIMIT 1) AS exact_pre_post_publisher_login,
-        EXISTS (SELECT 1 FROM compute_environment_reservations remote
-          WHERE remote.claim_token = actions.owner_claim_token
-            AND remote.job_id = owner_job.id
-            AND remote.environment_id <> 'local'
-            AND (remote.started_at IS NULL OR remote.accepted_at IS NULL
-              OR remote.seal_identity_digest IS NOT intent.identity_digest)) AS has_remote_seal_conflict,
+        NOT EXISTS (SELECT 1 FROM compute_environment_reservations reservation
+          WHERE reservation.claim_token = actions.owner_claim_token
+            AND reservation.job_id = owner_job.id
+            AND reservation.environment_id = owner_run.environment_id
+            AND (reservation.environment_id = 'local' OR (
+              reservation.started_at IS NOT NULL AND reservation.accepted_at IS NOT NULL
+              AND reservation.seal_identity_digest = intent.identity_digest))) AS has_remote_seal_conflict,
         EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 hold
           WHERE hold.repository_id = actions.repository_id
             AND hold.pull_request_number = actions.pull_request_number
