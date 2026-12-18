@@ -1,6 +1,7 @@
-import type { RepositoryConfig } from "../config/types.js";
+import { type RepositoryConfig, requiresPassedCi } from "../config/types.js";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRequest, CommandResult, CommandRunner } from "../github-user/types.js";
+import { optionalCiFingerprint } from "../storage/repository-types.js";
 import {
   CommandNotStartedError,
   type NativeCommandProcess,
@@ -444,6 +445,24 @@ export function ciStatus(repository: CiPolicy, checks: readonly CiCheck[]): "PAS
   const required = new Set(repository.requiredCiChecks ?? []);
   const failed = (check: CiCheck): boolean => check.bucket === "fail" || check.bucket === "FAIL";
   return checks.some((check) => failed(check) || (required.has(check.name) && failed(check))) ? "FAILED" : "PENDING";
+}
+export function observedCiStatus(
+  repository: CiPolicy,
+  checks: readonly CiCheck[],
+  checksObserved: boolean,
+): "PASSED" | "FAILED" | "PENDING" {
+  return checksObserved ? ciStatus(repository, checks) : "PENDING";
+}
+export function observedCiFingerprint(
+  repository: Pick<CiPolicy, "requirePassedCi" | "requiredCiChecks">,
+  headSha: string,
+  baseSha: string,
+  checks: readonly (CiCheck & { readonly running?: boolean })[],
+  checksObserved: boolean,
+): string {
+  if (checksObserved && requiresPassedCi(repository))
+    return ciAuthorizationFingerprint(repository, headSha, baseSha, checks);
+  return optionalCiFingerprint(headSha, baseSha);
 }
 export function storedReviewConfigId(repository: RepositoryConfig): string {
   if (repository.reviewConfigId === undefined || repository.reviewConfigId.length === 0)

@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
@@ -1975,7 +1977,7 @@ for (const successorKind of [
         successor = null;
       } else if (successorKind === "policy rotation") {
         const current = repositories.getRepository(repository.id)!;
-        const input = { ...current, requirePassedCi: false };
+        const input = { ...current, ciSource: "graphql_status_check_rollup" as const };
         const nextReviewConfigId = policyReviewConfigId(input, "github.com");
         expect(nextReviewConfigId).not.toBe(current.reviewConfigId);
         expect(
@@ -5766,7 +5768,7 @@ test("auto-self CI observation carries explicit epoch and principal, waits for r
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    repositories.upsertRepository({ ...autoSelfRepository, requirePassedCi: false });
+    repositories.upsertRepository({ ...autoSelfRepository, requirePassedCi: true });
     const request = autoSelfRequest();
     repositories.upsertReviewRequest(request);
     repositories.clearReviewRequest(repository.id, 7, "review_request_removed", request.headSha, "assignment");
@@ -5799,7 +5801,7 @@ test("auto-self CI observation carries explicit epoch and principal, waits for r
         autoSelfReviewHost: request.autoSelfReviewHost,
       },
     ]);
-    const queued = processCiObservation(repositories, { ...observation, running: false }).job;
+    const queued = processCiObservation(repositories, { ...observation, status: "PASSED", running: false }).job;
     expect(queued).toMatchObject({
       state: "QUEUED",
       requestAuthority: "auto_self",
@@ -6774,6 +6776,8 @@ test("repository CI policy persists and permits a failing exact head without rev
         listed: true,
         managed: true,
         managementRevision: 0,
+        ciPolicyRevision: 0,
+        ciEnforcementGeneration: 0,
         prNotices: true,
         useWebhook: false,
         ciSource: "rest_check_runs",
@@ -6889,6 +6893,8 @@ test("contiguous storage migrations preserve existing repositories", async () =>
       ...(repositoryBefore as Record<string, unknown>),
       managed: 1,
       management_revision: 0,
+      ci_policy_revision: 0,
+      ci_enforcement_generation: 0,
     });
     expect(migrated.sqlite.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual(
       snapshotBefore,
@@ -13564,6 +13570,166 @@ test("local restart recovery only touches claims captured before new admission",
     expect(
       database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(current.claimToken),
     ).toEqual({ state: "OPEN" });
+  } finally {
+    database.close();
+  }
+});
+
+const repositoryPolicyGateway: GhGateway = {
+  verifyUser: async () => {
+    throw new Error("unexpected GitHub user verification");
+  },
+  getPullRequest: async () => {
+    throw new Error("unexpected GitHub pull request read");
+  },
+  getPullRequestChecks: async () => {
+    throw new Error("unexpected GitHub checks read");
+  },
+  run: async () => {
+    throw new Error("unexpected GitHub command");
+  },
+};
+
+const policyRepositorySettings = {
+  ...repositorySettings,
+  externalId: `${repositorySettings.owner}/${repositorySettings.name}`,
+};
+const policyRepository = {
+  ...repository,
+  ...policyRepositorySettings,
+  reviewConfigId: policyReviewConfigId(policyRepositorySettings, "github.com"),
+};
+const policyReviewIdentity = { ...reviewIdentity, reviewConfigId: policyRepository.reviewConfigId };
+
+function repositoryPolicyApi(repositories: Repositories) {
+  return createProductionRepositoryCliApi({
+    config: { providers: {} },
+    repositories,
+    gateway: repositoryPolicyGateway,
+    webhookUrl: "",
+    webhookSecret: "",
+  });
+}
+
+test("relaxing require passed CI preserves the review identity and a running claim without requeue", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    repositories.upsertRepository({
+      ...policyRepository,
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: true,
+    });
+    const before = repositories.getRepository(policyRepository.id)!;
+    const head = "a".repeat(40);
+    const requestEpoch = "2026-08-21T00:00:00.000Z";
+    const snapshot = recordCurrentCiSnapshot(repositories, policyRepository.id, 7, head, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(
+      policyRepository.id,
+      7,
+      head,
+      { ...policyReviewIdentity, requestEpoch },
+      snapshot,
+      false,
+      0,
+      "manual",
+    );
+    if (!job) throw new Error("expected a queued review");
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected a running review");
+    const jobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id);
+    const runBefore = database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(running.claimToken);
+    const relaxed = await repositoryPolicyApi(repositories).update!(policyRepository.id, { requirePassedCi: false });
+    expect(relaxed).toMatchObject({ reviewsRequeued: false, repository: { requirePassedCi: false } });
+    const after = repositories.getRepository(policyRepository.id)!;
+    expect(after.requirePassedCi).toBe(false);
+    expect(after.reviewConfigId).toBe(before.reviewConfigId);
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id)).toEqual(jobBefore);
+    expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(running.claimToken)).toEqual(runBefore);
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ?")
+        .get(policyRepository.id),
+    ).toEqual({ count: 1 });
+    expect(repositories.heartbeatReviewJob(running.id, running.claimToken)).toBe("renewed");
+  } finally {
+    database.close();
+  }
+});
+
+test("reversing a require passed CI relaxation requires fresh exact-head proof before claim", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    repositories.upsertRepository({
+      ...policyRepository,
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: true,
+    });
+    const initial = repositories.getRepository(policyRepository.id)!;
+    const initialConfigId = initial.reviewConfigId;
+    const initialPolicyDigest = initial.policyDigest;
+    if (initialConfigId === undefined || initialPolicyDigest === undefined)
+      throw new Error("expected initial repository policy identity");
+    const head = "a".repeat(40);
+    const requestEpoch = "2026-08-21T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    const oldSnapshot = recordCurrentCiSnapshot(repositories, policyRepository.id, 7, head, "PASSED");
+    const initialJob = repositories.enqueueReviewForPassedHead(
+      policyRepository.id,
+      7,
+      head,
+      { ...policyReviewIdentity, requestEpoch },
+      oldSnapshot,
+      false,
+      0,
+      "assignment",
+    );
+    if (!initialJob) throw new Error("expected initial review");
+    const initialClaim = repositories.claimNextReviewJob();
+    if (!initialClaim?.claimToken) throw new Error("expected initial claim");
+    const api = repositoryPolicyApi(repositories);
+    const relaxed = await api.update!(policyRepository.id, { requirePassedCi: false });
+    expect(relaxed.reviewsRequeued).toBe(false);
+    expect(repositories.getRepository(policyRepository.id)?.reviewConfigId).toBe(initialConfigId);
+    const strengthened = await api.update!(policyRepository.id, { requirePassedCi: true });
+    expect(strengthened.repository.requirePassedCi).toBe(true);
+    const current = repositories.getRepository(policyRepository.id)!;
+    const currentConfigId = current.reviewConfigId;
+    if (currentConfigId === undefined) throw new Error("expected strengthened repository policy identity");
+    expect(currentConfigId).not.toBe(initialConfigId);
+    expect(
+      database.sqlite
+        .query<{ review_config_id: string; policy_digest: string }, [string]>(
+          "SELECT review_config_id, policy_digest FROM ci_snapshots WHERE id = ?",
+        )
+        .get(oldSnapshot),
+    ).toEqual({ review_config_id: initialConfigId, policy_digest: initialPolicyDigest });
+    const replacement = database.sqlite
+      .query<{ id: string; state: string; review_config_id: string }, [string, string]>(
+        "SELECT id, state, review_config_id FROM review_jobs WHERE repository_id = ? AND review_config_id = ? AND state = 'QUEUED' ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(policyRepository.id, currentConfigId);
+    expect(replacement).toMatchObject({ state: "QUEUED", review_config_id: currentConfigId });
+    if (replacement === null || replacement === undefined) throw new Error("expected queued replacement review");
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    recordCurrentCiSnapshot(repositories, policyRepository.id, 7, head, "PASSED");
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: replacement.id,
+      state: "RUNNING",
+      reviewConfigId: currentConfigId,
+    });
   } finally {
     database.close();
   }

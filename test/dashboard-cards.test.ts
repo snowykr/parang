@@ -7298,6 +7298,148 @@ test("#324 CI Off never turns an approval hold into an Inactive blocker", async 
   }
 });
 
+const optionalCiBlockedBadges = ["CI in progress", "CI approval waiting", "CI failed"];
+function expectNoOptionalCiBlocker(
+  view: ReturnType<typeof drawOnly>,
+  expected: { readonly lane: "Queued"; readonly kind?: DashboardCard["kind"]; readonly jobId?: string },
+): void {
+  expect(view.lane).toBe(expected.lane);
+  if (expected.kind !== undefined) expect(view.card.kind).toBe(expected.kind);
+  if (expected.jobId !== undefined) expect(view.card).toMatchObject({ jobId: expected.jobId });
+  expect(view.card.kind).not.toBe("CI_BLOCKED");
+  expect(view.card.kind).not.toBe("RUNNING");
+  expect(view.card).not.toMatchObject({ gate: { kind: "CI_RUNNING" } });
+  expect(view.card).not.toMatchObject({ gate: { kind: "CI_FAILED" } });
+  expect(view.card).not.toMatchObject({ tag: "CI RUNNING" });
+  expect(view.card).not.toMatchObject({ tag: "CI APPROVAL WAITING" });
+  expect(view.card).not.toMatchObject({ tag: "CI BLOCKED" });
+  expect(view.card).not.toMatchObject({ tag: "CI FAILED" });
+  expect(optionalCiBlockedBadges).not.toContain(view.badge?.textContent);
+  expect(view.reasons).toEqual([]);
+  expect(view.rendered.textContent).not.toContain("Waiting for CI checks to finish.");
+  expect(view.rendered.textContent).not.toContain(CI_FAILED_WAIT);
+}
+
+test("#314 CI Off queued jobs with running, failed+running or missing CI stay Queued without a CI blocker", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    for (const [number, status, running] of [
+      [710, "PENDING", true],
+      [711, "FAILED", true],
+      [712, "PENDING", false],
+    ] as const) {
+      const sha = head(String(number % 10));
+      const queued = queueAutomaticJob(database, repositories, number, sha, false);
+      recordCurrentCiSnapshot(repositories, repository.id, number, sha, status, undefined, running, undefined, {
+        ...identity,
+        displayCiObservedAt: new Date().toISOString(),
+      });
+      confirmDashboardHead(repositories, number, sha);
+      expectNoOptionalCiBlocker(drawOnly(app, repositories, number), {
+        lane: "Queued",
+        kind: "QUEUED",
+        jobId: queued.id,
+      });
+    }
+
+    const missingSha = head("9");
+    const missing = queueAutomaticJob(database, repositories, 713, missingSha, false);
+    database.sqlite.query("UPDATE review_jobs SET ci_snapshot_id = NULL WHERE id = ?").run(missing.id);
+    database.sqlite
+      .query("DELETE FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ?")
+      .run(repository.id, 713);
+    confirmDashboardHead(repositories, 713, missingSha);
+    expectNoOptionalCiBlocker(drawOnly(app, repositories, 713), {
+      lane: "Queued",
+      kind: "QUEUED",
+      jobId: missing.id,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#314 CI Off request-only cards never project CI running, approval or failure", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const scenarios = [
+      { number: 714, status: "PENDING", running: true, approvalWaiting: false },
+      { number: 715, status: "FAILED", running: true, approvalWaiting: false },
+      { number: 716, status: "PENDING", running: false, approvalWaiting: true },
+      { number: 717, status: "PENDING", running: true, approvalWaiting: true },
+      { number: 718, status: "FAILED", running: false, approvalWaiting: false },
+      { number: 719, status: undefined, running: false, approvalWaiting: false },
+    ] as const;
+    for (const scenario of scenarios) {
+      const sha = head(String(scenario.number % 10));
+      repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
+        repositoryId: repository.id,
+        pullRequestNumber: scenario.number,
+        headSha: sha,
+        source: "poll",
+      });
+      if (scenario.status !== undefined) {
+        recordCurrentCiSnapshot(
+          repositories,
+          repository.id,
+          scenario.number,
+          sha,
+          scenario.status,
+          undefined,
+          scenario.running,
+          undefined,
+          { ...identity, displayCiObservedAt: new Date().toISOString() },
+          scenario.approvalWaiting,
+        );
+      }
+      confirmDashboardHead(repositories, scenario.number, sha);
+      expectNoOptionalCiBlocker(drawOnly(app, repositories, scenario.number), { lane: "Queued" });
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("#314 CI Off moves a running-CI queued job to In progress only on a real claim", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 720;
+    const sha = head("a");
+    const queued = queueAutomaticJob(database, repositories, number, sha, false);
+    recordCurrentCiSnapshot(repositories, repository.id, number, sha, "FAILED", undefined, true, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    confirmDashboardHead(repositories, number, sha);
+    expectNoOptionalCiBlocker(drawOnly(app, repositories, number), {
+      lane: "Queued",
+      kind: "QUEUED",
+      jobId: queued.id,
+    });
+    expect(drawOnly(app, repositories, number).badge?.textContent).not.toBe("In progress");
+
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).toMatchObject({ id: queued.id, state: "RUNNING", requestAuthority: "assignment" });
+    if (!claimed?.claimToken) throw new Error("expected a real claim of the optional CI job");
+    expect(drawOnly(app, repositories, number).badge?.textContent).toBe("Preparing");
+    expect(repositories.reserveLocalExecution(claimed.id, claimed.claimToken, "a".repeat(64))).toBeTrue();
+    expect(repositories.openLocalResultHandoff(claimed.id, claimed.claimToken)).toBeTrue();
+    expect(
+      repositories.recordLocalExecutionAdmission(claimed.id, claimed.claimToken, new Date().toISOString()),
+    ).toBeTrue();
+    const running = drawOnly(app, repositories, number);
+    expect(running.card).toMatchObject({ kind: "RUNNING", lane: "In progress", jobId: queued.id });
+    expect(running.lane).toBe("In progress");
+    expect(running.badge?.textContent).toBe("In progress");
+  } finally {
+    database.close();
+  }
+});
+
 // #377: status badges read in sentence case at the display boundary; CI/SSH stay acronyms and
 // the canonical uppercase tags stay on the wire.
 function sentenceCaseCard(number: number, fields: Record<string, unknown>): DashboardCard {

@@ -876,6 +876,10 @@ export interface RepositoryInput {
   readonly useWebhook?: boolean;
   readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
   readonly requirePassedCi?: boolean;
+  /** Monotonic policy-edit revision; false<->true CI policy transitions advance it. */
+  readonly ciPolicyRevision?: number;
+  /** Last CI-strengthening generation; passed-CI identity uses it, never the switch. */
+  readonly ciEnforcementGeneration?: number;
   readonly requiredCiChecks?: readonly string[];
   /** New automatic self admission defaults ON; OFF leaves admitted work intact. */
   readonly autoSelfReview?: boolean;
@@ -1695,6 +1699,21 @@ export interface ReviewIdentity {
   readonly ciFingerprint?: string;
   readonly observedDescriptionDigest?: string;
   readonly projectionDigest?: string;
+}
+
+/**
+ * Domain-separated non-proof fingerprint for a PR-only admission while passed CI
+ * is not required. It occupies the existing 64-hex identity field without
+ * claiming any CI conclusion; no consumer may interpret it as PASSED evidence.
+ */
+export function optionalCiFingerprint(headSha: string, baseSha: string): string {
+  return sha256Hex(
+    canonicalizeJson({
+      kind: "ci-not-required-v1",
+      headSha: headSha.toLowerCase(),
+      baseSha: baseSha.toLowerCase(),
+    }),
+  );
 }
 
 /**

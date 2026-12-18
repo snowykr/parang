@@ -17,10 +17,11 @@ import {
   startDaemonLifecycle as startControlPlaneLifecycle,
 } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
-import { createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
+import { createProductionRepositoryCliApi, createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
 import { canonicalizeJson, canonicalJsonSha256, type JsonValue } from "../src/contracts/canonical.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
@@ -2042,7 +2043,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
 
         database = new ParangDatabase(path);
         const repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(121);
+        expect(SCHEMA_VERSION).toBe(122);
         expect(repositories.computeEnvironments.admissionHold().reasons).toContain("local_confirmation");
         const local = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3 });
@@ -8371,3 +8372,327 @@ for (const grouped of [false, true])
         database.close();
       }
     });
+
+const policyWakeupHead = (number: number): string => number.toString(16).padStart(40, "0");
+const policyWakeupRequestEpoch = "2026-12-01T00:00:00.000Z";
+
+function seedPolicyWakeupWaiting(
+  repositories: Repositories,
+  repositoryConfig: RepositoryConfig,
+  numbers: readonly number[],
+): void {
+  for (const number of numbers) {
+    const head = policyWakeupHead(number);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repositoryConfig.id,
+      pullRequestNumber: number,
+      headSha: head,
+      source: "poll",
+      requestedAt: policyWakeupRequestEpoch,
+      requestEpoch: policyWakeupRequestEpoch,
+    });
+    recordCurrentCiSnapshot(
+      repositories,
+      repositoryConfig.id,
+      number,
+      head,
+      "FAILED",
+      undefined,
+      false,
+      "f".repeat(64),
+    );
+    recordCurrentCiSnapshot(
+      repositories,
+      repositoryConfig.id,
+      number,
+      head,
+      "FAILED",
+      undefined,
+      false,
+      "f".repeat(64),
+    );
+  }
+}
+
+const policyTestGateway: GhGateway = {
+  verifyUser: async () => {
+    throw new Error("unexpected GitHub user verification");
+  },
+  getPullRequest: async () => {
+    throw new Error("unexpected GitHub pull request read");
+  },
+  getPullRequestChecks: async () => {
+    throw new Error("unexpected GitHub checks read");
+  },
+  run: async () => {
+    throw new Error("unexpected GitHub command");
+  },
+};
+
+const policyTestRepositorySettings = {
+  ...repositorySettings,
+  externalId: `${repositorySettings.owner}/${repositorySettings.name}`,
+};
+const policyTestRepository = {
+  ...repository,
+  ...policyTestRepositorySettings,
+  reviewConfigId: policyReviewConfigId(policyTestRepositorySettings, "github.com"),
+};
+
+async function relaxRepositoryPolicy(repositories: Repositories, id: string): Promise<boolean> {
+  const api = createProductionRepositoryCliApi({
+    config: { providers: {} },
+    repositories,
+    gateway: policyTestGateway,
+    webhookUrl: "",
+    webhookSecret: "",
+  });
+  const updated = await api.update!(id, { requirePassedCi: false });
+  return updated.reviewsRequeued === true;
+}
+
+function policyWakeupRuntime(reads: Map<string, number>) {
+  const observe = (repository: RepositoryConfig, pullRequestNumber: number, headSha: string): CiObservation => {
+    reads.set(`${repository.id}:${pullRequestNumber}`, Date.now());
+    if (repository.reviewConfigId === undefined) throw new Error("expected current repository review identity");
+    return {
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha,
+      baseSha: "b".repeat(40),
+      reviewConfigId: repository.reviewConfigId,
+      ...(repository.policyDigest === undefined ? {} : { policyDigest: repository.policyDigest }),
+      status: "FAILED",
+      running: false,
+      ciFingerprint: "f".repeat(64),
+    };
+  };
+  return {
+    refreshCi: async (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) =>
+      observe(repository, pullRequestNumber, headSha),
+    refreshCiBatch: async (
+      repository: RepositoryConfig,
+      pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[],
+    ) =>
+      new Map(
+        pending.map((entry) => [
+          `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`,
+          observe(repository, entry.pullRequestNumber, entry.headSha),
+        ]),
+      ),
+    automaticReviewEligibility: async () => ({
+      requested: true,
+      requestEpoch: policyWakeupRequestEpoch,
+      requestAuthority: "assignment" as const,
+    }),
+    resolvePullRequest: async (_repository: RepositoryConfig, pullRequestNumber: number) => {
+      const description = createDescriptionObservationV1({ title: "Fixture", body: "Wakeup" });
+      return {
+        headSha: policyWakeupHead(pullRequestNumber),
+        baseSha: "b".repeat(40),
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        intentProjection: description.projection,
+      };
+    },
+    reconciliationIntervalMs: 120_000,
+  };
+}
+
+test("relaxing require passed CI wakes waiting requests across repositories without normal reconciliation", async () => {
+  const database = new ParangDatabase(":memory:");
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const secondSettings = {
+      ...repositorySettings,
+      id: "repo-2",
+      externalId: "other/gadget",
+      owner: "other",
+      name: "gadget",
+    };
+    const secondRepository = {
+      ...secondSettings,
+      reviewConfigId: policyReviewConfigId(secondSettings, "github.com"),
+      policyDigest: gjcReviewPolicyDigest(),
+    };
+    seedRepositories(repositories, [
+      { ...policyTestRepository, requirePassedCi: true },
+      { ...secondRepository, requirePassedCi: true },
+    ]);
+    const numbers = [1, 2, 3, 4, 5] as const;
+    seedPolicyWakeupWaiting(repositories, policyTestRepository, numbers);
+    seedPolicyWakeupWaiting(repositories, secondRepository, numbers);
+    const initialIdentities = new Map([
+      [policyTestRepository.id, repositories.getRepository(policyTestRepository.id)!.reviewConfigId],
+      [secondRepository.id, repositories.getRepository(secondRepository.id)!.reviewConfigId],
+    ]);
+    const reads = new Map<string, number>();
+    stop = startControlPlaneLifecycle(repositories, policyWakeupRuntime(reads));
+    await stop.startupReady;
+    reads.clear();
+    const saveStartedAt = Date.now();
+    expect(await relaxRepositoryPolicy(repositories, policyTestRepository.id)).toBe(false);
+    expect(await relaxRepositoryPolicy(repositories, secondRepository.id)).toBe(false);
+    const savedAt = Date.now();
+    const jobs = () =>
+      database.sqlite
+        .query<
+          {
+            repository_id: string;
+            pull_request_number: number;
+            state: string;
+            review_config_id: string;
+            request_authority: string;
+          },
+          []
+        >(
+          "SELECT repository_id, pull_request_number, state, review_config_id, request_authority FROM review_jobs ORDER BY repository_id, pull_request_number",
+        )
+        .all();
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && (reads.size < 10 || jobs().length < 10)) await Bun.sleep(10);
+    expect([...reads.keys()].sort()).toEqual(
+      [policyTestRepository.id, secondRepository.id].flatMap((id) => numbers.map((number) => `${id}:${number}`)).sort(),
+    );
+    const firstReadAt = Math.min(...reads.values());
+    expect(firstReadAt).toBeGreaterThanOrEqual(saveStartedAt);
+    expect(firstReadAt - savedAt).toBeLessThan(10_000);
+    const queued = jobs();
+    expect(queued).toHaveLength(10);
+    expect(queued.every((job) => job.state === "QUEUED" && job.request_authority === "assignment")).toBeTrue();
+    for (const currentRepository of [policyTestRepository, secondRepository]) {
+      const stored = repositories.getRepository(currentRepository.id)!;
+      expect(stored).toMatchObject({
+        requirePassedCi: false,
+        reviewConfigId: initialIdentities.get(currentRepository.id),
+      });
+      const repositoryJobs = queued.filter((job) => job.repository_id === currentRepository.id);
+      expect(repositoryJobs.map((job) => job.pull_request_number)).toEqual([...numbers]);
+      expect(repositoryJobs.every((job) => job.review_config_id === stored.reviewConfigId)).toBeTrue();
+    }
+  } finally {
+    await stop?.();
+    database.close();
+  }
+}, 30_000);
+
+test("daemon restart resumes a persisted relaxation wakeup for backed-off waiting requests", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-policy-wakeup-"));
+  const path = join(directory, "state.sqlite");
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  let database: ParangDatabase | undefined;
+  try {
+    const first = new ParangDatabase(path);
+    let relaxedIdentity: string | undefined;
+    try {
+      const repositories = new Repositories(first);
+      markLocalReady(repositories);
+      seedRepositories(repositories, [{ ...policyTestRepository, requirePassedCi: true }]);
+      seedPolicyWakeupWaiting(repositories, policyTestRepository, [1, 2, 3, 4, 5]);
+      expect(await relaxRepositoryPolicy(repositories, policyTestRepository.id)).toBe(false);
+      relaxedIdentity = repositories.getRepository(policyTestRepository.id)!.reviewConfigId;
+      expect(first.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
+        count: 0,
+      });
+    } finally {
+      first.close();
+    }
+    database = new ParangDatabase(path);
+    const repositories = new Repositories(database);
+    const reloaded = repositories.getRepository(policyTestRepository.id)!;
+    expect(reloaded).toMatchObject({ requirePassedCi: false, reviewConfigId: relaxedIdentity });
+    const reads = new Map<string, number>();
+    stop = startControlPlaneLifecycle(repositories, policyWakeupRuntime(reads));
+    await stop.startupReady;
+    const jobs = () =>
+      database!.sqlite
+        .query<{ pull_request_number: number; state: string; review_config_id: string; request_authority: string }, []>(
+          "SELECT pull_request_number, state, review_config_id, request_authority FROM review_jobs ORDER BY pull_request_number",
+        )
+        .all();
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && (reads.size < 5 || jobs().length < 5)) await Bun.sleep(10);
+    expect(reads.size).toBe(5);
+    expect(reads.has(`${policyTestRepository.id}:5`)).toBeTrue();
+    const queued = jobs();
+    expect(queued.map((job) => job.pull_request_number)).toEqual([1, 2, 3, 4, 5]);
+    expect(
+      queued.every(
+        (job) =>
+          job.state === "QUEUED" &&
+          job.review_config_id === reloaded.reviewConfigId &&
+          job.request_authority === "assignment",
+      ),
+    ).toBeTrue();
+  } finally {
+    await stop?.();
+    database?.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("policy relaxation preserves a held running review execution without restart or duplicate run", async () => {
+  const database = new ParangDatabase(":memory:");
+  let stop: ReturnType<typeof startDaemonLifecycle> | undefined;
+  const execution = Promise.withResolvers<{ verdict: "APPROVED"; detail: Record<string, never> }>();
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    seedRepositories(repositories, [{ ...policyTestRepository, requirePassedCi: true }]);
+    const stored = repositories.getRepository(policyTestRepository.id)!;
+    if (stored.reviewConfigId === undefined) throw new Error("expected stored repository review identity");
+    const job = repositories.recordCiAndEnqueue(
+      policyTestRepository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, stored.reviewConfigId),
+    );
+    if (!job) throw new Error("expected a queued review job");
+    let executionStarted = false;
+    stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => {
+        executionStarted = true;
+        return execution.promise;
+      },
+      reconciliationIntervalMs: 120_000,
+      reviewPollIntervalMs: 120_000,
+      reviewHeartbeatIntervalMs: 10_000,
+    });
+    for (let attempt = 0; !executionStarted && attempt < 2_000; attempt += 1) await Bun.sleep(5);
+    expect(executionStarted).toBeTrue();
+    const running = database.sqlite
+      .query<{ id: string; claim_token: string }, [string]>(
+        "SELECT id, claim_token FROM review_jobs WHERE id = ? AND state = 'RUNNING'",
+      )
+      .get(job.id);
+    if (!running?.claim_token) throw new Error("expected a running review claim");
+    const jobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
+    const runBefore = database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(running.claim_token);
+    expect(await relaxRepositoryPolicy(repositories, policyTestRepository.id)).toBe(false);
+    expect(repositories.getRepository(policyTestRepository.id)).toMatchObject({
+      requirePassedCi: false,
+      reviewConfigId: stored.reviewConfigId,
+    });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(jobBefore);
+    expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(running.claim_token)).toEqual(runBefore);
+    await Bun.sleep(25);
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(jobBefore);
+    expect(
+      database.sqlite
+        .query<{ jobs: number; runs: number }, []>(
+          "SELECT (SELECT COUNT(*) FROM review_jobs) AS jobs, (SELECT COUNT(*) FROM review_runs) AS runs",
+        )
+        .get(),
+    ).toEqual({ jobs: 1, runs: 1 });
+  } finally {
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    await stop?.();
+    database.close();
+  }
+}, 30_000);

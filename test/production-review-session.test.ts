@@ -2155,7 +2155,8 @@ test.each([
       ...repository,
       githubHost: "github.com",
       autoSelfReview: true,
-      ...(startupRebind ? { requirePassedCi: true, requiredCiChecks: ["CI"] } : {}),
+      requirePassedCi: true,
+      requiredCiChecks: ["CI"],
     };
     repositories.upsertRepository(configured);
     let author = "reviewer";
@@ -5936,7 +5937,12 @@ test("an abort inside admission CI binds every review read and terminates its su
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    const queued = admitNativeJob(repositories, repository, "2026-09-03T00:00:00.000Z", false);
+    const configured = { ...repository, requirePassedCi: true };
+    const queued = admitNativeJob(repositories, configured, "2026-09-03T00:00:00.000Z", false);
+    repositories.recordCiSnapshot(configured.id, 7, headSha, "PASSED", undefined, false, undefined, {
+      reviewConfigId: configured.reviewConfigId,
+      policyDigest: configured.policyDigest,
+    });
     // Assignment-driven analysis retains the independent CI admission guard.
     database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(queued.id);
     const job = repositories.claimNextReviewJob();
@@ -8910,7 +8916,7 @@ test.each(
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    const configured = { ...repository, ciSource, githubHost: "github.com" };
+    const configured = { ...repository, ciSource, githubHost: "github.com", requirePassedCi: true };
     repositories.upsertRepository(configured);
     const registry = new PrometheusMetrics();
     const calls: string[] = [];
@@ -11752,7 +11758,11 @@ await new Promise(() => {});
             expect(
               repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
             ).toBe("checking");
-            const rotated = { ...configured, requirePassedCi: !configured.requirePassedCi };
+            const rotated = {
+              ...configured,
+              requirePassedCi: !configured.requirePassedCi,
+              ciEnforcementGeneration: 1,
+            };
             const nextReviewConfigId = policyReviewConfigId(rotated, "github.com");
             expect(nextReviewConfigId).not.toBe(configured.reviewConfigId);
             expect(
@@ -11951,7 +11961,11 @@ await new Promise(() => {});
           if (outcome !== "sealed-worktree") {
             const rotated = outcome === "policy-rotation-sealed-worktree";
             if (rotated) {
-              const input = { ...configured, requirePassedCi: !configured.requirePassedCi };
+              const input = {
+                ...configured,
+                requirePassedCi: !configured.requirePassedCi,
+                ciEnforcementGeneration: 1,
+              };
               const nextReviewConfigId = policyReviewConfigId(input, "github.com");
               expect(
                 repositories.applyRepositoryPolicy(repository.id, (current) => ({
@@ -13229,7 +13243,14 @@ test("#73 head-first: a review published under a superseded same-head request ep
     const liveEpoch = "2026-09-03T00:05:00.000Z";
     const submittedAt = "2026-09-03T00:30:00.000Z";
     const laterEpoch = "2026-09-03T00:45:00.000Z";
-    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch, reviews: [] };
+    const configured = { ...repository, requirePassedCi: true, requiredCiChecks: ["CI"] };
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: sealedEpoch,
+      reviews: [],
+      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+    };
     // GitHub consumes the reviewer's request when the review is submitted and
     // lists the submitted review from then on.
     authority.onPost = (post) => {
@@ -13265,9 +13286,9 @@ test("#73 head-first: a review published under a superseded same-head request ep
       // and the control loop projects the newer request before the POST.
       authority.requestedAt = liveEpoch;
       observeRequest(liveEpoch);
-      expect(await pollPendingCiOnce(repositories, control)).toHaveLength(1);
+      expect(await pollPendingCiOnce(repositories, control, configured)).toHaveLength(1);
     });
-    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch, configured);
 
     expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
     expect(harness.posts).toHaveLength(1);
@@ -13281,7 +13302,7 @@ test("#73 head-first: a review published under a superseded same-head request ep
     // The author edits the PR description before open-PR discovery runs
     // again; the CI poller and the worker each get another turn.
     authority.body = `${pullRequest.body}\n\nEdited after the review was published.`;
-    const repolled = await pollPendingCiOnce(repositories, harness.control);
+    const repolled = await pollPendingCiOnce(repositories, harness.control, configured);
     await runOneReview(repositories, harness.runtime.executeReview);
     expect(harness.posts).toHaveLength(1);
     expect(harness.launches()).toBe(1);
@@ -13295,7 +13316,7 @@ test("#73 head-first: a review published under a superseded same-head request ep
     authority.requested = true;
     authority.requestedAt = laterEpoch;
     observeRequest(laterEpoch);
-    expect(await pollPendingCiOnce(repositories, harness.control)).toHaveLength(1);
+    expect(await pollPendingCiOnce(repositories, harness.control, configured)).toHaveLength(1);
     expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
       expect.objectContaining({ id: job.id, headSha, state: "QUEUED", requestEpoch: laterEpoch }),
     ]);
@@ -13304,7 +13325,7 @@ test("#73 head-first: a review published under a superseded same-head request ep
     expect(harness.posts).toHaveLength(2);
     expect(harness.posts[1]).toMatchObject({ event: "APPROVE", commit_id: headSha });
     expect(requestRow()).toEqual({ request_epoch: laterEpoch, cleared_reason: "review_submitted" });
-    expect(await pollPendingCiOnce(repositories, harness.control)).toEqual([]);
+    expect(await pollPendingCiOnce(repositories, harness.control, configured)).toEqual([]);
     expect(activeReviewJobs(database, repositories, repository.id)).toEqual([]);
   } finally {
     database.close();
@@ -13459,9 +13480,15 @@ test("inner CI confirmation drift remains a worker read failure without admittin
     markLocalReady(repositories);
     const epoch = "2026-09-03T00:00:00.000Z",
       advanced = "f".repeat(40);
-    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const configured = { ...repository, requirePassedCi: true, requiredCiChecks: ["CI"] };
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: epoch,
+      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+    };
     const harness = await headFirstReviewHarness(repositories, authority);
-    const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch, configured);
     let prReads = 0;
     const concrete = createGhGateway({ kind: "github_user", token: "token" }, async ({ args }) => {
       let result: unknown;
@@ -13889,7 +13916,13 @@ test.each([
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    const configured = { ...repository, githubHost: "github.com", useWebhook: true };
+    const configured = {
+      ...repository,
+      githubHost: "github.com",
+      useWebhook: true,
+      requirePassedCi: true,
+      requiredCiChecks: ["CI"],
+    };
     repositories.upsertRepository(configured);
     const manualEpoch = "2026-09-03T00:00:00.000Z";
     // Nobody is assigned on GitHub and no request projection was ever recorded.
@@ -14347,8 +14380,10 @@ test.each([
     const repositories = new Repositories(database);
     markLocalReady(repositories);
     const requestedAt = "2026-09-03T00:00:00.000Z";
+    const configured = { ...repository, requirePassedCi: true };
     const harness = await unresolvedPostHarness(repositories, requestedAt);
-    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt);
+    harness.live.checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt, configured);
 
     // The POST outcome is lost: the action is ambiguous and reconciliation owns it.
     expect(await harness.workerPass()).toBeTrue();
