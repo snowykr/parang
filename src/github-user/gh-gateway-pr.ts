@@ -933,7 +933,8 @@ async function collectPullRequestRollup(
   const headRefOid = observedHead.toLowerCase();
   const baseRefOid = string(pullRequest.baseRefOid, "pullRequest.baseRefOid").toLowerCase();
   assertHeadSha(baseRefOid);
-  onHeadRead?.(observedHead);
+  // Only an authenticated PR view can settle display evidence. A rejected
+  // rollup must not replace the opening view in a deferred webhook buffer.
   if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha.toLowerCase())
     throw new Error("Pull request head does not match the requested exact SHA");
   const commits = object(pullRequest.commits);
