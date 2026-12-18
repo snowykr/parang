@@ -8,6 +8,7 @@ import type {
 } from "./gh-gateway.js";
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import {
+  attachCoherentPullRequestDiagnostic,
   type CoherentPullRequestObservationDiagnostic,
   CoherentPullRequestObservationError,
   type CoherentPullRequestObservationFailure,
@@ -1018,7 +1019,13 @@ export async function collectPullRequestRollup(
   // Only an authenticated PR view can settle display evidence. A rejected
   // rollup must not replace the opening view in a deferred webhook buffer.
   if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha.toLowerCase())
-    throw new Error("Pull request head does not match the requested exact SHA");
+    throw attachCoherentPullRequestDiagnostic(new Error("Pull request head does not match the requested exact SHA"), {
+      reason: "head_drift",
+      phase: "reread",
+      pullRequestNumber: pr.number,
+      expectedHeadSha,
+      observedHeadSha: headRefOid,
+    });
   const commits = object(pullRequest.commits);
   const commitNodes = array(commits.nodes, "gh GraphQL pull request commits.nodes must be an array");
   if (commitNodes.length !== 1) throw new Error("gh GraphQL pull request head commit is missing");
@@ -1033,9 +1040,30 @@ export async function collectPullRequestRollup(
     // for display settlement; an A→B→A rollup must not clear the A display.
     const confirmed = await getPullRequest(run, pr);
     onHeadRead?.(confirmed.headRefOid);
-    if (confirmed.headRefOid.toLowerCase() !== headRefOid) throw new CoherentPullRequestObservationError("head_drift");
+    if (confirmed.headRefOid.toLowerCase() !== headRefOid)
+      throw new CoherentPullRequestObservationError(
+        "head_drift",
+        undefined,
+        createCoherentPullRequestDiagnostic({
+          reason: "head_drift",
+          phase: "reread",
+          pullRequestNumber: pr.number,
+          ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
+          observedHeadSha: confirmed.headRefOid,
+        }),
+      );
     if (confirmed.baseRefOid.toLowerCase() !== expectedBaseSha.toLowerCase())
-      throw new CoherentPullRequestObservationError("base_drift");
+      throw new CoherentPullRequestObservationError(
+        "base_drift",
+        undefined,
+        createCoherentPullRequestDiagnostic({
+          reason: "base_drift",
+          phase: "reread",
+          pullRequestNumber: pr.number,
+          ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
+          observedHeadSha: confirmed.headRefOid,
+        }),
+      );
     throw new Error("Pull request head or base changed while observing CI");
   }
   const rollup = commit.statusCheckRollup;

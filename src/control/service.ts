@@ -24,6 +24,7 @@ import {
   type ControlOperation,
   type ControlReviewFilter,
   type ControlReviewReader,
+  type ControlReviewRequestVisibility,
   type ControlService,
   parseReviewDismissal,
   type RepositoryPolicyPatch,
@@ -202,6 +203,14 @@ function sameObservedHeadGeneration(left: ControlObservedHead, right: ControlObs
   );
 }
 
+function sameRequestVisibility(
+  left: ControlReviewRequestVisibility | null,
+  right: ControlReviewRequestVisibility | null,
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.active === right.active && left.generation === right.generation;
+}
+
 function inputRecord(input: unknown): Readonly<Record<string, unknown>> {
   if (!isRecord(input)) usage("Input must be an object");
   return input;
@@ -312,6 +321,8 @@ async function executeOperation(
         baseSha: currentJob?.baseSha ?? null,
         observedAt: observedHead.observedAt,
       };
+      const hasRequestVisibility = reviews.inspectionRequestVisibility !== undefined;
+      const requestVisibility = reviews.inspectionRequestVisibility?.(repository.id, target.pullRequestNumber) ?? null;
       let inspection: CiInspection;
       try {
         inspection = boundedCiInspection(await inspector(request), new Date().toISOString());
@@ -319,7 +330,15 @@ async function executeOperation(
         inspection = unknownCiInspection();
       }
       const afterHead = reviews.observedHead(repository.id, target.pullRequestNumber);
+      const afterRequestVisibility =
+        reviews.inspectionRequestVisibility?.(repository.id, target.pullRequestNumber) ?? null;
       if (afterHead === null || !sameObservedHeadGeneration(observedHead, afterHead)) {
+        inspection = unknownCiInspection();
+      } else if (
+        hasRequestVisibility &&
+        (!sameRequestVisibility(requestVisibility, afterRequestVisibility) ||
+          (observedHead.source === "request_observation" && requestVisibility?.active !== true))
+      ) {
         inspection = unknownCiInspection();
       } else if (afterHead.sha !== null) {
         const afterJob = reviews.list({ ...filter, headSha: afterHead.sha, limit: 1 })[0] ?? null;

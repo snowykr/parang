@@ -272,6 +272,45 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
       `)
         .get(host, owner, name);
     },
+    inspectionRequestVisibility(repositoryId, pullRequestNumber) {
+      const row = database.sqlite
+        .query<
+          {
+            head_sha: string;
+            requested_at: string | null;
+            observed_at: string;
+            source: string;
+            cleared_at: string | null;
+            cleared_reason: string | null;
+            request_epoch: string | null;
+            request_authority: string;
+            auto_self_review_user_id: string | null;
+            auto_self_review_host: string | null;
+          },
+          [string, number]
+        >(`
+          SELECT head_sha, requested_at, observed_at, source, cleared_at, cleared_reason,
+            request_epoch, request_authority, auto_self_review_user_id, auto_self_review_host
+          FROM review_requests WHERE repository_id = ? AND pull_request_number = ?
+        `)
+        .get(repositoryId, pullRequestNumber);
+      if (row === null) return null;
+      return {
+        active: row.cleared_at === null,
+        generation: JSON.stringify([
+          row.head_sha,
+          row.requested_at,
+          row.observed_at,
+          row.source,
+          row.request_epoch,
+          row.request_authority,
+          row.auto_self_review_user_id,
+          row.auto_self_review_host,
+          row.cleared_at,
+          row.cleared_reason,
+        ]),
+      };
+    },
     observedHead(repositoryId, pullRequestNumber) {
       const observations = database.sqlite
         .query<

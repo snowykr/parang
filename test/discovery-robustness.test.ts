@@ -3411,3 +3411,458 @@ test("production reconciliation diagnostics project bounded fields into the stru
     w.close();
   }
 });
+
+test(
+  "refresh coherent diagnosis coalesces per PR and re-arms only the refreshed sibling",
+  async () => {
+    const w = await makeWorld(["widget"]);
+    try {
+      const heads = new Map([
+        [7, HEAD],
+        [8, "d".repeat(40)],
+      ]);
+      const drifted = new Map([
+        [7, "c".repeat(40)],
+        [8, "e".repeat(40)],
+      ]);
+      const modes = new Map<number, "drift" | "ok">([
+        [7, "ok"],
+        [8, "ok"],
+      ]);
+      const attempts = new Map([
+        [7, 0],
+        [8, 0],
+      ]);
+      const successes = new Map([
+        [7, 0],
+        [8, 0],
+      ]);
+      const pr = (number: number, head: string) => ({
+        number,
+        headRefOid: head,
+        baseRefOid: BASE,
+        baseRefName: "main",
+        title: "Fixture",
+        body: SECRET_PR_DESCRIPTION,
+        authorLogin: "contributor",
+        requestedReviewers: ["reviewer"],
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE" as const,
+      });
+      spyOn(w.gateway, "listOpenPullRequests").mockImplementation(async () =>
+        [7, 8].map((number) => ({
+          number,
+          headSha: heads.get(number)!,
+          baseSha: BASE,
+          authorLogin: "contributor",
+          requestedReviewers: ["reviewer"],
+        })),
+      );
+      spyOn(w.gateway, "getPullRequest").mockImplementation(async ({ number }) =>
+        pr(number, heads.get(number) ?? HEAD),
+      );
+      spyOn(w.gateway, "getPullRequestReviewRequests").mockImplementation(async () => [
+        { login: "reviewer", requestedAt: "2026-09-03T00:00:00.000Z" },
+      ]);
+      spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(
+        async (ref, expectedHead, _observeChecks, onBaseRead, onHeadRead) => {
+          const number = ref.number;
+          attempts.set(number, (attempts.get(number) ?? 0) + 1);
+          onHeadRead?.(expectedHead);
+          onBaseRead?.(BASE);
+          if (modes.get(number) === "drift") {
+            onHeadRead?.(drifted.get(number)!);
+            onBaseRead?.(BASE);
+            throw new CoherentPullRequestObservationError("head_drift");
+          }
+          successes.set(number, (successes.get(number) ?? 0) + 1);
+          const current = await w.gateway.getPullRequest({
+            owner: "acme",
+            repo: "widget",
+            number,
+          });
+          return {
+            pullRequest: current,
+            checks: RUNNING,
+            description: createDescriptionObservationV1({ title: current.title ?? "", body: current.body ?? "" }),
+            mergeabilityObservedAt: new Date().toISOString(),
+          };
+        },
+      );
+      const events: Record<string, unknown>[] = [];
+      const stop = startDaemonLifecycle(
+        w.repositories,
+        {
+          ...w.control,
+          reconciliationIntervalMs: 600_000,
+          diagnose: (diagnostic) => events.push(diagnostic as unknown as Record<string, unknown>),
+        },
+        createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+      );
+      try {
+        await stop.startupReady;
+        expect(w.repositories.listOpenReviewRequests("repo-0")).toHaveLength(2);
+        events.length = 0;
+        attempts.set(7, 0);
+        attempts.set(8, 0);
+        modes.set(7, "drift");
+        modes.set(8, "drift");
+        const refreshDiagnostics = (number: number) =>
+          events.filter(
+            (event) =>
+              event.operation === "refresh" && event.reason === "head_drift" && event.pullRequestNumber === number,
+          );
+        for (let pass = 0; pass < 3; pass += 1) await stop.refresh();
+        expect(attempts.get(7)).toBe(3);
+        expect(attempts.get(8)).toBe(3);
+        expect(refreshDiagnostics(7)).toHaveLength(1);
+        expect(refreshDiagnostics(8)).toHaveLength(1);
+        expect(refreshDiagnostics(7)[0]).toMatchObject({
+          component: "reconciliation",
+          operation: "refresh",
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          phase: "reread",
+          reason: "head_drift",
+          expectedHeadPrefix: heads.get(7)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          observedHeadPrefix: drifted.get(7)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          error: expect.any(Error),
+        });
+        expect(refreshDiagnostics(8)[0]).toMatchObject({
+          component: "reconciliation",
+          operation: "refresh",
+          repositoryId: "repo-0",
+          pullRequestNumber: 8,
+          phase: "reread",
+          reason: "head_drift",
+          expectedHeadPrefix: heads.get(8)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          observedHeadPrefix: drifted.get(8)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          error: expect.any(Error),
+        });
+        for (const event of [...refreshDiagnostics(7), ...refreshDiagnostics(8)])
+          expectBoundedReconciliationDiagnostic(event);
+
+        modes.set(7, "ok");
+        const successesBefore = successes.get(7) ?? 0;
+        const siblingSuccesses = successes.get(8) ?? 0;
+        await stop.refresh();
+        await stop.refresh();
+        expect(successes.get(7)).toBe(successesBefore + 2);
+        expect(successes.get(8)).toBe(siblingSuccesses);
+        expect(refreshDiagnostics(7)).toHaveLength(1);
+        expect(refreshDiagnostics(8)).toHaveLength(1);
+
+        modes.set(7, "drift");
+        await stop.refresh();
+        expect(refreshDiagnostics(7)).toHaveLength(2);
+        expect(refreshDiagnostics(8)).toHaveLength(1);
+        expect(refreshDiagnostics(7)[1]).toMatchObject({
+          component: "reconciliation",
+          operation: "refresh",
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          phase: "reread",
+          reason: "head_drift",
+          expectedHeadPrefix: heads.get(7)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          observedHeadPrefix: drifted.get(7)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          error: expect.any(Error),
+        });
+        await stop.refresh();
+        expect(refreshDiagnostics(7)).toHaveLength(2);
+        expect(refreshDiagnostics(8)).toHaveLength(1);
+        await stop();
+        expect(refreshDiagnostics(7)).toHaveLength(2);
+        expect(refreshDiagnostics(8)).toHaveLength(1);
+        for (const event of [...refreshDiagnostics(7), ...refreshDiagnostics(8)])
+          expectBoundedReconciliationDiagnostic(event);
+      } finally {
+        await stop();
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a management revision change during discovery CI refresh does not diagnose or mark the new revision",
+  async () => {
+    const w = await makeWorld(["widget"]);
+    try {
+      w.live.get("widget")!.checks = RUNNING;
+      w.repositories.upsertReviewRequest({
+        repositoryId: "repo-0",
+        pullRequestNumber: 7,
+        headSha: HEAD,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+      const before = storedProjection(w);
+      let observations = 0;
+      spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async () => {
+        observations += 1;
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        w.repositories.setRepositoryManaged("repo-0", true, 1);
+        throw new CoherentPullRequestObservationError("expected_head_mismatch");
+      });
+      const events: Record<string, unknown>[] = [];
+      const stop = startDaemonLifecycle(
+        w.repositories,
+        {
+          ...w.control,
+          reconciliationIntervalMs: 600_000,
+          diagnose: (diagnostic) => {
+            events.push(diagnostic as unknown as Record<string, unknown>);
+            w.diagnostics.push(String(diagnostic.error));
+          },
+          refreshCiBatch: async () => new Map(),
+        },
+        createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+      );
+      try {
+        await stop.startupReady;
+        await stop();
+        expect(observations).toBe(1);
+        expect(events).toEqual([]);
+        expect(w.diagnostics.some((message) => message.includes("does not match"))).toBeFalse();
+        const status = (await w.http("/dashboard/api/repositories/status")) as {
+          repositories: { id: string; discoveryErrors?: unknown[] }[];
+        };
+        expect(status.repositories.find((row) => row.id === "repo-0")?.discoveryErrors ?? []).toEqual([]);
+        expect(storedProjection(w)).toEqual(before);
+        expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+      } finally {
+        await stop();
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "multiple opening refresh head mismatches report independently without failing batch health or state",
+  async () => {
+    const w = await makeWorld(["widget"]);
+    try {
+      const heads = new Map([
+        [7, HEAD],
+        [8, "d".repeat(40)],
+      ]);
+      const mismatched = new Map([
+        [7, "c".repeat(40)],
+        [8, "e".repeat(40)],
+      ]);
+      const attempts = new Map([
+        [7, 0],
+        [8, 0],
+      ]);
+      const pr = (number: number, head: string) => ({
+        number,
+        headRefOid: head,
+        baseRefOid: BASE,
+        baseRefName: "main",
+        title: "Fixture",
+        body: SECRET_PR_DESCRIPTION,
+        authorLogin: "contributor",
+        requestedReviewers: ["reviewer"],
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE" as const,
+      });
+      spyOn(w.gateway, "listOpenPullRequests").mockImplementation(async () =>
+        [7, 8].map((number) => ({
+          number,
+          headSha: heads.get(number)!,
+          baseSha: BASE,
+          authorLogin: "contributor",
+          requestedReviewers: ["reviewer"],
+        })),
+      );
+      spyOn(w.gateway, "getPullRequest").mockImplementation(async ({ number }) =>
+        pr(number, heads.get(number) ?? HEAD),
+      );
+      spyOn(w.gateway, "getPullRequestReviewRequests").mockImplementation(async () => [
+        { login: "reviewer", requestedAt: "2026-09-03T00:00:00.000Z" },
+      ]);
+      let mismatch = false;
+      spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(
+        async (ref, expectedHead, _observeChecks, onBaseRead, onHeadRead) => {
+          const number = ref.number;
+          attempts.set(number, (attempts.get(number) ?? 0) + 1);
+          onHeadRead?.(expectedHead);
+          onBaseRead?.(BASE);
+          if (mismatch) {
+            onHeadRead?.(mismatched.get(number)!);
+            onBaseRead?.(BASE);
+            throw new CoherentPullRequestObservationError("expected_head_mismatch");
+          }
+          const current = await w.gateway.getPullRequest({
+            owner: "acme",
+            repo: "widget",
+            number,
+          });
+          return {
+            pullRequest: current,
+            checks: RUNNING,
+            description: createDescriptionObservationV1({ title: current.title ?? "", body: current.body ?? "" }),
+            mergeabilityObservedAt: new Date().toISOString(),
+          };
+        },
+      );
+      const events: Record<string, unknown>[] = [];
+      const stop = startDaemonLifecycle(
+        w.repositories,
+        {
+          ...w.control,
+          reconciliationIntervalMs: 50,
+          diagnose: (diagnostic) => events.push(diagnostic as unknown as Record<string, unknown>),
+        },
+        createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+      );
+      try {
+        await stop.startupReady;
+        expect(await until(() => w.repositories.listOpenReviewRequests("repo-0").length === 2)).toBeTrue();
+        const before = storedProjection(w);
+        events.length = 0;
+        attempts.set(7, 0);
+        attempts.set(8, 0);
+        mismatch = true;
+        const mismatchEvents = () =>
+          events.filter((event) => event.operation === "refresh" && event.reason === "expected_head_mismatch");
+        expect(
+          await until(
+            () =>
+              (attempts.get(7) ?? 0) >= 3 &&
+              (attempts.get(8) ?? 0) >= 3 &&
+              mismatchEvents().some((event) => event.pullRequestNumber === 7) &&
+              mismatchEvents().some((event) => event.pullRequestNumber === 8),
+          ),
+        ).toBeTrue();
+        const reported = mismatchEvents();
+        expect(reported).toHaveLength(2);
+        expect(reported).toEqual(
+          expect.arrayContaining(
+            [7, 8].map((number) =>
+              expect.objectContaining({
+                component: "reconciliation",
+                operation: "refresh",
+                repositoryId: "repo-0",
+                pullRequestNumber: number,
+                phase: "initial_head",
+                reason: "expected_head_mismatch",
+                expectedHeadPrefix: heads.get(number)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+                observedHeadPrefix: mismatched.get(number)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+                error: expect.any(Error),
+              }),
+            ),
+          ),
+        );
+        for (const event of reported) {
+          expectBoundedReconciliationDiagnostic(event);
+          expect(JSON.stringify(event)).not.toContain(mismatched.get(event.pullRequestNumber as number)!);
+        }
+        const status = (await w.http("/dashboard/api/repositories/status")) as {
+          repositories: { id: string; discoveryErrors?: unknown[] }[];
+        };
+        expect(status.repositories.find((row) => row.id === "repo-0")?.discoveryErrors ?? []).toEqual([]);
+        expect(storedProjection(w)).toEqual(before);
+        await stop();
+        expect(mismatchEvents()).toHaveLength(2);
+      } finally {
+        await stop();
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "refresh batch reports opening mismatches independently and keeps a deliberately superseded pending head silent",
+  async () => {
+    const w = await makeWorld(["widget"]);
+    try {
+      const newerHead = "d".repeat(40);
+      const observed = new Map([
+        [7, "c".repeat(40)],
+        [8, "e".repeat(40)],
+        [9, "f".repeat(40)],
+      ]);
+      for (const number of [7, 8])
+        w.repositories.upsertReviewRequest({
+          repositoryId: "repo-0",
+          pullRequestNumber: number,
+          headSha: HEAD,
+          source: "poll",
+          requestAuthority: "assignment",
+        });
+      w.repositories.upsertReviewRequest({
+        repositoryId: "repo-0",
+        pullRequestNumber: 9,
+        headSha: newerHead,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+      spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(
+        async (ref, expectedHead, _observeChecks, onBaseRead, onHeadRead) => {
+          onHeadRead?.(expectedHead);
+          onBaseRead?.(BASE);
+          onHeadRead?.(observed.get(ref.number)!);
+          onBaseRead?.(BASE);
+          throw new CoherentPullRequestObservationError("expected_head_mismatch");
+        },
+      );
+      const reported: { repositoryId: string; error: unknown }[] = [];
+      const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+      const result = await w.control.refreshCiBatch!(
+        repository,
+        [7, 8, 9].map((number) => ({ pullRequestNumber: number, headSha: HEAD })),
+        { reportCoherentDiagnostic: (repositoryId, error) => reported.push({ repositoryId, error }) },
+      );
+      for (const number of [7, 8, 9]) {
+        const key = `${number}:${HEAD.toLowerCase()}`;
+        expect(result.has(key)).toBeTrue();
+        expect(result.get(key)).toBeUndefined();
+      }
+      expect(reported).toHaveLength(2);
+      expect(reported.every((entry) => entry.repositoryId === "repo-0")).toBeTrue();
+      const errors = reported.map(({ error }) => {
+        expect(error).toBeInstanceOf(CoherentPullRequestObservationError);
+        return error as CoherentPullRequestObservationError;
+      });
+      expect(
+        errors.map((error) => error.diagnostic.pullRequestNumber).sort((left, right) => (left ?? 0) - (right ?? 0)),
+      ).toEqual([7, 8]);
+      for (const error of errors) {
+        expect(error.kind).toBe("expected_head_mismatch");
+        const number = error.diagnostic.pullRequestNumber!;
+        expect(error.diagnostic).toMatchObject({
+          pullRequestNumber: number,
+          phase: "initial_head",
+          reason: "expected_head_mismatch",
+          expectedHeadPrefix: HEAD.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          observedHeadPrefix: observed.get(number)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+        });
+      }
+      expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+      expect(
+        w.repositories
+          .listOpenReviewRequests("repo-0")
+          .map((request) => ({ number: request.pullRequestNumber, head: request.headSha }))
+          .sort((left, right) => left.number - right.number),
+      ).toEqual([
+        { number: 7, head: HEAD },
+        { number: 8, head: HEAD },
+        { number: 9, head: newerHead },
+      ]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

@@ -27,6 +27,19 @@ function positive(value: unknown): number {
 function succeeded(record: Record<string, unknown>) {
   return record.status === "completed" && record.conclusion === "success";
 }
+function consistentContexts(contexts: Observation["contexts"]): boolean {
+  const checkIds = new Set<number>();
+  const links = new Set<string>();
+  for (const { databaseId, check } of contexts) {
+    if (databaseId === null) continue;
+    if (!Number.isSafeInteger(databaseId) || databaseId < 1 || checkIds.has(databaseId)) return false;
+    checkIds.add(databaseId);
+    if (check.link === null) continue;
+    if (links.has(check.link)) return false;
+    links.add(check.link);
+  }
+  return true;
+}
 
 /** Explicit diagnostic only. Never follow upstream URLs or treat a job id as a check id. */
 export async function inspectQueuedCheck(
@@ -63,12 +76,23 @@ export async function inspectQueuedCheck(
         observation.head !== headSha ||
         observation.base !== baseSha ||
         observation.rollupState !== "PENDING" ||
-        observation.ciApprovalWaiting
+        observation.ciApprovalWaiting ||
+        !consistentContexts(observation.contexts)
       )
         return;
       const { contexts } = observation;
+      const candidates: {
+        runLink: string;
+        runId: number;
+        queued: number;
+        success: number;
+        queuedJob: number;
+        successJob: number;
+        name: string;
+      }[] = [];
       for (const q of contexts) {
         if (
+          q.databaseId === null ||
           q.check.state !== "QUEUED" ||
           !q.check.link?.startsWith(prefix) ||
           !q.check.name ||
@@ -80,26 +104,30 @@ export async function inspectQueuedCheck(
         if (!ids) continue;
         const runId = positive(Number(ids[1]));
         const runLink = prefix + runId;
-        const sibling = contexts.find(
-          (c) =>
-            c.check.state === "SUCCESS" &&
-            c.check.name === q.check.name &&
-            c.check.link?.startsWith(`${runLink}/job/`) &&
-            c.check.link !== q.check.link,
-        );
-        if (!sibling?.check.link || sibling.databaseId === q.databaseId) continue;
-        const jobId = positive(Number(sibling.check.link.slice(runLink.length + 5)));
-        if (sibling.check.link !== `${runLink}/job/${jobId}`) continue;
-        return {
-          runLink,
-          runId,
-          queued: positive(q.databaseId),
-          success: positive(sibling.databaseId),
-          queuedJob: positive(Number(ids[2])),
-          successJob: jobId,
-          name: q.check.name,
-        };
+        for (const sibling of contexts) {
+          if (
+            sibling.databaseId === null ||
+            sibling.databaseId === q.databaseId ||
+            sibling.check.state !== "SUCCESS" ||
+            sibling.check.name !== q.check.name ||
+            !sibling.check.link?.startsWith(`${runLink}/job/`) ||
+            sibling.check.link === q.check.link
+          )
+            continue;
+          const jobId = positive(Number(sibling.check.link.slice(runLink.length + 5)));
+          if (sibling.check.link !== `${runLink}/job/${jobId}`) continue;
+          candidates.push({
+            runLink,
+            runId,
+            queued: positive(q.databaseId),
+            success: positive(sibling.databaseId),
+            queuedJob: positive(Number(ids[2])),
+            successJob: jobId,
+            name: q.check.name,
+          });
+        }
       }
+      return candidates.length === 1 ? candidates[0] : undefined;
     }
     const candidate = pair(await observe());
     if (!candidate) return unknown;

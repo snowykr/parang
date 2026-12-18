@@ -4,6 +4,7 @@ import { isNonDispatchedToolEvent, markNonDispatchedToolEvent } from "@gajae-cod
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { finalizeSubprocessOutput, SUBAGENT_WARNING_PLACEHOLDER_YIELD } from "@gajae-code/coding-agent/task/executor";
 import {
+  emptyReviewControlRecovery,
   placeholderYield,
   REVIEW_CRITIC_EVIDENCE_ERROR,
   REVIEW_CRITIC_FAILURE_CAUSES,
@@ -356,6 +357,7 @@ test("a task call the SDK refuses before scheduling does not consume the initial
     unscheduledInitialCalls: 1,
     lastRefusal: "other",
     criticFailures: failures(),
+    controlRecovery: emptyReviewControlRecovery(),
   });
 });
 
@@ -370,6 +372,7 @@ test("a scheduled initial call admits the cohort, so another initial call is rej
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures(),
+    controlRecovery: emptyReviewControlRecovery(),
   });
 });
 
@@ -407,6 +410,7 @@ test("a rejection keeps its first rule and a refused-only run ends incomplete", 
     unscheduledInitialCalls: 1,
     lastRefusal: "other",
     criticFailures: failures(),
+    controlRecovery: emptyReviewControlRecovery(),
   });
   const action = fixture();
   action.dispatch();
@@ -474,6 +478,7 @@ test.each([
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures({ [cause]: 1 }),
+    controlRecovery: emptyReviewControlRecovery(),
   });
   expect(JSON.stringify(f.gate.summary())).not.toContain(secret);
 });
@@ -693,6 +698,7 @@ test.each([
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures(),
+    controlRecovery: emptyReviewControlRecovery(),
   });
 });
 

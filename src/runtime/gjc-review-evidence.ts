@@ -1,6 +1,6 @@
 // Narrow subpath: the SDK barrel imports telemetry, which installs postmortem
 // signal handlers that would exit the review worker with 143 on SIGTERM.
-import { isNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-identity";
+import { dispatchedToolIdentity, isNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-identity";
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
 import type { AgentSession, AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 
@@ -129,6 +129,42 @@ export interface ReviewCriticFailures {
   /** `retry_exhausted` failures by the SDK's class of the last failed attempt, when it typed one. */
   byFailureClass: Record<FallbackTriggerClass, number>;
 }
+export const REVIEW_CONTROL_RECOVERY_LIMIT = 16;
+export const REVIEW_CONTROL_PHASES = ["launch", "initial_cohort", "replacement"] as const;
+export type ReviewControlPhase = (typeof REVIEW_CONTROL_PHASES)[number];
+export const REVIEW_CONTROL_ACTIONS = ["steer", "resume", "pause", "cancel", "missing_or_unknown"] as const;
+export type ReviewControlAction = (typeof REVIEW_CONTROL_ACTIONS)[number];
+export const REVIEW_CONTROL_PROOFS = ["blocked_before_dispatch", "dispatched", "unknown"] as const;
+export type ReviewControlProof = (typeof REVIEW_CONTROL_PROOFS)[number];
+export const REVIEW_CONTROL_OUTCOMES = ["none", "pending", "recovered", "rejected"] as const;
+export type ReviewControlOutcome = (typeof REVIEW_CONTROL_OUTCOMES)[number];
+export const REVIEW_CONTROL_WATCHDOG_REASONS = ["stall", "runtime"] as const;
+export type ReviewControlWatchdogReason = (typeof REVIEW_CONTROL_WATCHDOG_REASONS)[number];
+export interface ReviewCriticControlAttempt {
+  /** Monotonic positive observation order; continuity is not required. */
+  order: number;
+  phase: ReviewControlPhase;
+  action: ReviewControlAction;
+  proof: ReviewControlProof;
+  missingAxes: ReviewCriticAxis[];
+  watchdog: ReviewControlWatchdogReason | null;
+}
+export interface ReviewCriticControlRecovery {
+  limit: number;
+  omittedAttempts: number;
+  attempts: ReviewCriticControlAttempt[];
+  replacement: { scheduled: number; axes: ReviewCriticAxis[] };
+  outcome: ReviewControlOutcome;
+}
+export function emptyReviewControlRecovery(): ReviewCriticControlRecovery {
+  return {
+    limit: REVIEW_CONTROL_RECOVERY_LIMIT,
+    omittedAttempts: 0,
+    attempts: [],
+    replacement: { scheduled: 0, axes: [] },
+    outcome: "none",
+  };
+}
 export interface ReviewCriticEvidenceSummary {
   rejection: ReviewCriticRejection | null;
   /** Task calls before every axis completed (initial or replacement) that the SDK answered without scheduling a critic. */
@@ -136,6 +172,7 @@ export interface ReviewCriticEvidenceSummary {
   /** Why the SDK answered the last of those calls so. */
   lastRefusal: ReviewTaskRefusal | null;
   criticFailures: ReviewCriticFailures;
+  controlRecovery: ReviewCriticControlRecovery;
 }
 
 // Mirrors the SDK placeholder-yield check (`findPlaceholderYieldPath` and its
@@ -303,6 +340,12 @@ export class ReviewCriticEvidence {
     >,
   };
   private rejection: ReviewCriticRejection | null = null;
+  private controlOrder = 0;
+  private readonly controlAttempts: ReviewCriticControlAttempt[] = [];
+  private controlOmittedAttempts = 0;
+  private controlReplacementScheduled = 0;
+  private readonly controlReplacementAxes: Axis[] = [];
+  private watchdogReason: ReviewControlWatchdogReason | null = null;
   private failed = false;
   /** Every axis has a successfully yielded critic that completed, or failed with its submission standing. */
   private initialComplete = false;
@@ -339,6 +382,7 @@ export class ReviewCriticEvidence {
   }
 
   summary(): ReviewCriticEvidenceSummary {
+    const hasControlAttempts = this.controlAttempts.length > 0 || this.controlOmittedAttempts > 0;
     return {
       rejection: this.rejection,
       unscheduledInitialCalls: this.unscheduled,
@@ -348,7 +392,49 @@ export class ReviewCriticEvidence {
         byCause: { ...this.failures.byCause },
         byFailureClass: { ...this.failures.byFailureClass },
       },
+      controlRecovery: {
+        limit: REVIEW_CONTROL_RECOVERY_LIMIT,
+        omittedAttempts: this.controlOmittedAttempts,
+        attempts: this.controlAttempts.map((attempt) => ({ ...attempt, missingAxes: [...attempt.missingAxes] })),
+        replacement: hasControlAttempts
+          ? { scheduled: this.controlReplacementScheduled, axes: [...this.controlReplacementAxes] }
+          : { scheduled: 0, axes: [] },
+        outcome: !hasControlAttempts
+          ? "none"
+          : this.rejection !== null
+            ? "rejected"
+            : this.initialComplete
+              ? "recovered"
+              : "pending",
+      },
     };
+  }
+
+  /** Records the latest host watchdog cancellation reason for later control observations. */
+  observeWatchdog(reason: ReviewControlWatchdogReason): void {
+    this.watchdogReason = reason;
+  }
+
+  private recordControlAttempt(action: ReviewControlAction, proof: ReviewControlProof): void {
+    this.controlOrder = Math.min(Number.MAX_SAFE_INTEGER, this.controlOrder + 1);
+    if (this.controlAttempts.length >= REVIEW_CONTROL_RECOVERY_LIMIT) {
+      this.controlOmittedAttempts = Math.min(Number.MAX_SAFE_INTEGER, this.controlOmittedAttempts + 1);
+      return;
+    }
+    const missingAxes = this.pendingAxes();
+    const phase: ReviewControlPhase = !this.admitted
+      ? "launch"
+      : missingAxes.length > 0
+        ? "replacement"
+        : "initial_cohort";
+    this.controlAttempts.push({
+      order: this.controlOrder,
+      phase,
+      action,
+      proof,
+      missingAxes: [...missingAxes],
+      watchdog: this.watchdogReason,
+    });
   }
 
   /** Whether the five-axis initial cohort has not yet qualified; controls are forbidden until it does. */
@@ -448,11 +534,25 @@ export class ReviewCriticEvidence {
           this.validatedCalls += 1;
         }
       } else if (event.toolName === "subagent" && !this.initialComplete) {
-        const kind = preCohortSubagentAction(record(event.args)?.action);
-        // Only an exact, SDK-marked synthetic event proves no control reached the
-        // subagent tool. Missing identity, a clone, or a malformed action fails closed.
-        if (kind === "malformed" || (kind === "control" && !isNonDispatchedToolEvent(event)))
-          this.reject("subagent_action");
+        const rawAction = record(event.args)?.action;
+        const kind = preCohortSubagentAction(rawAction);
+        if (kind !== "allowed") {
+          const action: ReviewControlAction =
+            rawAction === "steer" || rawAction === "resume" || rawAction === "pause" || rawAction === "cancel"
+              ? rawAction
+              : "missing_or_unknown";
+          // Proof comes only from the SDK's own non-dispatch/dispatch identity, never
+          // from the absence of a veto or a rejected execution.
+          const proof: ReviewControlProof = isNonDispatchedToolEvent(event)
+            ? "blocked_before_dispatch"
+            : dispatchedToolIdentity(event)
+              ? "dispatched"
+              : "unknown";
+          this.recordControlAttempt(action, proof);
+          // Only an exact, SDK-marked synthetic event proves no control reached the
+          // subagent tool. Missing identity, a clone, or a malformed action fails closed.
+          if (kind === "malformed" || proof !== "blocked_before_dispatch") this.reject("subagent_action");
+        }
       }
     }
     if (event.type === "tool_execution_end" && this.pending !== null && event.toolCallId === this.pending.id) {
@@ -486,8 +586,15 @@ export class ReviewCriticEvidence {
         }
       }
       if (axes) {
-        if (scheduled) this.failures.replacements += axes.length - unstarted.size;
-        else {
+        if (scheduled) {
+          this.failures.replacements += axes.length - unstarted.size;
+          this.controlReplacementScheduled = Math.min(Number.MAX_SAFE_INTEGER, this.controlReplacementScheduled + 1);
+          for (const axis of axes)
+            if (!this.controlReplacementAxes.includes(axis)) {
+              this.controlReplacementAxes.push(axis);
+              this.controlReplacementAxes.sort((a, b) => AXES.indexOf(a) - AXES.indexOf(b));
+            }
+        } else {
           for (const axis of axes) {
             const critic = this.critics.get(axis)!;
             // A child reported before the result proves that axis was scheduled.

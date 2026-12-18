@@ -103,6 +103,11 @@ export type ControlObservedHead =
       readonly source: "request_observation" | "ci_observation" | "accepted_job";
     }
   | { readonly sha: null; readonly observedAt: string; readonly source: "ambiguous" };
+/** Inspection-only proof that the local review request stayed visible and unchanged during a read. */
+export interface ControlReviewRequestVisibility {
+  readonly active: boolean;
+  readonly generation: string;
+}
 export interface ControlReviewReader {
   repository(
     host: string,
@@ -112,6 +117,8 @@ export interface ControlReviewReader {
   list(filter: ControlReviewFilter): readonly ControlReviewJob[];
   get(jobId: string): ControlReviewJob | undefined;
   observedHead(repositoryId: string, pullRequestNumber: number): ControlObservedHead | null;
+  /** Optional for non-database readers; the SQLite reader supplies the inspection visibility fence. */
+  inspectionRequestVisibility?(repositoryId: string, pullRequestNumber: number): ControlReviewRequestVisibility | null;
   /** Every durable attempt, newest start first, through the sanitized dashboard Reviews projection. */
   attempts(filter: ControlReviewAttemptFilter): readonly DashboardReviewExecution[];
 }

@@ -1819,3 +1819,94 @@ test("#396 review status inspectCi reports unknown when no local head exists wit
     database.close();
   }
 });
+
+test("#396 review status inspectCi invalidates evidence when the review request is cleared during inspection", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("inspect-clear", "acme", "inspect-clear");
+    repositories.upsertRepository(configured);
+    const job = enqueue(repositories, configured.id, 7);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
+    // Make the request the observed head source deterministically, not by clock order.
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ?")
+      .run(new Date(Date.now() + 60_000).toISOString(), configured.id, 7);
+    const reader = createControlReviewReader(database);
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const confirmed = {
+      status: "confirmed" as const,
+      reason: "queued_check_in_successful_actions_attempt" as const,
+      check: {
+        name: "Affected path validation / test:packages/coding-agent/test/sdk-downgrade-rollback.test.ts",
+        link: "https://github.com/acme/inspect-clear/runs/153608939094",
+      },
+      workflowRunLink: "https://github.com/acme/inspect-clear/actions/runs/49836882299",
+      observedAt: "2026-12-18T01:02:03.000Z",
+      message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+    };
+    let inspections = 0;
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+      async (request: unknown) => {
+        inspections += 1;
+        expect(request).toMatchObject({
+          repository: { id: configured.id, host: "github.com", owner: "acme", name: "inspect-clear" },
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+        });
+        repositories.clearReviewRequest(configured.id, 7, "review_request_removed", headSha, "assignment");
+        return confirmed;
+      },
+    );
+    const url = "https://github.com/acme/inspect-clear/pull/7";
+    expect(await service.execute("review.status", { url })).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: headSha, source: "request_observation" },
+      currentJob: { id: job.id },
+    });
+    const storedJob = reader.get(job.id);
+    const inspected = await service.execute("review.status", { url, inspectCi: true });
+    expect(inspections).toBe(1);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT cleared_at, cleared_reason FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(configured.id, 7),
+    ).toMatchObject({ cleared_at: expect.any(String), cleared_reason: "review_request_removed" });
+    expect(inspected).toMatchObject({
+      currentJob: { id: job.id },
+      ciInspection: {
+        status: "unknown",
+        reason: null,
+        check: null,
+        workflowRunLink: null,
+        message: null,
+        observedAt: expect.any(String),
+      },
+    });
+    // Ordinary status and the stored job are untouched by the inspection-only fence.
+    const ordinary = await service.execute("review.status", { url });
+    expect(ordinary).not.toHaveProperty("ciInspection");
+    expect(ordinary).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: headSha, source: "request_observation" },
+      currentJob: { id: job.id },
+    });
+    expect(reader.get(job.id)).toEqual(storedJob);
+  } finally {
+    database.close();
+  }
+});

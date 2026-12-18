@@ -309,7 +309,10 @@ export async function runReviewProcess(
     const watchdog = new ReviewCriticWatchdog(
       (id) => AsyncJobManager.instance()?.cancelSubagent(id) ?? false,
       watchdogLimits,
-      () => observe(() => diagnostics?.setCriticWatchdog(watchdog.counts())),
+      (reason) => {
+        observe(() => criticEvidence.observeWatchdog(reason));
+        observe(() => diagnostics?.setCriticWatchdog(watchdog.counts()));
+      },
     );
     // The watchdog observes after the gate and diagnostics, so a cancel it makes
     // from inside a listener never precedes the event that listener carries.

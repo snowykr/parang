@@ -2,13 +2,18 @@ import { expect, spyOn, test } from "bun:test";
 import { canonicalGitHubHost, createGhGateway } from "../src/github-user/gh-gateway.js";
 import {
   type CoherentPullRequestObservation,
+  collectPullRequestRollup,
   getCoherentPullRequestObservation,
   getPullRequest,
   getPullRequestGraphQlChecks,
   getPullRequestRestChecks,
   listOpenPullRequests,
 } from "../src/github-user/gh-gateway-pr.js";
-import { CoherentPullRequestObservationError, MAX_PR_BODY_BYTES } from "../src/github-user/pr-intent.js";
+import {
+  CoherentPullRequestObservationError,
+  coherentPullRequestDiagnosticOf,
+  MAX_PR_BODY_BYTES,
+} from "../src/github-user/pr-intent.js";
 import type { CommandResult } from "../src/github-user/types.js";
 import { ciAuthorizationFingerprint, evaluateCi } from "../src/runtime/production-command.js";
 import type { CiRollupState } from "../src/storage/repository-types.js";
@@ -1796,7 +1801,19 @@ test("gateway routine checks propagate expectedHeadSha and reject a stale reques
     calls.push([...args]);
     return result(rollup([checkRun(1, "CI", { conclusion: "FAILURE" })]));
   });
-  await expect(gateway.getPullRequestChecks(PR, "c".repeat(40))).rejects.toThrow("requested exact SHA");
+  const caught = await gateway.getPullRequestChecks(PR, "c".repeat(40)).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(caught).toBeInstanceOf(Error);
+  expect((caught as Error).message).toContain("requested exact SHA");
+  expect(coherentPullRequestDiagnosticOf(caught)).toMatchObject({
+    pullRequestNumber: 42,
+    phase: "reread",
+    reason: "head_drift",
+    expectedHeadPrefix: "c".repeat(12),
+    observedHeadPrefix: HEAD_SHA.slice(0, 12),
+  });
   expect(calls).toHaveLength(1);
 });
 
@@ -2134,6 +2151,30 @@ test("both modes reject GraphQL validation errors without REST fallback or passi
     ).rejects.toThrow("GraphQL query returned errors");
     expect(calls.map((args) => args.slice(0, 2))).toEqual([["api", "graphql"]]);
   }
+});
+
+test.each([
+  ["first page", 42, "PENDING", 1],
+  ["later page", "PENDING", { value: "PENDING" }, 2],
+  ["non-string first page", true, ["PENDING"], 1],
+] as const)("#402 inspection rejects malformed rollup state strictly on the %s", async (_label, firstState, nextState, expectedCalls) => {
+  const calls: string[][] = [];
+  await expect(
+    collectPullRequestRollup(
+      async (args) => {
+        calls.push([...args]);
+        if (args.some((arg) => arg.startsWith("after="))) {
+          return result(rollupPage([checkRun(2, "build")], false, null, nextState));
+        }
+        return result(rollup([checkRun(1, "CI")], true, "next", {}, firstState));
+      },
+      PR,
+      HEAD_SHA,
+    ),
+  ).rejects.toThrow("gh GraphQL status-check rollup state must be a string");
+  expect(calls.map((args) => args.slice(0, 2))).toEqual(
+    Array.from({ length: expectedCalls }, () => ["api", "graphql"]),
+  );
 });
 
 test("both modes reject malformed selection inputs and partial GraphQL responses without REST fallback", async () => {
