@@ -120,7 +120,18 @@ import {
   UnresolvedPostSettleError,
   WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "./repository-types.js";
-import { checkoutPolicyBlockCustodySql, REMOTE_FAILURE_REASONS, REMOTE_FAILURE_STAGES } from "./schema.js";
+import {
+  checkoutPolicyBlockCustodySql,
+  REMOTE_FAILURE_REASONS,
+  REMOTE_FAILURE_STAGES,
+  REVIEW_EXECUTION_DECISION_WINDOW_MS,
+  REVIEW_EXECUTION_EXTENSION_MS,
+  REVIEW_EXTENSION_REJECTION_REASONS,
+  type ReviewExtensionRejectionReason,
+} from "./schema.js";
+
+export type { ReviewExtensionRejectionReason };
+export { REVIEW_EXECUTION_DECISION_WINDOW_MS, REVIEW_EXECUTION_EXTENSION_MS, REVIEW_EXTENSION_REJECTION_REASONS };
 
 export type NegativeComputeOutcome =
   | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
@@ -148,6 +159,154 @@ export interface NegativeComputeResultReceipt {
 }
 
 export type OrphanComputeResultReceipt = Omit<NegativeComputeResultReceipt, "outcome">;
+
+export interface ReviewExecutionClockInput {
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly startedAtMs: number;
+  readonly durationMs: number;
+}
+
+export interface ReviewExecutionClockRecord {
+  readonly claimToken: string;
+  readonly jobId: string;
+  readonly attempt: number;
+  readonly environmentId: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly startedAtMs: number | null;
+  readonly durationMs: number | null;
+  readonly deadlineMs: number;
+}
+
+export interface ReviewExtensionGrantInput {
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly nonce: string;
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly grantId: string;
+  readonly softDeadlineMs: number;
+  readonly extensionMs: number;
+  readonly now?: number;
+}
+
+export interface ReviewExtensionGrantRecord {
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly nonce: string;
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly grantId: string;
+  readonly extensionMs: number;
+  readonly softDeadlineMs: number;
+  readonly extensionDeadlineMs: number;
+  readonly grantedAtMs: number;
+}
+
+export type ReviewExtensionDecisionRecord =
+  | { readonly status: "granted"; readonly grant: ReviewExtensionGrantRecord }
+  | { readonly status: "rejected"; readonly reason: ReviewExtensionRejectionReason };
+export type ReviewExtensionDecisionRow = ReviewExtensionDecisionRecord;
+
+export interface ReviewExtensionRejectionInput {
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly attemptId?: string;
+  readonly descriptorDigest?: string;
+  readonly agentIncarnation?: string;
+  readonly nonce?: string;
+  readonly reason: ReviewExtensionRejectionReason;
+  readonly now?: number;
+}
+
+interface ReviewExtensionDecisionDbRow {
+  claim_token: string;
+  job_id: string;
+  descriptor_digest: string | null;
+  agent_incarnation: string | null;
+  outcome: "granted" | "rejected";
+  reason: string;
+  nonce: string | null;
+  grant_id: string | null;
+  producer_seq: number | null;
+  milestone_seq: number | null;
+  extension_ms: number | null;
+  decided_at_ms: number;
+  base_deadline_ms: number | null;
+  extended_deadline_ms: number | null;
+}
+
+interface ReviewExecutionClockDbRow {
+  claim_token: string;
+  job_id: string;
+  attempt: number;
+  environment_id: string;
+  descriptor_digest: string;
+  agent_incarnation: string;
+  started_at_ms: number | null;
+  duration_ms: number | null;
+  deadline_ms: number;
+}
+
+function reviewExtensionTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
+}
+function reviewExtensionDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+function reviewExtensionIdentity(value: unknown, maximum = 128): value is string {
+  return (
+    typeof value === "string" &&
+    Buffer.byteLength(value) >= 1 &&
+    Buffer.byteLength(value) <= maximum &&
+    !/[\u0000-\u001F\u007F]/.test(value)
+  );
+}
+function reviewExtensionSequence(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
+}
+function reviewExtensionReason(value: unknown): value is ReviewExtensionRejectionReason {
+  return typeof value === "string" && (REVIEW_EXTENSION_REJECTION_REASONS as readonly string[]).includes(value);
+}
+function reviewExtensionClockRecord(row: ReviewExecutionClockDbRow): ReviewExecutionClockRecord {
+  return {
+    claimToken: row.claim_token,
+    jobId: row.job_id,
+    attempt: row.attempt,
+    environmentId: row.environment_id,
+    descriptorDigest: row.descriptor_digest,
+    agentIncarnation: row.agent_incarnation,
+    startedAtMs: row.started_at_ms,
+    durationMs: row.duration_ms,
+    deadlineMs: row.deadline_ms,
+  };
+}
+function reviewExtensionGrantRecord(row: ReviewExtensionDecisionDbRow): ReviewExtensionGrantRecord {
+  return {
+    jobId: row.job_id,
+    claimToken: row.claim_token,
+    attemptId: row.claim_token,
+    descriptorDigest: row.descriptor_digest!,
+    agentIncarnation: row.agent_incarnation!,
+    nonce: row.nonce!,
+    producerSeq: row.producer_seq!,
+    milestoneSeq: row.milestone_seq!,
+    grantId: row.grant_id!,
+    extensionMs: row.extension_ms!,
+    softDeadlineMs: row.base_deadline_ms!,
+    extensionDeadlineMs: row.extended_deadline_ms!,
+    grantedAtMs: row.decided_at_ms,
+  };
+}
 
 /** Only controller-authored summaries, never untrusted process diagnostics, enter durable receipts. */
 function canonicalNegativeComputeOutcome(outcome: NegativeComputeOutcome): string | null {
@@ -2646,6 +2805,689 @@ export class RepositoryWork extends RepositoryLifecycle {
         );
       }) ?? false
     );
+  }
+
+  private reviewExecutionClockByClaim(claimToken: string): ReviewExecutionClockDbRow | null {
+    return (
+      this.database.sqlite
+        .query<ReviewExecutionClockDbRow, [string]>("SELECT * FROM review_execution_clocks_v1 WHERE claim_token = ?")
+        .get(claimToken) ?? null
+    );
+  }
+
+  private reviewExtensionDecisionRowRaw(claimToken: string): ReviewExtensionDecisionDbRow | null {
+    return (
+      this.database.sqlite
+        .query<ReviewExtensionDecisionDbRow, [string]>(
+          `SELECT claim_token,job_id,descriptor_digest,agent_incarnation,outcome,reason,nonce,grant_id,
+          producer_seq,milestone_seq,extension_ms,decided_at_ms,base_deadline_ms,extended_deadline_ms
+          FROM review_execution_extension_decisions_v1 WHERE claim_token = ?`,
+        )
+        .get(claimToken) ?? null
+    );
+  }
+
+  private recordReviewExtensionDecisionRejection(
+    claimToken: string,
+    jobId: string,
+    reason: ReviewExtensionRejectionReason,
+    atMs: number,
+    details: {
+      readonly descriptorDigest?: string | undefined;
+      readonly agentIncarnation?: string | undefined;
+      readonly nonce?: string | undefined;
+    },
+  ): boolean {
+    if (!reviewExtensionReason(reason) || !reviewExtensionTimestamp(atMs)) return false;
+    const base = this.database.sqlite
+      .query<{ job_id: string; attempt: number; environment_id: string | null }, [string, string]>(
+        "SELECT job_id, attempt, environment_id FROM review_runs WHERE id = ? AND job_id = ?",
+      )
+      .get(claimToken, jobId);
+    if (!base) return false;
+    const reservation = this.database.sqlite
+      .query<{ environment_id: string; descriptor_digest: string | null; agent_incarnation: string | null }, [string]>(
+        "SELECT environment_id, descriptor_digest, agent_incarnation FROM compute_environment_reservations WHERE claim_token = ?",
+      )
+      .get(claimToken);
+    const clock = this.reviewExecutionClockByClaim(claimToken);
+    const environmentId = base.environment_id ?? reservation?.environment_id ?? "local";
+    if (!this.database.sqlite.query("SELECT 1 FROM compute_environments WHERE id = ?").get(environmentId)) return false;
+    const descriptorDigest = reviewExtensionDigest(details.descriptorDigest)
+      ? details.descriptorDigest
+      : reviewExtensionDigest(reservation?.descriptor_digest)
+        ? reservation!.descriptor_digest!
+        : reviewExtensionDigest(clock?.descriptor_digest)
+          ? clock!.descriptor_digest
+          : null;
+    const agentIncarnation = reviewExtensionIdentity(details.agentIncarnation, 256)
+      ? details.agentIncarnation
+      : reviewExtensionIdentity(reservation?.agent_incarnation, 256)
+        ? reservation!.agent_incarnation!
+        : reviewExtensionIdentity(clock?.agent_incarnation, 256)
+          ? clock!.agent_incarnation
+          : null;
+    const nonce = reviewExtensionIdentity(details.nonce) ? details.nonce : null;
+    return (
+      this.database.sqlite
+        .query(
+          `INSERT INTO review_execution_extension_decisions_v1
+          (claim_token,job_id,attempt,environment_id,descriptor_digest,agent_incarnation,outcome,reason,nonce,
+           grant_id,producer_seq,milestone_seq,extension_ms,decided_at_ms,base_deadline_ms,extended_deadline_ms)
+          VALUES (?,?,?,?,?,?,'rejected',?,?,NULL,NULL,NULL,NULL,?,?,NULL)
+          ON CONFLICT(claim_token) DO NOTHING`,
+        )
+        .run(
+          claimToken,
+          base.job_id,
+          base.attempt,
+          environmentId,
+          descriptorDigest,
+          agentIncarnation,
+          reason,
+          nonce,
+          atMs,
+          clock?.deadline_ms ?? null,
+        ).changes === 1
+    );
+  }
+
+  /**
+   * Persist the controller's soft/hard decision clock once for one exact claim.
+   * A repeated call never resets the deadline.
+   */
+  startReviewExecutionClock(input: ReviewExecutionClockInput): ReviewExecutionClockRecord | null {
+    if (
+      !input ||
+      !reviewExtensionIdentity(input.jobId) ||
+      !reviewExtensionIdentity(input.claimToken) ||
+      !reviewExtensionDigest(input.descriptorDigest) ||
+      !reviewExtensionIdentity(input.agentIncarnation, 256) ||
+      !reviewExtensionTimestamp(input.startedAtMs) ||
+      typeof input.durationMs !== "number" ||
+      !Number.isSafeInteger(input.durationMs) ||
+      input.durationMs < 1 ||
+      input.durationMs > 86_400_000 ||
+      !reviewExtensionTimestamp(input.startedAtMs + input.durationMs)
+    )
+      throw new TypeError("Invalid review execution clock");
+    const deadlineMs = input.startedAtMs + input.durationMs;
+    return this.database.transaction(() => {
+      const existing = this.reviewExecutionClockByClaim(input.claimToken);
+      if (existing) {
+        if (
+          existing.job_id !== input.jobId ||
+          existing.descriptor_digest !== input.descriptorDigest ||
+          existing.agent_incarnation !== input.agentIncarnation
+        )
+          throw new Error("Review execution clock identity conflicts with the durable attempt");
+        return reviewExtensionClockRecord(existing);
+      }
+      const exact = this.database.sqlite
+        .query<
+          {
+            attempt: number;
+            environment_id: string;
+            res_environment_id: string;
+            res_state: string;
+            res_started_at: string | null;
+            res_accepted_at: string | null;
+            res_result_digest: string | null;
+            res_seal_identity_digest: string | null;
+            res_descriptor_digest: string | null;
+            res_agent_incarnation: string | null;
+            job_state: string;
+            job_claim: string | null;
+            job_lease: string | null;
+            run_state: string;
+            run_phase: string | null;
+          },
+          [string, string]
+        >(`SELECT run.attempt, run.environment_id, res.environment_id AS res_environment_id,
+            res.state AS res_state, res.started_at AS res_started_at, res.accepted_at AS res_accepted_at,
+            res.result_digest AS res_result_digest, res.seal_identity_digest AS res_seal_identity_digest,
+            res.descriptor_digest AS res_descriptor_digest, res.agent_incarnation AS res_agent_incarnation,
+            j.state AS job_state, j.claim_token AS job_claim, j.lease_expires_at AS job_lease,
+            run.state AS run_state, run.phase AS run_phase
+          FROM review_runs run JOIN review_jobs j ON j.id = run.job_id
+          JOIN compute_environment_reservations res ON res.claim_token = run.id AND res.job_id = run.job_id
+          WHERE run.id = ? AND run.job_id = ?`)
+        .get(input.claimToken, input.jobId);
+      if (!exact) return null;
+      const local = exact.res_environment_id === "local";
+      if (
+        exact.job_state !== "RUNNING" ||
+        exact.job_claim !== input.claimToken ||
+        exact.run_state !== "RUNNING" ||
+        exact.run_phase === "publication_recovery" ||
+        exact.res_accepted_at !== null ||
+        exact.res_result_digest !== null ||
+        exact.res_seal_identity_digest !== null ||
+        (exact.res_descriptor_digest !== null && exact.res_descriptor_digest !== input.descriptorDigest) ||
+        (exact.res_agent_incarnation !== null && exact.res_agent_incarnation !== input.agentIncarnation) ||
+        (exact.environment_id !== null && exact.environment_id !== exact.res_environment_id) ||
+        exact.job_lease === null ||
+        exact.job_lease <= now() ||
+        (local
+          ? exact.res_state !== "RESERVED" && exact.res_state !== "RUNNING"
+          : exact.res_state !== "RUNNING" ||
+            exact.res_started_at === null ||
+            exact.res_descriptor_digest !== input.descriptorDigest ||
+            exact.res_agent_incarnation !== input.agentIncarnation)
+      )
+        return null;
+      this.database.sqlite
+        .query(
+          `INSERT INTO review_execution_clocks_v1
+          (claim_token,job_id,attempt,environment_id,descriptor_digest,agent_incarnation,started_at_ms,duration_ms,deadline_ms)
+          VALUES (?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          input.claimToken,
+          input.jobId,
+          exact.attempt,
+          exact.res_environment_id,
+          input.descriptorDigest,
+          input.agentIncarnation,
+          input.startedAtMs,
+          input.durationMs,
+          deadlineMs,
+        );
+      const stored = this.reviewExecutionClockByClaim(input.claimToken);
+      return stored ? reviewExtensionClockRecord(stored) : null;
+    });
+  }
+
+  readReviewExecutionClock(jobId: string, claimToken: string): ReviewExecutionClockRecord | null {
+    const row = this.reviewExecutionClockByClaim(claimToken);
+    return row && row.job_id === jobId ? reviewExtensionClockRecord(row) : null;
+  }
+
+  private classifyReviewExtensionLiveIdentity(
+    input: {
+      readonly jobId: string;
+      readonly claimToken: string;
+      readonly descriptorDigest: string;
+      readonly agentIncarnation: string;
+    },
+    atMs: number,
+  ):
+    | { readonly ok: true; readonly environmentId: string }
+    | { readonly ok: false; readonly reason: ReviewExtensionRejectionReason } {
+    const row = this.database.sqlite
+      .query<
+        {
+          run_job_id: string;
+          run_state: string;
+          run_attempt: number;
+          run_environment_id: string | null;
+          run_phase: string | null;
+          run_evidence_epoch: string | null;
+          run_request_epoch: string | null;
+          run_ci_fingerprint: string | null;
+          run_started_at: string;
+          job_state: string;
+          job_claim: string | null;
+          job_repository_id: string;
+          job_pull_request_number: number;
+          job_head_sha: string;
+          job_base_sha: string;
+          job_review_config_id: string;
+          job_policy_digest: string | null;
+          job_request_epoch: string | null;
+          job_evidence_epoch: string | null;
+          job_ci_fingerprint: string | null;
+          job_request_authority: string;
+          job_observed_description_digest: string | null;
+          job_projection_digest: string | null;
+          job_lease_expires_at: string | null;
+          repo_review_config_id: string | null;
+          repo_policy_digest: string | null;
+          res_claim_token: string | null;
+          res_environment_id: string | null;
+          res_state: string | null;
+          res_descriptor_digest: string | null;
+          res_agent_incarnation: string | null;
+          res_started_at: string | null;
+          res_accepted_at: string | null;
+          res_result_digest: string | null;
+          res_seal_identity_digest: string | null;
+        },
+        [string]
+      >(`SELECT run.job_id AS run_job_id, run.state AS run_state, run.attempt AS run_attempt,
+          run.environment_id AS run_environment_id, run.phase AS run_phase,
+          run.evidence_epoch AS run_evidence_epoch, run.request_epoch AS run_request_epoch,
+          run.ci_fingerprint AS run_ci_fingerprint, run.started_at AS run_started_at,
+          j.state AS job_state, j.claim_token AS job_claim, j.repository_id AS job_repository_id,
+          j.pull_request_number AS job_pull_request_number, j.head_sha AS job_head_sha, j.base_sha AS job_base_sha,
+          j.review_config_id AS job_review_config_id, j.policy_digest AS job_policy_digest,
+          j.request_epoch AS job_request_epoch, j.evidence_epoch AS job_evidence_epoch,
+          j.ci_fingerprint AS job_ci_fingerprint, j.request_authority AS job_request_authority,
+          j.observed_description_digest AS job_observed_description_digest, j.projection_digest AS job_projection_digest,
+          j.lease_expires_at AS job_lease_expires_at,
+          repo.review_config_id AS repo_review_config_id, repo.policy_digest AS repo_policy_digest,
+          res.claim_token AS res_claim_token, res.environment_id AS res_environment_id, res.state AS res_state,
+          res.descriptor_digest AS res_descriptor_digest, res.agent_incarnation AS res_agent_incarnation,
+          res.started_at AS res_started_at, res.accepted_at AS res_accepted_at,
+          res.result_digest AS res_result_digest, res.seal_identity_digest AS res_seal_identity_digest
+        FROM review_runs run JOIN review_jobs j ON j.id = run.job_id
+        LEFT JOIN repositories repo ON repo.id = j.repository_id
+        LEFT JOIN compute_environment_reservations res ON res.claim_token = run.id AND res.job_id = run.job_id
+        WHERE run.id = ?`)
+      .get(input.claimToken);
+    if (!row || row.run_job_id !== input.jobId) return { ok: false, reason: "identity_conflict" };
+    if (
+      readActiveOperatorStops(this.database).some(
+        (stop) =>
+          stop.repositoryId === row.job_repository_id &&
+          stop.pullRequestNumber === row.job_pull_request_number &&
+          stop.headSha.toLowerCase() === row.job_head_sha.toLowerCase(),
+      )
+    )
+      return { ok: false, reason: "stopped" };
+    if (row.job_claim !== input.claimToken) return { ok: false, reason: "superseded" };
+    if (row.job_state !== "RUNNING" || row.run_state !== "RUNNING" || row.run_phase === "publication_recovery")
+      return { ok: false, reason: "terminal" };
+    if (
+      row.job_evidence_epoch !== row.run_evidence_epoch ||
+      row.job_request_epoch !== row.run_request_epoch ||
+      row.job_ci_fingerprint !== row.run_ci_fingerprint
+    )
+      return { ok: false, reason: "superseded" };
+    if (row.job_lease_expires_at === null || row.job_lease_expires_at <= now())
+      return { ok: false, reason: "lease_expired" };
+    if (row.res_claim_token === null) return { ok: false, reason: "terminal" };
+    const environmentId = row.res_environment_id;
+    if (!environmentId || (row.run_environment_id !== null && row.run_environment_id !== environmentId))
+      return { ok: false, reason: "terminal" };
+    const local = environmentId === "local";
+    if (
+      (local
+        ? row.res_state !== "RESERVED" && row.res_state !== "RUNNING"
+        : row.res_state !== "RUNNING" || row.res_started_at === null) ||
+      row.res_accepted_at !== null ||
+      row.res_result_digest !== null ||
+      row.res_seal_identity_digest !== null
+    )
+      return { ok: false, reason: "terminal" };
+    if (
+      (row.res_descriptor_digest !== null && row.res_descriptor_digest !== input.descriptorDigest) ||
+      (row.res_agent_incarnation !== null && row.res_agent_incarnation !== input.agentIncarnation)
+    )
+      return { ok: false, reason: "identity_conflict" };
+    const newer = this.database.sqlite
+      .query<{ found: number }, [string, number, string, string, string, number]>(
+        `SELECT 1 AS found WHERE
+          EXISTS (SELECT 1 FROM review_jobs other WHERE repository_id = ? AND pull_request_number = ?
+            AND id <> ? AND state IN ('QUEUED','RUNNING'))
+          OR EXISTS (SELECT 1 FROM review_runs newer WHERE job_id = ?
+            AND ((id <> ? AND state = 'RUNNING') OR attempt > ?))
+          LIMIT 1`,
+      )
+      .get(
+        row.job_repository_id,
+        row.job_pull_request_number,
+        input.jobId,
+        row.run_job_id,
+        input.claimToken,
+        row.run_attempt,
+      );
+    if (newer) return { ok: false, reason: "superseded" };
+    const request = this.database.sqlite
+      .query<
+        {
+          head_sha: string;
+          request_epoch: string | null;
+          request_authority: string;
+          cleared_at: string | null;
+          observed_at: string;
+        },
+        [string, number]
+      >(
+        "SELECT head_sha, request_epoch, request_authority, cleared_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+      )
+      .get(row.job_repository_id, row.job_pull_request_number);
+    if (
+      request &&
+      (request.cleared_at !== null ||
+        request.head_sha.toLowerCase() !== row.job_head_sha.toLowerCase() ||
+        request.request_epoch !== row.job_request_epoch ||
+        (row.job_request_authority !== "manual" && request.request_authority !== row.job_request_authority))
+    )
+      return { ok: false, reason: "superseded" };
+    if (request && row.job_request_authority === "manual") {
+      const observed = Date.parse(request.observed_at);
+      const started = Date.parse(row.run_started_at);
+      if (Number.isFinite(observed) && Number.isFinite(started) && observed > started)
+        return { ok: false, reason: "superseded" };
+    }
+    const description = this.database.sqlite
+      .query<
+        {
+          head_sha: string;
+          base_sha: string;
+          observed_description_digest: string;
+          projection_digest: string;
+        },
+        [string, number]
+      >(
+        `SELECT head_sha, base_sha, observed_description_digest, projection_digest
+        FROM review_description_snapshots WHERE repository_id = ? AND pull_request_number = ?
+        ORDER BY observed_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(row.job_repository_id, row.job_pull_request_number);
+    if (
+      description &&
+      (description.head_sha.toLowerCase() !== row.job_head_sha.toLowerCase() ||
+        description.base_sha.toLowerCase() !== row.job_base_sha.toLowerCase() ||
+        description.observed_description_digest !== row.job_observed_description_digest ||
+        description.projection_digest !== row.job_projection_digest)
+    )
+      return { ok: false, reason: "superseded" };
+    if (
+      row.repo_review_config_id === null ||
+      row.repo_policy_digest === null ||
+      row.repo_review_config_id !== row.job_review_config_id ||
+      row.repo_policy_digest !== row.job_policy_digest
+    )
+      return { ok: false, reason: "superseded" };
+    if (environmentId === "local") {
+      const admission = this.database.sqlite
+        .query("SELECT 1 FROM local_execution_admissions_v1 WHERE claim_token = ? AND job_id = ? AND attempt = ?")
+        .get(input.claimToken, input.jobId, row.run_attempt);
+      if (!admission) return { ok: false, reason: "terminal" };
+      const handoff = this.database.sqlite
+        .query<{ state: string }, [string, string, number]>(
+          "SELECT state FROM local_result_handoffs_v1 WHERE claim_token = ? AND job_id = ? AND attempt = ?",
+        )
+        .get(input.claimToken, input.jobId, row.run_attempt);
+      if (handoff && handoff.state !== "OPEN") return { ok: false, reason: "terminal" };
+      if (
+        this.database.sqlite
+          .query("SELECT 1 FROM local_unknown_result_holds_v1 WHERE claim_token = ?")
+          .get(input.claimToken)
+      )
+        return { ok: false, reason: "terminal" };
+      const custody = this.database.sqlite
+        .query<{ state: string }, [string, string]>(
+          "SELECT state FROM local_command_attempts_v1 WHERE claim_token = ? AND job_id = ?",
+        )
+        .get(input.claimToken, input.jobId);
+      if (custody && custody.state !== "OPEN") return { ok: false, reason: "terminal" };
+    } else {
+      const terminal = this.database.sqlite
+        .query<{ found: number }, [string, string, string, string, string]>(
+          `SELECT 1 AS found WHERE EXISTS (
+            SELECT 1 FROM compute_negative_result_receipts WHERE claim_token = ?
+            UNION ALL SELECT 1 FROM compute_orphan_result_receipts WHERE claim_token = ?
+            UNION ALL SELECT 1 FROM compute_reservation_drains WHERE claim_token = ?
+            UNION ALL SELECT 1 FROM remote_unknown_result_receipts_v1 WHERE claim_token = ?
+            UNION ALL SELECT 1 FROM remote_worktree_custody WHERE claim_token = ? AND result_digest IS NOT NULL
+          ) LIMIT 1`,
+        )
+        .get(input.claimToken, input.claimToken, input.claimToken, input.claimToken, input.claimToken);
+      if (terminal) return { ok: false, reason: "terminal" };
+    }
+    return { ok: true, environmentId };
+  }
+
+  /**
+   * Durable one-time controller extension decision. The binding is checked
+   * against the live claim, reservation, PR request/description and policy
+   * inside one immediate transaction; the deadline is always soft+30m.
+   */
+  recordReviewExtensionGrant(input: ReviewExtensionGrantInput): ReviewExtensionGrantRecord | null {
+    return this.database.transaction(() => {
+      if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+      const nowMs = input.now ?? Date.now();
+      const valid =
+        reviewExtensionIdentity(input.jobId) &&
+        reviewExtensionIdentity(input.claimToken) &&
+        reviewExtensionIdentity(input.attemptId) &&
+        reviewExtensionDigest(input.descriptorDigest) &&
+        reviewExtensionIdentity(input.agentIncarnation, 256) &&
+        reviewExtensionIdentity(input.nonce) &&
+        reviewExtensionIdentity(input.grantId) &&
+        reviewExtensionSequence(input.producerSeq) &&
+        reviewExtensionSequence(input.milestoneSeq) &&
+        reviewExtensionTimestamp(input.softDeadlineMs) &&
+        reviewExtensionTimestamp(nowMs) &&
+        input.extensionMs === REVIEW_EXECUTION_EXTENSION_MS;
+      if (!valid) {
+        if (
+          reviewExtensionIdentity(input.jobId) &&
+          reviewExtensionIdentity(input.claimToken) &&
+          reviewExtensionTimestamp(nowMs)
+        )
+          this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "invalid_request", nowMs, {});
+        return null;
+      }
+      if (input.attemptId !== input.claimToken) {
+        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "identity_conflict", nowMs, {
+          descriptorDigest: input.descriptorDigest,
+          agentIncarnation: input.agentIncarnation,
+          nonce: input.nonce,
+        });
+        return null;
+      }
+      const existing = this.reviewExtensionDecisionRowRaw(input.claimToken);
+      if (existing) {
+        if (
+          existing.outcome === "granted" &&
+          existing.job_id === input.jobId &&
+          existing.descriptor_digest === input.descriptorDigest &&
+          existing.agent_incarnation === input.agentIncarnation &&
+          existing.nonce === input.nonce &&
+          existing.grant_id === input.grantId &&
+          existing.producer_seq === input.producerSeq &&
+          existing.milestone_seq === input.milestoneSeq &&
+          existing.extension_ms === input.extensionMs &&
+          existing.base_deadline_ms === input.softDeadlineMs
+        )
+          return reviewExtensionGrantRecord(existing);
+        return null;
+      }
+      const base = this.database.sqlite
+        .query<
+          {
+            job_id: string;
+            attempt: number;
+            environment_id: string | null;
+            res_environment_id: string | null;
+            res_descriptor_digest: string | null;
+            res_agent_incarnation: string | null;
+          },
+          [string]
+        >(`SELECT run.job_id, run.attempt, run.environment_id, res.environment_id AS res_environment_id,
+            res.descriptor_digest AS res_descriptor_digest, res.agent_incarnation AS res_agent_incarnation
+          FROM review_runs run
+          LEFT JOIN compute_environment_reservations res ON res.claim_token = run.id AND res.job_id = run.job_id
+          WHERE run.id = ?`)
+        .get(input.claimToken);
+      if (!base || base.job_id !== input.jobId) return null;
+      let clock = this.reviewExecutionClockByClaim(input.claimToken);
+      if (clock) {
+        if (
+          clock.job_id !== input.jobId ||
+          clock.descriptor_digest !== input.descriptorDigest ||
+          clock.agent_incarnation !== input.agentIncarnation ||
+          clock.deadline_ms !== input.softDeadlineMs
+        ) {
+          this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "identity_conflict", nowMs, {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          });
+          return null;
+        }
+      } else {
+        if (nowMs < input.softDeadlineMs) return null;
+        const environmentId = base.environment_id ?? base.res_environment_id ?? "local";
+        if (!this.database.sqlite.query("SELECT 1 FROM compute_environments WHERE id = ?").get(environmentId))
+          return null;
+        const descriptorDigest = reviewExtensionDigest(base.res_descriptor_digest)
+          ? base.res_descriptor_digest!
+          : input.descriptorDigest;
+        const agentIncarnation = reviewExtensionIdentity(base.res_agent_incarnation, 256)
+          ? base.res_agent_incarnation!
+          : input.agentIncarnation;
+        this.database.sqlite
+          .query(
+            `INSERT INTO review_execution_clocks_v1
+            (claim_token,job_id,attempt,environment_id,descriptor_digest,agent_incarnation,started_at_ms,duration_ms,deadline_ms)
+            VALUES (?,?,?,?,?,?,NULL,NULL,?)`,
+          )
+          .run(
+            input.claimToken,
+            base.job_id,
+            base.attempt,
+            environmentId,
+            descriptorDigest,
+            agentIncarnation,
+            input.softDeadlineMs,
+          );
+        clock = this.reviewExecutionClockByClaim(input.claimToken);
+        if (!clock) return null;
+        if (
+          clock.deadline_ms !== input.softDeadlineMs ||
+          clock.descriptor_digest !== input.descriptorDigest ||
+          clock.agent_incarnation !== input.agentIncarnation
+        ) {
+          this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "identity_conflict", nowMs, {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          });
+          return null;
+        }
+      }
+      if (nowMs < clock.deadline_ms) return null;
+      if (nowMs > clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
+        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "expired_decision_window", nowMs, {
+          descriptorDigest: input.descriptorDigest,
+          agentIncarnation: input.agentIncarnation,
+          nonce: input.nonce,
+        });
+        return null;
+      }
+      const live = this.classifyReviewExtensionLiveIdentity(input, nowMs);
+      if (!live.ok) {
+        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, live.reason, nowMs, {
+          descriptorDigest: input.descriptorDigest,
+          agentIncarnation: input.agentIncarnation,
+          nonce: input.nonce,
+        });
+        return null;
+      }
+      if (live.environmentId !== clock.environment_id) {
+        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "identity_conflict", nowMs, {
+          descriptorDigest: input.descriptorDigest,
+          agentIncarnation: input.agentIncarnation,
+          nonce: input.nonce,
+        });
+        return null;
+      }
+      if (
+        this.database.sqlite
+          .query("SELECT 1 FROM review_execution_extension_decisions_v1 WHERE grant_id = ? AND outcome = 'granted'")
+          .get(input.grantId)
+      ) {
+        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "identity_conflict", nowMs, {
+          descriptorDigest: input.descriptorDigest,
+          agentIncarnation: input.agentIncarnation,
+          nonce: input.nonce,
+        });
+        return null;
+      }
+      const extensionDeadlineMs = clock.deadline_ms + input.extensionMs;
+      if (!reviewExtensionTimestamp(extensionDeadlineMs)) return null;
+      const inserted = this.database.sqlite
+        .query(
+          `INSERT INTO review_execution_extension_decisions_v1
+          (claim_token,job_id,attempt,environment_id,descriptor_digest,agent_incarnation,outcome,reason,nonce,
+           grant_id,producer_seq,milestone_seq,extension_ms,decided_at_ms,base_deadline_ms,extended_deadline_ms)
+          VALUES (?,?,?,?,?,?,'granted','qualifying_progress',?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          input.claimToken,
+          input.jobId,
+          base.attempt,
+          live.environmentId,
+          input.descriptorDigest,
+          input.agentIncarnation,
+          input.nonce,
+          input.grantId,
+          input.producerSeq,
+          input.milestoneSeq,
+          input.extensionMs,
+          nowMs,
+          clock.deadline_ms,
+          extensionDeadlineMs,
+        ).changes;
+      if (inserted !== 1) return null;
+      const stored = this.reviewExtensionDecisionRowRaw(input.claimToken);
+      return stored ? reviewExtensionGrantRecord(stored) : null;
+    });
+  }
+
+  getReviewExtensionGrant(jobId: string, claimToken: string): ReviewExtensionGrantRecord | null {
+    const row = this.reviewExtensionDecisionRowRaw(claimToken);
+    return row && row.job_id === jobId && row.outcome === "granted" ? reviewExtensionGrantRecord(row) : null;
+  }
+
+  getReviewExtensionDecision(jobId: string, claimToken: string): ReviewExtensionDecisionRecord | null {
+    const row = this.reviewExtensionDecisionRowRaw(claimToken);
+    if (!row || row.job_id !== jobId) return null;
+    return row.outcome === "granted"
+      ? { status: "granted", grant: reviewExtensionGrantRecord(row) }
+      : { status: "rejected", reason: row.reason as ReviewExtensionRejectionReason };
+  }
+
+  /** Record one bounded rejection decision; it never overwrites a grant or earlier decision. */
+  recordReviewExtensionRejection(input: ReviewExtensionRejectionInput): boolean {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return false;
+    if (
+      !reviewExtensionIdentity(input.jobId) ||
+      !reviewExtensionIdentity(input.claimToken) ||
+      !reviewExtensionReason(input.reason)
+    )
+      return false;
+    const nowMs = input.now ?? Date.now();
+    if (!reviewExtensionTimestamp(nowMs)) return false;
+    if (
+      input.attemptId !== undefined &&
+      (!reviewExtensionIdentity(input.attemptId) || input.attemptId !== input.claimToken)
+    )
+      return false;
+    if (input.descriptorDigest !== undefined && !reviewExtensionDigest(input.descriptorDigest)) return false;
+    if (input.agentIncarnation !== undefined && !reviewExtensionIdentity(input.agentIncarnation, 256)) return false;
+    if (input.nonce !== undefined && !reviewExtensionIdentity(input.nonce)) return false;
+    return this.database.transaction(() => {
+      if (this.reviewExtensionDecisionRowRaw(input.claimToken)) return false;
+      const clock = this.reviewExecutionClockByClaim(input.claimToken);
+      if (clock) {
+        if (clock.job_id !== input.jobId) return false;
+        if (input.descriptorDigest !== undefined && clock.descriptor_digest !== input.descriptorDigest) return false;
+        if (input.agentIncarnation !== undefined && clock.agent_incarnation !== input.agentIncarnation) return false;
+      } else {
+        const reservation = this.database.sqlite
+          .query<{ descriptor_digest: string | null; agent_incarnation: string | null }, [string, string]>(
+            "SELECT descriptor_digest, agent_incarnation FROM compute_environment_reservations WHERE claim_token = ? AND job_id = ?",
+          )
+          .get(input.claimToken, input.jobId);
+        if (
+          reservation &&
+          ((input.descriptorDigest !== undefined && reservation.descriptor_digest !== input.descriptorDigest) ||
+            (input.agentIncarnation !== undefined && reservation.agent_incarnation !== input.agentIncarnation))
+        )
+          return false;
+      }
+      return this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, input.reason, nowMs, {
+        descriptorDigest: input.descriptorDigest,
+        agentIncarnation: input.agentIncarnation,
+        nonce: input.nonce,
+      });
+    });
   }
 
   /** Called before acknowledging or returning any terminal result. */

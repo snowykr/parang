@@ -23,6 +23,134 @@ import type { ReviewSourceFailure } from "./review-source-identity.js";
 
 export const REVIEW_AGENT_MAX_SPOOL_BYTES = 64 * 1_048_576;
 export const REVIEW_AGENT_RESULT_RETENTION_MS = 7 * 24 * 60 * 60_000;
+export const REVIEW_AGENT_EXTENSION_MS = 1_800_000;
+export const REVIEW_AGENT_EXTENSION_DECISION_WINDOW_MS = 15_000;
+export const REVIEW_AGENT_EXTENSION_MAX_REJECTIONS = 8;
+export const REVIEW_AGENT_EXTENSION_REJECTION_REASONS = [
+  "identity_conflict",
+  "not_running",
+  "terminal",
+  "authorization_expired",
+  "clock_missing",
+  "decision_window_expired",
+  "extension_already_applied",
+  "extension_mismatch",
+  "grant_id_conflict",
+  "not_applied",
+] as const;
+export type ReviewAgentExtensionRejectionReason = (typeof REVIEW_AGENT_EXTENSION_REJECTION_REASONS)[number];
+
+export interface ReviewAgentExtensionGrantInput {
+  readonly version: 1;
+  readonly type: "extension_grant";
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly nonce: string;
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly grantId: string;
+  readonly extensionMs: number;
+}
+export interface ReviewAgentExtensionAckInput {
+  readonly version: 1;
+  readonly type: "extension_ack";
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly nonce: string;
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly grantId: string;
+  readonly extensionMs: number;
+}
+export interface ReviewAgentExtensionReceipt {
+  readonly grantId: string;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly nonce: string;
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly extensionMs: number;
+  readonly softDeadlineMs: number;
+  readonly extensionDeadlineMs: number;
+  readonly grantedAtMs: number;
+}
+export interface ReviewAgentExtensionRejectionRecord {
+  readonly attemptId: string;
+  readonly seq: number;
+  readonly reason: ReviewAgentExtensionRejectionReason;
+  readonly nonce: string | null;
+  readonly grantId: string | null;
+  readonly recordedAtMs: number;
+}
+interface ReviewAgentExtensionGrantRow {
+  attempt_id: string;
+  descriptor_digest: string;
+  agent_incarnation: string;
+  nonce: string;
+  producer_seq: number;
+  milestone_seq: number;
+  grant_id: string;
+  extension_ms: typeof REVIEW_AGENT_EXTENSION_MS;
+  soft_deadline_ms: number;
+  extension_deadline_ms: number;
+  granted_at_ms: number;
+}
+type ParsedExtensionBinding = {
+  readonly version: 1;
+  readonly type: "extension_grant" | "extension_ack";
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly nonce: string;
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly grantId: string;
+  readonly extensionMs: number;
+};
+function extensionBindingText(value: unknown, maximum = 128): value is string {
+  return (
+    typeof value === "string" && Buffer.byteLength(value) <= maximum && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value)
+  );
+}
+function parseExtensionBinding(value: unknown, expected: "extension_grant" | "extension_ack"): ParsedExtensionBinding {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new TypeError("Invalid extension message");
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) throw new TypeError("Invalid extension message");
+  const record = value as Record<string, unknown>;
+  const keys = [
+    "version",
+    "type",
+    "attemptId",
+    "descriptorDigest",
+    "agentIncarnation",
+    "nonce",
+    "producerSeq",
+    "milestoneSeq",
+    "grantId",
+    "extensionMs",
+  ];
+  if (Object.keys(record).length !== keys.length || keys.some((key) => !Object.hasOwn(record, key)))
+    throw new TypeError("Missing or unknown extension field");
+  if (record.version !== 1 || record.type !== expected) throw new TypeError("Invalid extension message type");
+  if (
+    !extensionBindingText(record.attemptId) ||
+    !extensionBindingText(record.agentIncarnation) ||
+    !extensionBindingText(record.nonce) ||
+    !extensionBindingText(record.grantId)
+  )
+    throw new TypeError("Invalid extension identity");
+  if (typeof record.descriptorDigest !== "string" || !/^[a-f0-9]{64}$/.test(record.descriptorDigest))
+    throw new TypeError("Invalid extension descriptor digest");
+  for (const value of [record.producerSeq, record.milestoneSeq, record.extensionMs]) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > Number.MAX_SAFE_INTEGER)
+      throw new TypeError("Invalid extension integer");
+  }
+  return record as unknown as ParsedExtensionBinding;
+}
 const applicationId = 0x50524147; // PRAG: never open a controller database as an agent journal.
 const schemaVersion = 1;
 
@@ -247,7 +375,45 @@ export class ReviewAgentJournal {
         BEGIN SELECT RAISE(ABORT, 'execution clock is immutable'); END;
       CREATE TRIGGER IF NOT EXISTS agent_execution_clock_immutable_delete
         BEFORE DELETE ON agent_execution_clocks
-        BEGIN SELECT RAISE(ABORT, 'execution clock is immutable'); END;`);
+        BEGIN SELECT RAISE(ABORT, 'execution clock is immutable'); END;
+      CREATE TABLE IF NOT EXISTS agent_execution_extension_grants (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        descriptor_digest TEXT NOT NULL,
+        agent_incarnation TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        producer_seq INTEGER NOT NULL CHECK(typeof(producer_seq) = 'integer' AND producer_seq BETWEEN 0 AND 9007199254740991),
+        milestone_seq INTEGER NOT NULL CHECK(typeof(milestone_seq) = 'integer' AND milestone_seq BETWEEN 0 AND 9007199254740991),
+        grant_id TEXT NOT NULL UNIQUE,
+        extension_ms INTEGER NOT NULL CHECK(extension_ms = ${REVIEW_AGENT_EXTENSION_MS}),
+        soft_deadline_ms INTEGER NOT NULL CHECK(typeof(soft_deadline_ms) = 'integer' AND soft_deadline_ms >= 0),
+        extension_deadline_ms INTEGER NOT NULL CHECK(typeof(extension_deadline_ms) = 'integer' AND extension_deadline_ms >= 0 AND extension_deadline_ms = soft_deadline_ms + extension_ms),
+        granted_at_ms INTEGER NOT NULL CHECK(typeof(granted_at_ms) = 'integer' AND granted_at_ms >= 0)
+      ) STRICT;
+      CREATE TRIGGER IF NOT EXISTS agent_execution_extension_grants_immutable_update
+        BEFORE UPDATE ON agent_execution_extension_grants
+        BEGIN SELECT RAISE(ABORT, 'extension grant is immutable'); END;
+      CREATE TRIGGER IF NOT EXISTS agent_execution_extension_grants_immutable_delete
+        BEFORE DELETE ON agent_execution_extension_grants
+        BEGIN SELECT RAISE(ABORT, 'extension grant is immutable'); END;
+      CREATE TABLE IF NOT EXISTS agent_execution_extension_rejections (
+        attempt_id TEXT NOT NULL REFERENCES agent_attempts(attempt_id),
+        seq INTEGER NOT NULL CHECK(typeof(seq) = 'integer' AND seq BETWEEN 0 AND ${REVIEW_AGENT_EXTENSION_MAX_REJECTIONS - 1}),
+        reason TEXT NOT NULL CHECK(reason IN (${REVIEW_AGENT_EXTENSION_REJECTION_REASONS.map((reason) => `'${reason}'`).join(",")})),
+        nonce TEXT,
+        grant_id TEXT,
+        recorded_at_ms INTEGER NOT NULL CHECK(typeof(recorded_at_ms) = 'integer' AND recorded_at_ms >= 0),
+        PRIMARY KEY(attempt_id, seq)
+      ) STRICT;
+      CREATE TRIGGER IF NOT EXISTS agent_execution_extension_rejections_immutable_update
+        BEFORE UPDATE ON agent_execution_extension_rejections
+        BEGIN SELECT RAISE(ABORT, 'extension rejection is immutable'); END;
+      CREATE TRIGGER IF NOT EXISTS agent_execution_extension_rejections_immutable_delete
+        BEFORE DELETE ON agent_execution_extension_rejections
+        BEGIN SELECT RAISE(ABORT, 'extension rejection is immutable'); END;
+      CREATE TRIGGER IF NOT EXISTS agent_execution_extension_rejections_bound
+        BEFORE INSERT ON agent_execution_extension_rejections
+        WHEN (SELECT count(*) FROM agent_execution_extension_rejections WHERE attempt_id = NEW.attempt_id) >= ${REVIEW_AGENT_EXTENSION_MAX_REJECTIONS}
+        BEGIN SELECT RAISE(ABORT, 'extension rejection records are bounded'); END;`);
       try {
         this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_executor_elapsed (
           attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
@@ -300,6 +466,285 @@ export class ReviewAgentJournal {
           durationMs: row.duration_ms,
           deadlineMs: row.deadline_ms,
         };
+  }
+  private extensionGrantRow(attemptId: string): ReviewAgentExtensionGrantRow | null {
+    return (
+      this.sqlite
+        .query<ReviewAgentExtensionGrantRow, [string]>(
+          "SELECT * FROM agent_execution_extension_grants WHERE attempt_id = ?",
+        )
+        .get(attemptId) ?? null
+    );
+  }
+  private extensionReceipt(row: ReviewAgentExtensionGrantRow): ReviewAgentExtensionReceipt {
+    return {
+      grantId: row.grant_id,
+      attemptId: row.attempt_id,
+      descriptorDigest: row.descriptor_digest,
+      agentIncarnation: row.agent_incarnation,
+      nonce: row.nonce,
+      producerSeq: row.producer_seq,
+      milestoneSeq: row.milestone_seq,
+      extensionMs: row.extension_ms,
+      softDeadlineMs: row.soft_deadline_ms,
+      extensionDeadlineMs: row.extension_deadline_ms,
+      grantedAtMs: row.granted_at_ms,
+    };
+  }
+  private inventoryExtensionGrant(attemptId: string): {
+    readonly attemptId: string;
+    readonly descriptorDigest: string;
+    readonly agentIncarnation: string;
+    readonly nonce: string;
+    readonly producerSeq: number;
+    readonly milestoneSeq: number;
+    readonly grantId: string;
+    readonly extensionMs: typeof REVIEW_AGENT_EXTENSION_MS;
+  } | null {
+    const row = this.extensionGrantRow(attemptId);
+    return row
+      ? {
+          attemptId: row.attempt_id,
+          descriptorDigest: row.descriptor_digest,
+          agentIncarnation: row.agent_incarnation,
+          nonce: row.nonce,
+          producerSeq: row.producer_seq,
+          milestoneSeq: row.milestone_seq,
+          grantId: row.grant_id,
+          extensionMs: row.extension_ms,
+        }
+      : null;
+  }
+  private extensionGrantRowMatches(row: ReviewAgentExtensionGrantRow, message: ParsedExtensionBinding): boolean {
+    return (
+      row.attempt_id === message.attemptId &&
+      row.descriptor_digest === message.descriptorDigest &&
+      row.agent_incarnation === message.agentIncarnation &&
+      row.nonce === message.nonce &&
+      row.producer_seq === message.producerSeq &&
+      row.milestone_seq === message.milestoneSeq &&
+      row.grant_id === message.grantId &&
+      row.extension_ms === message.extensionMs
+    );
+  }
+  private recordExtensionRejection(
+    attemptId: string,
+    reason: ReviewAgentExtensionRejectionReason,
+    recordedAtMs: number,
+    nonceValue?: string,
+    grantIdValue?: string,
+  ): boolean {
+    if (this.row(attemptId) === null || !Number.isSafeInteger(recordedAtMs) || recordedAtMs < 0) return false;
+    const count = this.sqlite
+      .query<{ n: number }, [string]>(
+        "SELECT count(*) AS n FROM agent_execution_extension_rejections WHERE attempt_id = ?",
+      )
+      .get(attemptId)!.n;
+    if (count >= REVIEW_AGENT_EXTENSION_MAX_REJECTIONS) return false;
+    const seq = this.sqlite
+      .query<{ next: number }, [string]>(
+        "SELECT COALESCE(MAX(seq), -1) + 1 AS next FROM agent_execution_extension_rejections WHERE attempt_id = ?",
+      )
+      .get(attemptId)!.next;
+    const nonce = extensionBindingText(nonceValue) ? nonceValue : null;
+    const grantId = extensionBindingText(grantIdValue) ? grantIdValue : null;
+    this.sqlite
+      .query("INSERT INTO agent_execution_extension_rejections VALUES (?,?,?,?,?,?)")
+      .run(attemptId, seq, reason, nonce, grantId, recordedAtMs);
+    return true;
+  }
+  extensionRejections(attemptId: string, descriptorDigest: string): readonly ReviewAgentExtensionRejectionRecord[] {
+    this.require(attemptId, descriptorDigest);
+    return this.sqlite
+      .query<
+        {
+          attempt_id: string;
+          seq: number;
+          reason: ReviewAgentExtensionRejectionReason;
+          nonce: string | null;
+          grant_id: string | null;
+          recorded_at_ms: number;
+        },
+        [string]
+      >(
+        `SELECT attempt_id, seq, reason, nonce, grant_id, recorded_at_ms
+        FROM agent_execution_extension_rejections WHERE attempt_id = ? ORDER BY seq`,
+      )
+      .all(attemptId)
+      .map((row) => ({
+        attemptId: row.attempt_id,
+        seq: row.seq,
+        reason: row.reason,
+        nonce: row.nonce,
+        grantId: row.grant_id,
+        recordedAtMs: row.recorded_at_ms,
+      }));
+  }
+  /** Apply one controller-authorized extension to the exact live running attempt. */
+  applyExtensionGrant(message: ReviewAgentExtensionGrantInput, now = Date.now()): ReviewAgentExtensionReceipt {
+    const binding = parseExtensionBinding(message, "extension_grant");
+    timestamp(now);
+    const result = this.transaction<ReviewAgentExtensionReceipt | ReviewAgentJournalError>(() => {
+      const attempt = this.row(binding.attemptId);
+      if (!attempt) return new ReviewAgentJournalError("not_found", "Unknown agent attempt");
+      const descriptor = parseReviewAttemptDescriptor(JSON.parse(attempt.descriptor_json));
+      const existing = this.extensionGrantRow(binding.attemptId);
+      if (existing) {
+        if (this.extensionGrantRowMatches(existing, binding)) return this.extensionReceipt(existing);
+        this.recordExtensionRejection(
+          binding.attemptId,
+          "extension_already_applied",
+          now,
+          binding.nonce,
+          binding.grantId,
+        );
+        return new ReviewAgentJournalError("identity_conflict", "Extension grant conflicts with the durable grant");
+      }
+      if (binding.extensionMs !== REVIEW_AGENT_EXTENSION_MS) {
+        this.recordExtensionRejection(binding.attemptId, "extension_mismatch", now, binding.nonce, binding.grantId);
+        return new ReviewAgentJournalError("state", "Extension grant exceeds the one-time budget");
+      }
+      if (
+        attempt.descriptor_digest !== binding.descriptorDigest ||
+        descriptor.agentIncarnation !== binding.agentIncarnation ||
+        descriptor.attemptId !== binding.attemptId
+      ) {
+        this.recordExtensionRejection(binding.attemptId, "identity_conflict", now, binding.nonce, binding.grantId);
+        return new ReviewAgentJournalError("identity_conflict", "Extension grant identity conflicts with the attempt");
+      }
+      const decision = this.sqlite
+        .query<{ decision: string; closed_no_result: number }, [string]>(
+          "SELECT decision, closed_no_result FROM agent_admission_decisions WHERE attempt_id = ?",
+        )
+        .get(binding.attemptId);
+      const terminalFence = Boolean(
+        this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id = ?").get(binding.attemptId),
+      );
+      const operatorRequeue = Boolean(
+        this.sqlite.query("SELECT 1 FROM agent_operator_requeue_intents WHERE attempt_id = ?").get(binding.attemptId),
+      );
+      if (
+        attempt.state !== "running" ||
+        attempt.result_digest !== null ||
+        attempt.result_json !== null ||
+        (decision !== null && (decision.closed_no_result === 1 || decision.decision === "never_admit")) ||
+        terminalFence ||
+        operatorRequeue
+      ) {
+        const terminal =
+          attempt.state === "drained" ||
+          attempt.result_digest !== null ||
+          attempt.result_json !== null ||
+          (decision !== null && decision.closed_no_result === 1) ||
+          terminalFence;
+        this.recordExtensionRejection(
+          binding.attemptId,
+          terminal ? "terminal" : "not_running",
+          now,
+          binding.nonce,
+          binding.grantId,
+        );
+        return new ReviewAgentJournalError("state", "Extension grant requires a live running attempt");
+      }
+      if (attempt.authorization_remaining_ms !== null && attempt.authorization_remaining_ms <= 0) {
+        this.recordExtensionRejection(binding.attemptId, "authorization_expired", now, binding.nonce, binding.grantId);
+        return new ReviewAgentJournalError("state", "Extension grant authorization has expired");
+      }
+      const clock = this.sqlite
+        .query<{ started_at_ms: number; duration_ms: number; deadline_ms: number }, [string]>(
+          "SELECT started_at_ms, duration_ms, deadline_ms FROM agent_execution_clocks WHERE attempt_id = ?",
+        )
+        .get(binding.attemptId);
+      if (!clock) {
+        this.recordExtensionRejection(binding.attemptId, "clock_missing", now, binding.nonce, binding.grantId);
+        return new ReviewAgentJournalError("state", "Extension grant requires an admitted execution clock");
+      }
+      if (now > clock.deadline_ms + REVIEW_AGENT_EXTENSION_DECISION_WINDOW_MS) {
+        this.recordExtensionRejection(
+          binding.attemptId,
+          "decision_window_expired",
+          now,
+          binding.nonce,
+          binding.grantId,
+        );
+        return new ReviewAgentJournalError("state", "Extension grant arrived after the decision hold");
+      }
+      const extensionDeadlineMs = clock.deadline_ms + binding.extensionMs;
+      timestamp(extensionDeadlineMs);
+      if (this.sqlite.query("SELECT 1 FROM agent_execution_extension_grants WHERE grant_id = ?").get(binding.grantId)) {
+        this.recordExtensionRejection(binding.attemptId, "grant_id_conflict", now, binding.nonce, binding.grantId);
+        return new ReviewAgentJournalError(
+          "identity_conflict",
+          "Extension grant ID is already bound to another attempt",
+        );
+      }
+      this.sqlite
+        .query(
+          `INSERT INTO agent_execution_extension_grants
+          (attempt_id,descriptor_digest,agent_incarnation,nonce,producer_seq,milestone_seq,grant_id,
+           extension_ms,soft_deadline_ms,extension_deadline_ms,granted_at_ms)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          binding.attemptId,
+          binding.descriptorDigest,
+          binding.agentIncarnation,
+          binding.nonce,
+          binding.producerSeq,
+          binding.milestoneSeq,
+          binding.grantId,
+          binding.extensionMs,
+          clock.deadline_ms,
+          extensionDeadlineMs,
+          now,
+        );
+      return this.extensionReceipt(this.extensionGrantRow(binding.attemptId)!);
+    });
+    if (result instanceof ReviewAgentJournalError) throw result;
+    return result;
+  }
+  /** Exact-grant idempotent ACK receipt lookup; never grants or extends again. */
+  acknowledgeExtensionGrant(message: ReviewAgentExtensionAckInput): ReviewAgentExtensionReceipt {
+    const binding = parseExtensionBinding(message, "extension_ack");
+    const result = this.transaction<ReviewAgentExtensionReceipt | ReviewAgentJournalError>(() => {
+      const attempt = this.row(binding.attemptId);
+      if (!attempt) return new ReviewAgentJournalError("not_found", "Unknown agent attempt");
+      const existing = this.extensionGrantRow(binding.attemptId);
+      if (!existing) {
+        this.recordExtensionRejection(binding.attemptId, "not_applied", Date.now(), binding.nonce, binding.grantId);
+        return new ReviewAgentJournalError("state", "No durable extension grant exists to acknowledge");
+      }
+      if (!this.extensionGrantRowMatches(existing, binding)) {
+        this.recordExtensionRejection(
+          binding.attemptId,
+          "identity_conflict",
+          Date.now(),
+          binding.nonce,
+          binding.grantId,
+        );
+        return new ReviewAgentJournalError("identity_conflict", "Extension acknowledgement conflicts with the grant");
+      }
+      return this.extensionReceipt(existing);
+    });
+    if (result instanceof ReviewAgentJournalError) throw result;
+    return result;
+  }
+  extensionGrant(attemptId: string, descriptorDigest: string): ReviewAgentExtensionReceipt | null {
+    this.require(attemptId, descriptorDigest);
+    const row = this.extensionGrantRow(attemptId);
+    return row ? this.extensionReceipt(row) : null;
+  }
+  effectiveExecutionClock(attemptId: string, descriptorDigest: string): ReviewExecutionClock | null {
+    this.require(attemptId, descriptorDigest);
+    const clock = this.executionClock(attemptId, descriptorDigest);
+    if (!clock) return null;
+    const grant = this.extensionGrantRow(attemptId);
+    if (!grant) return clock;
+    return {
+      startedAtMs: clock.startedAtMs,
+      durationMs: clock.durationMs + grant.extension_ms,
+      deadlineMs: clock.deadlineMs + grant.extension_ms,
+    };
   }
   private insertExecutionClock(descriptor: ReviewAttemptDescriptor, now: number): void {
     const duration = descriptor.limits.timeoutMs;
@@ -846,11 +1291,13 @@ export class ReviewAgentJournal {
             "SELECT failure FROM agent_source_failures WHERE attempt_id=?",
           )
           .get(attemptId);
+        const extensionGrant = this.inventoryExtensionGrant(attemptId);
         const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
         return {
           attemptId,
           descriptorDigest,
           ...(executionClock ? { executionClock } : {}),
+          ...(extensionGrant ? { extensionGrant } : {}),
           ...(source && row.state === "drained" && row.result_digest === null ? { sourceFailure: source.failure } : {}),
           ...(decision && decision.decision !== "open"
             ? {

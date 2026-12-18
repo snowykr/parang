@@ -737,6 +737,8 @@ test.each([
           input.onExecutionAdmitted?.(executionTimeoutMs + 5_000);
           await Bun.sleep(25);
           expect(input.signal.aborted).toBeFalse();
+          // The SSH session manager owns the execution timer after admission.
+          setTimeout(() => input.onExecutionExpired?.(), executionTimeoutMs);
         }
         launches += 1;
         launched.resolve();
@@ -7129,6 +7131,385 @@ test("a configured review deadline sets the session timer and names its minutes"
     await runtime?.stopReviewRuntime?.();
     timer.mockRestore();
     database.close();
+  }
+});
+
+type SoftDeadlineVerdict = "running" | "stale" | "unknown" | "terminal";
+type SoftDeadlineProgressInput = {
+  readonly jobId: string;
+  readonly attemptId: string;
+  readonly signal: AbortSignal;
+};
+type SoftDeadlineTimerEntry = {
+  readonly handle: { unref: () => unknown };
+  readonly due: number;
+  readonly milliseconds: number;
+  readonly callback: (...args: unknown[]) => void;
+  readonly args: unknown[];
+};
+
+function softDeadlineClock() {
+  const base = performance.now();
+  let current = base;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = new Map<unknown, SoftDeadlineTimerEntry>();
+  const recorded: SoftDeadlineTimerEntry[] = [];
+  const performanceSpy = spyOn(performance, "now").mockImplementation(() => current);
+  const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 15_000) {
+      const handle: { unref: () => unknown; ref: () => unknown } = { unref: () => handle, ref: () => handle };
+      const entry: SoftDeadlineTimerEntry = { handle, due: current + milliseconds, milliseconds, callback, args };
+      timers.set(handle, entry);
+      recorded.push(entry);
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(((handle: unknown) => {
+    if (timers.delete(handle)) return;
+    originalClearTimeout(handle as ReturnType<typeof setTimeout>);
+  }) as typeof clearTimeout);
+  const flush = async (): Promise<void> => {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    await Bun.sleep(0);
+  };
+  const advanceTo = async (target: number): Promise<void> => {
+    if (target < current) throw new Error("Fake deadline clock cannot move backwards");
+    current = target;
+    await flush();
+    for (;;) {
+      const next = [...timers.values()]
+        .filter((entry) => entry.due <= current)
+        .sort((left, right) => left.due - right.due)[0];
+      if (next === undefined) break;
+      timers.delete(next.handle);
+      next.callback(...next.args);
+      await flush();
+    }
+  };
+  return {
+    base,
+    active: (): SoftDeadlineTimerEntry[] => [...timers.values()],
+    recorded,
+    flush,
+    advanceTo,
+    restore(): void {
+      clearTimeoutSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      performanceSpy.mockRestore();
+    },
+  };
+}
+
+async function softDeadlineWaitUntil(condition: () => boolean, timeoutMs = 1_000): Promise<boolean> {
+  const started = Date.now();
+  while (!condition()) {
+    if (Date.now() - started >= timeoutMs) return false;
+    await Bun.sleep(2);
+  }
+  return true;
+}
+
+async function softDeadlineProductionFixture(input: {
+  readonly progressCheck: (input: SoftDeadlineProgressInput) => SoftDeadlineVerdict | Promise<SoftDeadlineVerdict>;
+  readonly rejectOnAbort?: boolean;
+}) {
+  const softDeadlineMs = 60 * 60_000;
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const requestedAt = new Date().toISOString();
+    admitNativeJob(repositories, repository, requestedAt, false);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("Expected an admitted Local review job");
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const session = Promise.withResolvers<{ readonly stdout: string; readonly stderr: string }>();
+    const started = Promise.withResolvers<void>();
+    const checks: SoftDeadlineProgressInput[] = [];
+    let signal: AbortSignal | undefined;
+    let aborted = false;
+    let posts = 0;
+    let cleaned = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        reviewSessionTimeoutMs: softDeadlineMs,
+        remoteObservationIntervalMs: 1_000,
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+          getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+          getPullRequestReviews: async () => [],
+          run: async (args: readonly string[]) => {
+            if (args.includes("POST")) posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async (sessionInput: Parameters<typeof runGjcReviewSession>[0]) => {
+          signal = sessionInput.signal;
+          sessionInput.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              if (input.rejectOnAbort ?? true) session.reject(sessionInput.signal!.reason);
+            },
+            { once: true },
+          );
+          started.resolve();
+          return session.promise;
+        },
+        reviewProgressCheck: (checkInput: SoftDeadlineProgressInput) => {
+          checks.push(checkInput);
+          return input.progressCheck(checkInput);
+        },
+      },
+    } as unknown as Parameters<typeof createProductionReviewWorkerRuntime>[0]);
+    const clock = softDeadlineClock();
+    const pending = runtime.executeReview(job);
+    void pending.catch(() => {});
+    try {
+      await Promise.race([
+        started.promise,
+        pending.then(
+          () => {
+            throw new Error("Review ended before reaching the Local session handoff");
+          },
+          (error: unknown) => {
+            throw error;
+          },
+        ),
+      ]);
+      await clock.flush();
+    } catch (error) {
+      clock.restore();
+      await runtime.stopReviewRuntime?.().catch(() => {});
+      throw error;
+    }
+    const resolveSession = (stdout = analysisOutput()): void => {
+      session.resolve({ stdout, stderr: "" });
+    };
+    return {
+      database,
+      repositories,
+      job,
+      runtime,
+      clock,
+      checks,
+      pending,
+      resolveSession,
+      get signal(): AbortSignal | undefined {
+        return signal;
+      },
+      get aborted(): boolean {
+        return aborted;
+      },
+      get posts(): number {
+        return posts;
+      },
+      get cleaned(): boolean {
+        return cleaned;
+      },
+      async dispose(): Promise<void> {
+        try {
+          resolveSession();
+          await runtime.stopReviewRuntime?.();
+          await pending.catch(() => {});
+        } finally {
+          clock.restore();
+          database.close();
+        }
+      },
+    };
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
+test("#268 a live Local soft-deadline decision holds before abort and grants one 30-minute extension to the exact hard limit", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({ progressCheck: () => decision.promise });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    const hardDeadlineAt = softDeadlineAt + 30 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt - 1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.checks).toHaveLength(0);
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.checks[0]).toMatchObject({ jobId: fixture.job.id, attemptId: fixture.job.claimToken });
+    expect(fixture.checks[0]!.signal).toBeInstanceOf(AbortSignal);
+    expect(fixture.signal?.aborted).toBeFalse();
+    await fixture.clock.advanceTo(softDeadlineAt + 10_000);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.checks).toHaveLength(1);
+    expect(fixture.clock.active().some((entry) => entry.due >= hardDeadlineAt)).toBeFalse();
+    decision.resolve("running");
+    await fixture.clock.flush();
+    expect(
+      await softDeadlineWaitUntil(() => fixture.clock.active().some((entry) => entry.due === hardDeadlineAt)),
+    ).toBeTrue();
+    expect(fixture.checks).toHaveLength(1);
+    await fixture.clock.advanceTo(hardDeadlineAt - 1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    await fixture.clock.advanceTo(hardDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.checks).toHaveLength(1);
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    expect(fixture.posts).toBe(0);
+    expect(fixture.cleaned).toBeTrue();
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test.each([
+  "stale",
+  "unknown",
+] as const)("#268 a %s Local soft-deadline verdict cancels with the timeout disposition and does not free the lane before drain", async (verdict) => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    decision.resolve(verdict);
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.cleaned).toBeFalse();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    fixture.resolveSession();
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.posts).toBe(0);
+    expect(fixture.checks).toHaveLength(1);
+  } finally {
+    decision.resolve("unknown");
+    await fixture.dispose();
+  }
+});
+
+test("#268 an unresponsive Local soft-deadline check cancels at the 15-second decision boundary without premature cleanup", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    await fixture.clock.advanceTo(softDeadlineAt + 15_000 - 1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.aborted).toBeFalse();
+    expect(fixture.checks).toHaveLength(1);
+    await fixture.clock.advanceTo(softDeadlineAt + 15_000);
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.checks[0]!.signal.aborted).toBeTrue();
+    expect(fixture.cleaned).toBeFalse();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    fixture.resolveSession();
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.posts).toBe(0);
+    expect(fixture.checks).toHaveLength(1);
+  } finally {
+    decision.resolve("unknown");
+    await fixture.dispose();
+  }
+});
+
+test("#268 operator Stop during a Local soft-deadline decision wins over a late running verdict", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({ progressCheck: () => decision.promise });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    fixture.runtime.abortReviewJob!(fixture.job.claimToken!, "operator stop during decision");
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    decision.resolve("running");
+    await fixture.clock.flush();
+    await expect(fixture.pending).rejects.toThrow("operator stop during decision");
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.posts).toBe(0);
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    await fixture.clock.advanceTo(softDeadlineAt + 30 * 60_000);
+    expect(fixture.checks).toHaveLength(1);
+    expect(fixture.posts).toBe(0);
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("#268 a terminal Local result during a soft-deadline decision completes normally and is never extended", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    fixture.resolveSession(analysisOutput());
+    const execution = await fixture.pending;
+    expect(execution.completion?.kind).toBe("completed_publication");
+    expect(fixture.posts).toBe(1);
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    decision.resolve("running");
+    await fixture.clock.flush();
+    await fixture.clock.advanceTo(softDeadlineAt + 30 * 60_000);
+    expect(fixture.checks).toHaveLength(1);
+    expect(fixture.posts).toBe(1);
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
   }
 });
 

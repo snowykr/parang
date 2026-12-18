@@ -42,7 +42,9 @@ export interface RemoteReviewComputeInput {
   readonly onPreparationStage?: (stage: "descriptor") => void;
   /** Remaining monotonic budgets at handoff, never Unix timestamps. */
   readonly onPreparationDispatched?: (remainingMs: number) => void;
+  /** Admission starts the controller-owned execution clock (SSH lifetime is owned by the manager). */
   readonly onExecutionAdmitted?: (remainingMs: number) => void;
+  /** Final timeout disposition only: never fires at the soft deadline when an extension was granted. */
   readonly onExecutionExpired?: () => void;
 }
 

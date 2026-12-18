@@ -1,6 +1,7 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import type { ReviewResultError } from "../review/analysis.js";
 import { DEFAULT_LEASE_MS } from "../storage/lease.js";
+import { REVIEW_PROGRESS_PHASES, type ReviewProgressPhase } from "./review-progress.js";
 import {
   parseReviewSourceIdentity,
   REVIEW_SOURCE_FAILURES,
@@ -123,6 +124,55 @@ export function parseReviewAgentAdmissionReceipt(value: unknown): ReviewAgentAdm
 }
 export type ReviewAgentCancelUnknownIdentity = Omit<ReviewAgentDrainReceipt, "evidence">;
 type Versioned<T> = Readonly<T & { version: 1 }>;
+export const REVIEW_PROGRESS_EXTENSION_MS = 1_800_000;
+export const REVIEW_PROGRESS_VERDICTS = ["running", "stale", "unknown", "terminal"] as const;
+export type ReviewProgressVerdict = (typeof REVIEW_PROGRESS_VERDICTS)[number];
+export const REVIEW_PROGRESS_REASONS = [
+  "qualifying_progress",
+  "no_qualifying_progress",
+  "missing",
+  "uncorrelatable",
+  "producer_stale",
+  "unreachable",
+  "terminal_result",
+] as const;
+export type ReviewProgressReason = (typeof REVIEW_PROGRESS_REASONS)[number];
+/** Flat status fields shared by status_response and the host progress checker. */
+export interface ReviewProgressStatus {
+  readonly verdict: ReviewProgressVerdict;
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly milestoneAgeMs: number | null;
+  readonly reason: ReviewProgressReason;
+  readonly phase: ReviewProgressPhase;
+}
+interface ReviewAttemptProgressBinding extends AttemptIdentity {
+  readonly agentIncarnation: string;
+  readonly nonce: string;
+}
+export type ReviewStatusRequestMessage = Versioned<ReviewAttemptProgressBinding & { type: "status_request" }>;
+export type ReviewStatusResponseMessage = Versioned<
+  ReviewAttemptProgressBinding & ReviewProgressStatus & { type: "status_response" }
+>;
+interface ReviewProgressExtensionFields {
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly grantId: string;
+  readonly extensionMs: typeof REVIEW_PROGRESS_EXTENSION_MS;
+}
+export type ReviewExtensionGrantMessage = Versioned<
+  ReviewAttemptProgressBinding & ReviewProgressExtensionFields & { type: "extension_grant" }
+>;
+export type ReviewExtensionAckMessage = Versioned<
+  ReviewAttemptProgressBinding & ReviewProgressExtensionFields & { type: "extension_ack" }
+>;
+/** Optional applied-grant receipt on a reconciliation inventory entry. */
+export interface ReviewInventoryExtensionGrant extends ReviewAttemptProgressBinding {
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly grantId: string;
+  readonly extensionMs: typeof REVIEW_PROGRESS_EXTENSION_MS;
+}
 export interface ReviewWorktreeIdentity extends AttemptIdentity {
   readonly environmentId: string;
   readonly agentIncarnation: string;
@@ -217,6 +267,10 @@ export type ReviewAgentMessage =
       }
     >
   | Versioned<AttemptIdentity & { type: "progress"; message: string }>
+  | ReviewStatusRequestMessage
+  | ReviewStatusResponseMessage
+  | ReviewExtensionGrantMessage
+  | ReviewExtensionAckMessage
   | Versioned<
       AttemptIdentity & {
         type: "result";
@@ -243,6 +297,7 @@ export type ReviewAgentMessage =
         executionClock?: ReviewExecutionClock;
         sourceFailure?: ReviewSourceFailure;
         terminalUnknown?: true;
+        extensionGrant?: ReviewInventoryExtensionGrant;
       })[];
     }>;
 
@@ -281,6 +336,33 @@ function digest(value: unknown): asserts value is string {
 function integer(value: unknown, minimum: number, maximum: number): asserts value is number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum || value > maximum)
     fail("Invalid protocol integer");
+}
+function progressSequence(value: unknown): void {
+  integer(value, 0, Number.MAX_SAFE_INTEGER);
+}
+function validateProgressExtensionFields(record: Record<string, unknown>): void {
+  progressSequence(record.producerSeq);
+  progressSequence(record.milestoneSeq);
+  identity(record.grantId);
+  if (record.extensionMs !== REVIEW_PROGRESS_EXTENSION_MS) fail("Invalid progress extension duration");
+}
+function parseInventoryExtensionGrant(value: unknown): ReviewInventoryExtensionGrant {
+  const record = object(value, [
+    "attemptId",
+    "descriptorDigest",
+    "agentIncarnation",
+    "nonce",
+    "producerSeq",
+    "milestoneSeq",
+    "grantId",
+    "extensionMs",
+  ]);
+  identity(record.attemptId);
+  digest(record.descriptorDigest);
+  identity(record.agentIncarnation);
+  identity(record.nonce);
+  validateProgressExtensionFields(record);
+  return value as ReviewInventoryExtensionGrant;
 }
 function validateExecutionClock(value: unknown, state: unknown): void {
   if (state === "unknown" || state === "preparing") fail("Execution clock before admission");
@@ -640,6 +722,38 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       scoped(["message"]);
       text(record.message, 4_096, true);
       break;
+    case "status_request":
+      scoped(["agentIncarnation", "nonce"]);
+      identity(record.agentIncarnation);
+      identity(record.nonce);
+      break;
+    case "status_response":
+      scoped([
+        "agentIncarnation",
+        "nonce",
+        "verdict",
+        "producerSeq",
+        "milestoneSeq",
+        "milestoneAgeMs",
+        "reason",
+        "phase",
+      ]);
+      identity(record.agentIncarnation);
+      identity(record.nonce);
+      member(record.verdict, REVIEW_PROGRESS_VERDICTS);
+      progressSequence(record.producerSeq);
+      progressSequence(record.milestoneSeq);
+      if (record.milestoneAgeMs !== null) progressSequence(record.milestoneAgeMs);
+      member(record.reason, REVIEW_PROGRESS_REASONS);
+      member(record.phase, REVIEW_PROGRESS_PHASES);
+      break;
+    case "extension_grant":
+    case "extension_ack":
+      scoped(["agentIncarnation", "nonce", "producerSeq", "milestoneSeq", "grantId", "extensionMs"]);
+      identity(record.agentIncarnation);
+      identity(record.nonce);
+      validateProgressExtensionFields(record);
+      break;
     case "result":
       scoped(["agentIncarnation", "result", "resultDigest"]);
       identity(record.agentIncarnation);
@@ -696,6 +810,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
                   : []),
                 ...(item !== null && typeof item === "object" && Object.hasOwn(item, "terminalUnknown")
                   ? ["terminalUnknown"]
+                  : []),
+                ...(item !== null && typeof item === "object" && Object.hasOwn(item, "extensionGrant")
+                  ? ["extensionGrant"]
                   : []),
               ],
         );
@@ -766,6 +883,11 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
               receipt.descriptorDigest !== entry.descriptorDigest
             )
               fail("Drain receipt does not match drained attempt");
+          }
+          if (Object.hasOwn(entry, "extensionGrant")) {
+            const grant = parseInventoryExtensionGrant(entry.extensionGrant);
+            if (grant.attemptId !== entry.attemptId || grant.descriptorDigest !== entry.descriptorDigest)
+              fail("Inventory extension grant conflicts with attempt binding");
           }
         }
       }

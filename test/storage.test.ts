@@ -35,7 +35,8 @@ import {
   RepositoryPausedError,
   ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
-import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import type { ReviewExtensionGrantInput } from "../src/storage/repository-work.js";
+import { migrations, REVIEW_EXECUTION_EXTENSION_MS, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { deferClaimedReview, recordCurrentCiSnapshot } from "./fixtures/repositories.js";
@@ -13517,6 +13518,209 @@ for (const mode of [
     }
   });
 }
+
+function localExtensionAttempt(repositories: Repositories, pullRequestNumber: number) {
+  repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+  setLocalLaneLimit(repositories, 8);
+  const queued = repositories.recordCiAndEnqueue(
+    repository.id,
+    pullRequestNumber,
+    "a".repeat(40),
+    "PASSED",
+    undefined,
+    reviewIdentity,
+  );
+  if (!queued) throw new Error("expected queued extension review");
+  const job = repositories.claimNextReviewJob();
+  if (!job?.claimToken || !job.environmentIncarnation || job.id !== queued.id)
+    throw new Error("expected claimed extension review");
+  if (!repositories.recordLocalExecutionAdmission(job.id, job.claimToken))
+    throw new Error("expected local execution admission");
+  const descriptorDigest = sha256Hex(
+    canonicalizeJson({
+      jobId: job.id,
+      claimToken: job.claimToken,
+      environmentId: "local",
+      agentIncarnation: job.environmentIncarnation,
+      evidenceEpoch: job.evidenceEpoch ?? "",
+    }),
+  );
+  const startedAtMs = 1_700_000_000_000;
+  const durationMs = 3_600_000;
+  const clock = repositories.startReviewExecutionClock({
+    jobId: job.id,
+    claimToken: job.claimToken,
+    descriptorDigest,
+    agentIncarnation: job.environmentIncarnation,
+    startedAtMs,
+    durationMs,
+  });
+  if (!clock) throw new Error("expected execution clock");
+  return {
+    job,
+    claimToken: job.claimToken,
+    descriptorDigest,
+    agentIncarnation: job.environmentIncarnation,
+    startedAtMs,
+    durationMs,
+    softDeadlineMs: startedAtMs + durationMs,
+    clock,
+  };
+}
+
+function extensionGrantInput(
+  attempt: ReturnType<typeof localExtensionAttempt>,
+  overrides: Partial<ReviewExtensionGrantInput> = {},
+): ReviewExtensionGrantInput {
+  return {
+    jobId: attempt.job.id,
+    claimToken: attempt.claimToken,
+    attemptId: attempt.claimToken,
+    descriptorDigest: attempt.descriptorDigest,
+    agentIncarnation: attempt.agentIncarnation,
+    nonce: "nonce-1",
+    producerSeq: 3,
+    milestoneSeq: 2,
+    grantId: "grant-1",
+    extensionMs: REVIEW_EXECUTION_EXTENSION_MS,
+    softDeadlineMs: attempt.softDeadlineMs,
+    now: attempt.softDeadlineMs + 1000,
+    ...overrides,
+  };
+}
+
+test("one-time review extension grant is durable, exact-replay idempotent and bound to the original soft deadline", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const attempt = localExtensionAttempt(repositories, 7);
+    const input = extensionGrantInput(attempt);
+    const expected = {
+      jobId: attempt.job.id,
+      claimToken: attempt.claimToken,
+      attemptId: attempt.claimToken,
+      descriptorDigest: attempt.descriptorDigest,
+      agentIncarnation: attempt.agentIncarnation,
+      nonce: input.nonce,
+      producerSeq: input.producerSeq,
+      milestoneSeq: input.milestoneSeq,
+      grantId: input.grantId,
+      extensionMs: REVIEW_EXECUTION_EXTENSION_MS,
+      softDeadlineMs: attempt.softDeadlineMs,
+      extensionDeadlineMs: attempt.softDeadlineMs + REVIEW_EXECUTION_EXTENSION_MS,
+      grantedAtMs: attempt.softDeadlineMs + 1000,
+    };
+    expect(repositories.recordReviewExtensionGrant(input)).toEqual(expected);
+    expect(repositories.recordReviewExtensionGrant({ ...input, now: attempt.softDeadlineMs + 2000 })).toEqual(expected);
+    expect(repositories.recordReviewExtensionGrant({ ...input, grantId: "grant-2" })).toBeNull();
+    expect(repositories.getReviewExtensionGrant(attempt.job.id, attempt.claimToken)).toEqual(expected);
+    expect(repositories.getReviewExtensionDecision(attempt.job.id, attempt.claimToken)).toEqual({
+      status: "granted",
+      grant: expected,
+    });
+    expect(repositories.getReviewExtensionDecision(attempt.job.id, "missing-claim")).toBeNull();
+    expect(repositories.readReviewExecutionClock(attempt.job.id, attempt.claimToken)).toEqual({
+      claimToken: attempt.claimToken,
+      jobId: attempt.job.id,
+      attempt: 1,
+      environmentId: "local",
+      descriptorDigest: attempt.descriptorDigest,
+      agentIncarnation: attempt.agentIncarnation,
+      startedAtMs: attempt.startedAtMs,
+      durationMs: attempt.durationMs,
+      deadlineMs: attempt.softDeadlineMs,
+    });
+    expect(
+      repositories.startReviewExecutionClock({
+        jobId: attempt.job.id,
+        claimToken: attempt.claimToken,
+        descriptorDigest: attempt.descriptorDigest,
+        agentIncarnation: attempt.agentIncarnation,
+        startedAtMs: attempt.startedAtMs + 60_000,
+        durationMs: attempt.durationMs + 60_000,
+      }),
+    ).toEqual(attempt.clock);
+    expect(() =>
+      database.sqlite
+        .query("UPDATE review_execution_clocks_v1 SET deadline_ms = deadline_ms + 1 WHERE claim_token = ?")
+        .run(attempt.claimToken),
+    ).toThrow();
+    expect(() =>
+      database.sqlite
+        .query("UPDATE review_execution_extension_decisions_v1 SET reason = 'stale' WHERE claim_token = ?")
+        .run(attempt.claimToken),
+    ).toThrow();
+  } finally {
+    database.close();
+  }
+});
+
+test("review extension rejects non-live identities and records one bounded rejection decision", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const stale = localExtensionAttempt(repositories, 8);
+    expect(
+      repositories.recordReviewExtensionRejection({
+        jobId: stale.job.id,
+        claimToken: stale.claimToken,
+        attemptId: stale.claimToken,
+        descriptorDigest: stale.descriptorDigest,
+        agentIncarnation: stale.agentIncarnation,
+        nonce: "nonce-stale",
+        reason: "stale",
+        now: stale.softDeadlineMs + 1000,
+      }),
+    ).toBeTrue();
+    expect(
+      repositories.recordReviewExtensionRejection({
+        jobId: stale.job.id,
+        claimToken: stale.claimToken,
+        reason: "unknown",
+        now: stale.softDeadlineMs + 1000,
+      }),
+    ).toBeFalse();
+    expect(repositories.getReviewExtensionDecision(stale.job.id, stale.claimToken)).toEqual({
+      status: "rejected",
+      reason: "stale",
+    });
+    expect(repositories.getReviewExtensionGrant(stale.job.id, stale.claimToken)).toBeNull();
+    expect(repositories.recordReviewExtensionGrant(extensionGrantInput(stale))).toBeNull();
+
+    const expiredLease = localExtensionAttempt(repositories, 9);
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 1000).toISOString(), expiredLease.job.id);
+    expect(repositories.recordReviewExtensionGrant(extensionGrantInput(expiredLease))).toBeNull();
+    expect(repositories.getReviewExtensionDecision(expiredLease.job.id, expiredLease.claimToken)).toEqual({
+      status: "rejected",
+      reason: "lease_expired",
+    });
+
+    const changedIdentity = localExtensionAttempt(repositories, 10);
+    expect(
+      repositories.recordReviewExtensionGrant(
+        extensionGrantInput(changedIdentity, { descriptorDigest: "0".repeat(64) }),
+      ),
+    ).toBeNull();
+    expect(repositories.getReviewExtensionDecision(changedIdentity.job.id, changedIdentity.claimToken)).toEqual({
+      status: "rejected",
+      reason: "identity_conflict",
+    });
+
+    const superseded = localExtensionAttempt(repositories, 11);
+    database.sqlite
+      .query("UPDATE review_jobs SET claim_token = ? WHERE id = ?")
+      .run("successor-claim", superseded.job.id);
+    expect(repositories.recordReviewExtensionGrant(extensionGrantInput(superseded))).toBeNull();
+    expect(repositories.getReviewExtensionDecision(superseded.job.id, superseded.claimToken)).toEqual({
+      status: "rejected",
+      reason: "superseded",
+    });
+  } finally {
+    database.close();
+  }
+});
 
 test("local restart recovery only touches claims captured before new admission", () => {
   const database = new ParangDatabase(":memory:");

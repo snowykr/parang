@@ -1466,6 +1466,162 @@ test("independent processes cannot exceed the transactional per-environment lane
   }
 });
 
+test("one-time extension grant replays exactly, exposes inventory, and preserves the original clock", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    const digest = reviewAttemptDescriptorDigest(d);
+    f.journal.start(d, 1, 1000);
+    const grant = {
+      version: 1,
+      type: "extension_grant",
+      attemptId: d.attemptId,
+      descriptorDigest: digest,
+      agentIncarnation: d.agentIncarnation,
+      nonce: "nonce-1",
+      producerSeq: 4,
+      milestoneSeq: 2,
+      grantId: "grant-1",
+      extensionMs: 1_800_000,
+    } as const;
+    const receipt = f.journal.applyExtensionGrant(grant, 62_000);
+    expect(receipt).toEqual({
+      grantId: "grant-1",
+      attemptId: d.attemptId,
+      descriptorDigest: digest,
+      agentIncarnation: d.agentIncarnation,
+      nonce: "nonce-1",
+      producerSeq: 4,
+      milestoneSeq: 2,
+      extensionMs: 1_800_000,
+      softDeadlineMs: 61_000,
+      extensionDeadlineMs: 1_861_000,
+      grantedAtMs: 62_000,
+    });
+    expect(f.journal.applyExtensionGrant(grant, 70_000)).toEqual(receipt);
+    expect(f.journal.extensionGrant(d.attemptId, digest)).toEqual(receipt);
+    expect(f.journal.executionClock(d.attemptId, digest)).toEqual({
+      startedAtMs: 1000,
+      durationMs: 60_000,
+      deadlineMs: 61_000,
+    });
+    expect(f.journal.effectiveExecutionClock(d.attemptId, digest)).toEqual({
+      startedAtMs: 1000,
+      durationMs: 1_860_000,
+      deadlineMs: 1_861_000,
+    });
+    expect(
+      f.journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts[0]?.extensionGrant,
+    ).toEqual({
+      attemptId: d.attemptId,
+      descriptorDigest: digest,
+      agentIncarnation: d.agentIncarnation,
+      nonce: "nonce-1",
+      producerSeq: 4,
+      milestoneSeq: 2,
+      grantId: "grant-1",
+      extensionMs: 1_800_000,
+    });
+    const ack = { ...grant, type: "extension_ack" as const };
+    expect(f.journal.acknowledgeExtensionGrant(ack)).toEqual(receipt);
+    expectCode(() => f.journal.applyExtensionGrant({ ...grant, grantId: "grant-2" }, 62_000), "identity_conflict");
+    expectCode(() => f.journal.applyExtensionGrant({ ...grant, producerSeq: 5 }, 62_000), "identity_conflict");
+    expectCode(() => f.journal.acknowledgeExtensionGrant({ ...ack, grantId: "grant-3" }), "identity_conflict");
+    expect(f.journal.extensionRejections(d.attemptId, digest).map((row) => row.reason)).toEqual([
+      "extension_already_applied",
+      "extension_already_applied",
+      "identity_conflict",
+    ]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("extension grant rejects expired hold, terminal attempts, mismatched identity and stale authorization with bounded records", () => {
+  const f = fixture();
+  try {
+    // The rejected attempts still own their lanes until independently drained.
+    const laneLimit = 5;
+    const baseFor = (d: ReviewAttemptDescriptor) => ({
+      version: 1 as const,
+      type: "extension_grant" as const,
+      attemptId: d.attemptId,
+      descriptorDigest: reviewAttemptDescriptorDigest(d),
+      agentIncarnation: d.agentIncarnation,
+      nonce: "nonce-1",
+      producerSeq: 1,
+      milestoneSeq: 1,
+      grantId: `grant-${d.attemptId}`,
+      extensionMs: 1_800_000,
+    });
+    const late = descriptor("late");
+    f.journal.start(late, laneLimit, 1000);
+    expectCode(() => f.journal.applyExtensionGrant(baseFor(late), 61_000 + 15_001), "state");
+    expect(f.journal.extensionGrant(late.attemptId, baseFor(late).descriptorDigest)).toBeNull();
+    expect(f.journal.extensionRejections(late.attemptId, baseFor(late).descriptorDigest)[0]?.reason).toBe(
+      "decision_window_expired",
+    );
+
+    const drained = descriptor("drained-extension");
+    f.journal.start(drained, laneLimit, 1000);
+    f.journal.markDrained(drained.attemptId, baseFor(drained).descriptorDigest, { notStarted: true });
+    expectCode(() => f.journal.applyExtensionGrant(baseFor(drained), 62_000), "state");
+    expect(f.journal.extensionRejections(drained.attemptId, baseFor(drained).descriptorDigest)[0]?.reason).toBe(
+      "terminal",
+    );
+
+    const mismatched = descriptor("mismatched-extension");
+    f.journal.start(mismatched, laneLimit, 1000);
+    expectCode(
+      () => f.journal.applyExtensionGrant({ ...baseFor(mismatched), agentIncarnation: "boot-2" }, 62_000),
+      "identity_conflict",
+    );
+    expectCode(
+      () => f.journal.applyExtensionGrant({ ...baseFor(mismatched), extensionMs: 1_900_000 }, 62_000),
+      "state",
+    );
+
+    const unauthorized = descriptor("unauthorized-extension");
+    f.journal.start(unauthorized, laneLimit, 1000);
+    f.journal.heartbeat({
+      version: 1,
+      type: "heartbeat",
+      attemptId: unauthorized.attemptId,
+      descriptorDigest: baseFor(unauthorized).descriptorDigest,
+      agentIncarnation: unauthorized.agentIncarnation,
+      supervisorSequence: 1,
+      authorizationRemainingMs: 0,
+    });
+    expectCode(() => f.journal.applyExtensionGrant(baseFor(unauthorized), 62_000), "state");
+    expect(
+      f.journal.extensionRejections(unauthorized.attemptId, baseFor(unauthorized).descriptorDigest)[0]?.reason,
+    ).toBe("authorization_expired");
+
+    const unapplied = descriptor("ack-without-grant");
+    f.journal.start(unapplied, laneLimit, 1000);
+    expectCode(() => f.journal.acknowledgeExtensionGrant({ ...baseFor(unapplied), type: "extension_ack" }), "state");
+    expect(f.journal.extensionRejections(unapplied.attemptId, baseFor(unapplied).descriptorDigest)[0]?.reason).toBe(
+      "not_applied",
+    );
+
+    const bounded = descriptor("bounded-rejections");
+    f.journal.start(bounded, laneLimit, 1000);
+    for (let index = 0; index < 10; index++) {
+      expectCode(
+        () =>
+          f.journal.applyExtensionGrant(
+            { ...baseFor(bounded), agentIncarnation: "boot-2", grantId: `bad-${index}` },
+            62_000,
+          ),
+        "identity_conflict",
+      );
+    }
+    expect(f.journal.extensionRejections(bounded.attemptId, baseFor(bounded).descriptorDigest)).toHaveLength(8);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("journal rejects links, public files, volatile storage and the controller database", () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "parang-agent-journal-guards-")));
   try {

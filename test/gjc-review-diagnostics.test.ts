@@ -942,3 +942,263 @@ test("records steering counts and still parses artifacts written before the fiel
       "Invalid review execution diagnostics",
     );
 });
+
+// #268 first qualification layer: a bounded `progress` diagnostic derived from
+// the real SDK observer callbacks. It keeps closed phases, stable child digests,
+// sequences and coarse retry kinds, never raw events, identifiers or arguments.
+function criticProgress(id: string, fields: Record<string, unknown> = {}) {
+  return {
+    index: 0,
+    agent: "critic",
+    agentSource: "bundled",
+    task: secret,
+    assignment: secret,
+    progress: {
+      index: 0,
+      id,
+      agent: "critic",
+      agentSource: "bundled",
+      status: "running",
+      task: secret,
+      recentTools: [],
+      recentOutput: [],
+      toolCount: 1,
+      tokens: 1,
+      cost: 0,
+      durationMs: 0,
+      ...fields,
+    },
+  };
+}
+
+test("progress diagnostics follow existing callbacks, count required-axis milestones once and leave generation unknown", () => {
+  const { observer, advance, saved, writes } = fixture();
+  observer.setSessionId(sessionId);
+  expect(parseReviewExecutionDiagnostics(observer.snapshot()).progress).toEqual({
+    version: 1,
+    producerSeq: 0,
+    milestoneSeq: 0,
+    phase: "unknown",
+    phaseStartedAtMs: 0,
+    lastMilestoneAtMs: null,
+    requiredAxesCompleted: 0,
+    childLimit: 16,
+    omittedChildren: 0,
+    children: [],
+  });
+  observer.stage("prompt");
+  observer.observeSession({
+    type: "tool_execution_start",
+    toolCallId: secret,
+    toolName: "subagent",
+    args: { action: "await", ids: [secret], timeout_ms: 1_000 },
+    intent: secret,
+  } satisfies AgentSessionEvent);
+  let progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.phase).toBe("awaiting_children");
+  const childId = "0-Session123.0-A1";
+  observer.observeLifecycle({ id: childId, agent: "critic", status: "started", index: 0, description: secret });
+  advance(100);
+  observer.observeProgress(criticProgress(childId, { currentTool: "read", currentToolArgs: secret }));
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.children).toEqual([
+    {
+      idDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      role: "critic",
+      axis: "A1",
+      generation: null,
+      phase: "tool_running",
+      status: "running",
+      retryKind: null,
+      firstObservedAtMs: 0,
+      lastObservedAtMs: 100,
+      terminalAtMs: null,
+    },
+  ]);
+  const digest = progress.children[0]!.idDigest;
+  // Raw child events carry no job generation and must not be joined by index,
+  // role or task text; only identified lifecycle/progress snapshots move state.
+  observer.observeChildEvent({
+    id: childId,
+    index: 0,
+    agent: "critic",
+    task: secret,
+    assignment: secret,
+    event: { type: "tool_execution_start", toolName: "bash", args: { command: secret } },
+  });
+  advance(100);
+  observer.observeProgress(criticProgress(childId, { currentTool: "read", currentToolArgs: secret }));
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.children).toHaveLength(1);
+  expect(progress.children[0]!.idDigest).toBe(digest);
+  expect(progress.children[0]!.phase).toBe("tool_running");
+  expect(progress.milestoneSeq).toBe(0);
+  advance(100);
+  observer.observeProgress(
+    criticProgress(childId, {
+      retryState: {
+        attempt: 1,
+        maxAttempts: 2,
+        kind: "provider_error",
+        delayMs: 1_000,
+        errorMessage: secret,
+        startedAtMs: 0,
+      },
+    }),
+  );
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.children[0]).toMatchObject({
+    phase: "retry_backoff",
+    retryKind: "upstream_error",
+    status: "running",
+    terminalAtMs: null,
+  });
+  expect(progress.milestoneSeq).toBe(0);
+  advance(100);
+  observer.observeProgress(
+    criticProgress(childId, {
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: { markdown: secret } }] },
+    }),
+  );
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  // The gate needs both the accepted progress and the lifecycle completion.
+  expect(progress.requiredAxesCompleted).toBe(0);
+  expect(progress.milestoneSeq).toBe(0);
+  advance(100);
+  observer.observeLifecycle({ id: childId, agent: "critic", status: "completed", index: 0 });
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.requiredAxesCompleted).toBe(1);
+  expect(progress.milestoneSeq).toBe(1);
+  expect(progress.lastMilestoneAtMs).toBe(500);
+  expect(progress.children[0]).toMatchObject({ status: "completed", phase: "terminal" });
+  expect(progress.children[0]!.terminalAtMs).not.toBeNull();
+  // Late duplicate progress and raw traffic do not advance the milestone again.
+  advance(100);
+  observer.observeProgress(
+    criticProgress(childId, {
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: { markdown: secret } }] },
+    }),
+  );
+  observer.observeChildEvent({ id: childId, index: 0, agent: "critic", event: { type: "message_update" } });
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.requiredAxesCompleted).toBe(1);
+  expect(progress.milestoneSeq).toBe(1);
+  observer.finish("completed", true);
+  const snapshot = parseReviewExecutionDiagnostics(saved());
+  expect(snapshot.progress!.phase).toBe("terminal");
+  expect(snapshot.progress!.producerSeq).toBe(writes());
+  expect(snapshot.progress!.children[0]).toMatchObject({
+    idDigest: digest,
+    status: "completed",
+    phase: "terminal",
+    generation: null,
+  });
+  const serialized = JSON.stringify(snapshot.progress);
+  expect(serialized).not.toContain(secret);
+  expect(serialized).not.toContain("currentTool");
+  expect(serialized).not.toContain("retryState");
+  expect(serialized).not.toContain("errorMessage");
+});
+
+test("progress diagnostics bound child state and reject malformed shapes while parsing older artifacts", () => {
+  const { observer, advance } = fixture();
+  for (let i = 0; i < 20; i += 1)
+    observer.observeLifecycle({
+      id: `0-Session123.${i}-A${(i % 5) + 1}`,
+      agent: "critic",
+      status: "started",
+      index: i,
+    });
+  advance(50);
+  const snapshot = parseReviewExecutionDiagnostics(observer.snapshot());
+  expect(snapshot.progress!.childLimit).toBe(16);
+  expect(snapshot.progress!.children).toHaveLength(16);
+  expect(snapshot.progress!.omittedChildren).toBe(4);
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  delete legacy.progress;
+  expect(parseReviewExecutionDiagnostics(legacy).progress).toBeUndefined();
+  const numericGeneration = observer.snapshot();
+  numericGeneration.progress!.children[0]!.generation = 7;
+  expect(parseReviewExecutionDiagnostics(numericGeneration).progress!.children[0]!.generation).toBe(7);
+  const mutations: Array<(value: Record<string, any>) => void> = [
+    (value) => {
+      value.progress = null;
+    },
+    (value) => {
+      value.progress.version = 2;
+    },
+    (value) => {
+      value.progress.phase = secret;
+    },
+    (value) => {
+      value.progress.producerSeq = -1;
+    },
+    (value) => {
+      value.progress.milestoneSeq = -1;
+    },
+    (value) => {
+      value.progress.phaseStartedAtMs = value.elapsedMs + 1;
+    },
+    (value) => {
+      value.progress.lastMilestoneAtMs = 0;
+    },
+    (value) => {
+      value.progress.requiredAxesCompleted = 6;
+    },
+    (value) => {
+      value.progress.childLimit = 15;
+    },
+    (value) => {
+      value.progress.omittedChildren = -1;
+    },
+    (value) => {
+      value.progress.children = Array(17).fill(value.progress.children[0]);
+    },
+    (value) => {
+      value.progress.children[0].idDigest = secret;
+    },
+    (value) => {
+      value.progress.children[0].role = "coordinator";
+    },
+    (value) => {
+      value.progress.children[0].axis = secret;
+    },
+    (value) => {
+      value.progress.children[0].generation = -1;
+    },
+    (value) => {
+      value.progress.children[0].phase = secret;
+    },
+    (value) => {
+      value.progress.children[0].status = secret;
+    },
+    (value) => {
+      value.progress.children[0].retryKind = secret;
+    },
+    (value) => {
+      value.progress.children[0].retryKind = "upstream_error";
+    },
+    (value) => {
+      value.progress.children[0].firstObservedAtMs = value.elapsedMs + 1;
+    },
+    (value) => {
+      value.progress.children[0].lastObservedAtMs = value.elapsedMs + 1;
+    },
+    (value) => {
+      value.progress.children[0].terminalAtMs = 0;
+    },
+    (value) => {
+      value.progress.children[1] = value.progress.children[0];
+    },
+    (value) => {
+      value.progress.extra = secret;
+    },
+  ];
+  for (const mutate of mutations) {
+    const value = observer.snapshot() as unknown as Record<string, any>;
+    mutate(value);
+    expect(() => parseReviewExecutionDiagnostics(value)).toThrow("Invalid review execution diagnostics");
+  }
+});

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 121;
+export const SCHEMA_VERSION = 122;
 
 /** `inventory`, `bundle` and `source_ack` remain readable for attempts made before 0.5.5. */
 export const REMOTE_FAILURE_STAGES = [
@@ -47,6 +47,31 @@ export const REMOTE_FAILURE_REASONS = [
   "other_failure",
 ] as const;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
+export const REVIEW_EXECUTION_EXTENSION_MS = 1_800_000;
+export const REVIEW_EXECUTION_DECISION_WINDOW_MS = 15_000;
+export const REVIEW_EXECUTION_MAX_REJECTION_RECORDS = 8;
+export const REVIEW_EXTENSION_REJECTION_REASONS = [
+  "stale",
+  "unknown",
+  "no_response",
+  "terminal",
+  "superseded",
+  "stopped",
+  "lease_expired",
+  "expired_decision_window",
+  "identity_conflict",
+  "before_soft_deadline",
+  "not_live",
+  "decided",
+  "invalid_request",
+  "authorization_expired",
+] as const;
+export type ReviewExtensionRejectionReason = (typeof REVIEW_EXTENSION_REJECTION_REASONS)[number];
+export const REVIEW_EXTENSION_DECISION_REASONS = [
+  "qualifying_progress",
+  ...REVIEW_EXTENSION_REJECTION_REASONS,
+] as const;
+export type ReviewExtensionDecisionReason = (typeof REVIEW_EXTENSION_DECISION_REASONS)[number];
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
 // exact execution claim is still live; the receipt's deferred FK forces the
@@ -4633,6 +4658,70 @@ CREATE TRIGGER local_execution_admission_unknown_v1_no_insert BEFORE INSERT ON l
 BEGIN SELECT RAISE(ABORT, 'unknown local execution admission is migration-only'); END;
 CREATE TRIGGER local_execution_admission_unknown_v1_no_update BEFORE UPDATE ON local_execution_admission_unknown_v1
 BEGIN SELECT RAISE(ABORT, 'unknown local execution admission is immutable'); END;
+`,
+  },
+  {
+    // A controller extension is a one-time decision for one exact admitted
+    // execution. The soft deadline is fixed once per claim, and the grant is
+    // always the original soft deadline plus 30 minutes, never response time.
+    version: 122,
+    sql: `
+CREATE TABLE review_execution_clocks_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt > 0),
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id) ON DELETE RESTRICT,
+  descriptor_digest TEXT NOT NULL CHECK (length(descriptor_digest) = 64 AND descriptor_digest NOT GLOB '*[^0-9a-f]*'),
+  agent_incarnation TEXT NOT NULL CHECK (length(CAST(agent_incarnation AS BLOB)) BETWEEN 1 AND 256),
+  started_at_ms INTEGER CHECK (started_at_ms IS NULL OR (typeof(started_at_ms) = 'integer' AND started_at_ms >= 0)),
+  duration_ms INTEGER CHECK (duration_ms IS NULL OR (typeof(duration_ms) = 'integer' AND duration_ms BETWEEN 1 AND 86400000)),
+  deadline_ms INTEGER NOT NULL CHECK (typeof(deadline_ms) = 'integer' AND deadline_ms >= 0),
+  CHECK ((started_at_ms IS NULL AND duration_ms IS NULL)
+    OR (started_at_ms IS NOT NULL AND duration_ms IS NOT NULL AND deadline_ms = started_at_ms + duration_ms))
+);
+CREATE TRIGGER review_execution_clocks_v1_no_update BEFORE UPDATE ON review_execution_clocks_v1
+BEGIN SELECT RAISE(ABORT, 'review execution clock is immutable'); END;
+CREATE TRIGGER review_execution_clocks_v1_no_delete BEFORE DELETE ON review_execution_clocks_v1
+BEGIN SELECT RAISE(ABORT, 'review execution clock is immutable'); END;
+
+CREATE TABLE review_execution_extension_decisions_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt > 0),
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id) ON DELETE RESTRICT,
+  descriptor_digest TEXT CHECK (descriptor_digest IS NULL OR (length(descriptor_digest) = 64 AND descriptor_digest NOT GLOB '*[^0-9a-f]*')),
+  agent_incarnation TEXT CHECK (agent_incarnation IS NULL OR length(CAST(agent_incarnation AS BLOB)) BETWEEN 1 AND 256),
+  outcome TEXT NOT NULL CHECK (outcome IN ('granted','rejected')),
+  reason TEXT NOT NULL CHECK (reason IN (${REVIEW_EXTENSION_DECISION_REASONS.map((reason) => `'${reason}'`).join(",")})),
+  nonce TEXT CHECK (nonce IS NULL OR length(CAST(nonce AS BLOB)) BETWEEN 1 AND 128),
+  grant_id TEXT CHECK (grant_id IS NULL OR length(CAST(grant_id AS BLOB)) BETWEEN 1 AND 128),
+  producer_seq INTEGER CHECK (producer_seq IS NULL OR (typeof(producer_seq) = 'integer' AND producer_seq BETWEEN 0 AND 9007199254740991)),
+  milestone_seq INTEGER CHECK (milestone_seq IS NULL OR (typeof(milestone_seq) = 'integer' AND milestone_seq BETWEEN 0 AND 9007199254740991)),
+  extension_ms INTEGER CHECK (extension_ms IS NULL OR (typeof(extension_ms) = 'integer' AND extension_ms = ${REVIEW_EXECUTION_EXTENSION_MS})),
+  decided_at_ms INTEGER NOT NULL CHECK (typeof(decided_at_ms) = 'integer' AND decided_at_ms >= 0),
+  base_deadline_ms INTEGER CHECK (base_deadline_ms IS NULL OR (typeof(base_deadline_ms) = 'integer' AND base_deadline_ms >= 0)),
+  extended_deadline_ms INTEGER CHECK (extended_deadline_ms IS NULL OR (typeof(extended_deadline_ms) = 'integer' AND extended_deadline_ms >= 0)),
+  CHECK ((outcome = 'granted'
+      AND reason = 'qualifying_progress'
+      AND descriptor_digest IS NOT NULL AND agent_incarnation IS NOT NULL
+      AND nonce IS NOT NULL AND grant_id IS NOT NULL
+      AND producer_seq IS NOT NULL AND milestone_seq IS NOT NULL
+      AND extension_ms = ${REVIEW_EXECUTION_EXTENSION_MS}
+      AND base_deadline_ms IS NOT NULL
+      AND extended_deadline_ms = base_deadline_ms + extension_ms
+      AND decided_at_ms >= base_deadline_ms
+      AND decided_at_ms <= base_deadline_ms + ${REVIEW_EXECUTION_DECISION_WINDOW_MS})
+    OR (outcome = 'rejected'
+      AND reason <> 'qualifying_progress'
+      AND grant_id IS NULL AND producer_seq IS NULL AND milestone_seq IS NULL
+      AND extension_ms IS NULL AND extended_deadline_ms IS NULL))
+);
+CREATE UNIQUE INDEX review_execution_extension_decisions_grant_id
+  ON review_execution_extension_decisions_v1(grant_id) WHERE outcome = 'granted';
+CREATE TRIGGER review_execution_extension_decisions_v1_no_update BEFORE UPDATE ON review_execution_extension_decisions_v1
+BEGIN SELECT RAISE(ABORT, 'review extension decision is immutable'); END;
+CREATE TRIGGER review_execution_extension_decisions_v1_no_delete BEFORE DELETE ON review_execution_extension_decisions_v1
+BEGIN SELECT RAISE(ABORT, 'review extension decision is immutable'); END;
 `,
   },
 ];

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 
 import { resolve } from "node:path";
@@ -107,8 +108,21 @@ import {
   type RetainedRepositoryEvidence,
   releaseRepositoryEvidence,
 } from "./repository-object-cache.js";
-import { type ReviewAgentResult, reviewAgentResultDigest } from "./review-agent-protocol.js";
+import {
+  type ReviewAgentResult,
+  type ReviewProgressStatus,
+  type ReviewProgressVerdict,
+  reviewAgentResultDigest,
+} from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore, type ReviewDiagnosticOutcome } from "./review-diagnostic-store.js";
+import {
+  type LocalExtensionDecision,
+  type LocalExtensionRejectionReason,
+  LocalReviewExecutionBudget,
+  REVIEW_EXECUTION_DECISION_WINDOW_MS,
+  REVIEW_EXECUTION_EXTENSION_MS,
+  type ReviewExecutionProgress,
+} from "./review-execution-budget.js";
 import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
 import { readReviewSourceIdentity } from "./review-source-identity.js";
 
@@ -121,6 +135,27 @@ const isNativeDrainUnresolved = (error: unknown): boolean =>
 /** Active analysis sessions observe PR closure, never remote publication success. */
 export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 120_000;
 const LOCAL_REVIEW_OBSERVATION_INTERVAL_MS = 60_000;
+const LOCAL_EXTENSION_REJECTION_REASONS = new Set<LocalExtensionRejectionReason>([
+  "stale",
+  "unknown",
+  "no_response",
+  "terminal",
+  "superseded",
+  "stopped",
+  "lease_expired",
+  "expired_decision_window",
+  "identity_conflict",
+  "before_soft_deadline",
+  "not_live",
+  "decided",
+  "invalid_request",
+  "authorization_expired",
+]);
+function normalizeLocalExtensionRejection(reason: string): LocalExtensionRejectionReason {
+  return LOCAL_EXTENSION_REJECTION_REASONS.has(reason as LocalExtensionRejectionReason)
+    ? (reason as LocalExtensionRejectionReason)
+    : "unknown";
+}
 
 /** Wall-clock deadline of one review session (`PARANG_REVIEW_DEADLINE_MINUTES`). */
 export const DEFAULT_REVIEW_DEADLINE_MINUTES = 60;
@@ -271,6 +306,12 @@ export interface ProductionRuntimeOptions {
     readonly prepareRemoteEvidence?: typeof prepareRemoteReviewEvidence;
     readonly reviewSessionTimeoutMs?: number;
     readonly remoteObservationIntervalMs?: number;
+    /** Hermetic Local soft-deadline progress decision standing in for the host checker. */
+    readonly reviewProgressCheck?: (input: {
+      readonly jobId: string;
+      readonly attemptId: string;
+      readonly signal: AbortSignal;
+    }) => ReviewProgressVerdict | Promise<ReviewProgressVerdict>;
   }>;
 }
 
@@ -2689,6 +2730,23 @@ async function createProductionRoleRuntime(
       if (job.publicationOnly === true && sealed === null)
         throw new Error("Publication-only recovery is missing its durable sealed payload");
       const attemptId = job.claimToken;
+      const localAttemptDescriptorDigest = () =>
+        sha256Hex(
+          canonicalizeJson({
+            jobId: job.id,
+            claimToken: attemptId,
+            environmentId: "local",
+            agentIncarnation: job.environmentIncarnation ?? "",
+            evidenceEpoch: job.evidenceEpoch ?? "",
+          }),
+        );
+      let localProgressCheck: (() => ReviewProgressStatus) | undefined;
+      let localExecutionClockStartedAtMs: number | undefined;
+      let localExecutionClockDurationMs: number | undefined;
+      let localExecutionClockRecorded = false;
+      let localExecutionClockWarned = false;
+      let localExecutionBudget: LocalReviewExecutionBudget | undefined;
+      let timeoutProgressReason: string | undefined;
       let repositoryNodeId: string | undefined;
       let remoteEvidence: RetainedRepositoryEvidence | undefined;
       let remoteEvidenceFailure: unknown;
@@ -2702,6 +2760,32 @@ async function createProductionRoleRuntime(
       const stopAdmissionRetry = () => clearInterval(admissionRetry);
       const recordLocalExecutionAdmission = () => {
         if (admissionRetry !== undefined) return;
+        if (
+          !localExecutionClockRecorded &&
+          localExecutionClockStartedAtMs !== undefined &&
+          localExecutionClockDurationMs !== undefined &&
+          job.environmentIncarnation !== undefined
+        ) {
+          try {
+            const clock = options.repositories.startReviewExecutionClock({
+              jobId: job.id,
+              claimToken: attemptId,
+              descriptorDigest: localAttemptDescriptorDigest(),
+              agentIncarnation: job.environmentIncarnation,
+              startedAtMs: localExecutionClockStartedAtMs,
+              durationMs: localExecutionClockDurationMs,
+            });
+            if (clock !== null) localExecutionClockRecorded = true;
+          } catch (error) {
+            if (!localExecutionClockWarned) {
+              localExecutionClockWarned = true;
+              new StructuredLogger().warn("unable to record local review execution clock", {
+                jobId: job.id,
+                error,
+              });
+            }
+          }
+        }
         const admittedAt = new Date().toISOString();
         let warned = false;
         const persist = () => {
@@ -2964,9 +3048,11 @@ async function createProductionRoleRuntime(
         const timeout = Promise.withResolvers<{ readonly kind: "timeout" }>();
         let executionClockStarted = false;
         let executionEndsAt: number | undefined;
-        const expireExecution = (): void => {
+        const expireExecution = (progressReason?: string): void => {
           if (timedOut) return;
           timedOut = true;
+          if (progressReason !== undefined && timeoutProgressReason === undefined)
+            timeoutProgressReason = progressReason;
           diagnosticOutcome = "timeout";
           timeout.resolve({ kind: "timeout" });
           reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError"));
@@ -2975,6 +3061,10 @@ async function createProductionRoleRuntime(
           if (executionClockStarted) return;
           executionClockStarted = true;
           clearTimeout(remotePreparationTimer);
+          if (!remote && localExecutionBudget !== undefined) {
+            localExecutionBudget.start(remainingMs);
+            return;
+          }
           runExecutionClock(remainingMs);
         };
         const runExecutionClock = (remainingMs: number): void => {
@@ -2982,6 +3072,190 @@ async function createProductionRoleRuntime(
           if (remainingMs <= 0) expireExecution();
           else timeoutTimer = setTimeout(expireExecution, remainingMs);
         };
+        const authorizeLocalExtension = async (input: {
+          readonly signal: AbortSignal;
+          readonly decisionNowMs: number;
+          readonly softDeadlineMs: number;
+          readonly progress: ReviewExecutionProgress;
+        }): Promise<LocalExtensionDecision> => {
+          const stoppedOrBounded = (): LocalExtensionDecision | undefined => {
+            if (reviewAborter.signal.aborted) return "stopped";
+            if (input.signal.aborted) return "expired_decision_window";
+            return undefined;
+          };
+          if (!localExecutionClockRecorded || job.environmentIncarnation === undefined) return "identity_conflict";
+          if (!options.repositories.hasLiveReviewClaim(job.id, attemptId)) return "lease_expired";
+          let authenticated: Awaited<ReturnType<GhGateway["verifyUser"]>>;
+          let current: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
+          try {
+            authenticated = await gateway.verifyUser(credential.login);
+            const aborted = stoppedOrBounded();
+            if (aborted !== undefined) return aborted;
+            if (
+              authenticated.id === undefined ||
+              !/^[1-9][0-9]*$/.test(authenticated.id) ||
+              (viewer.id !== undefined && authenticated.id !== viewer.id)
+            )
+              return "identity_conflict";
+            current = await gateway.getPullRequest(reviewRef);
+            const abortedAfter = stoppedOrBounded();
+            if (abortedAfter !== undefined) return abortedAfter;
+          } catch {
+            return stoppedOrBounded() ?? "unknown";
+          }
+          if (
+            current.state !== "OPEN" ||
+            current.headRefOid.toLowerCase() !== job.headSha.toLowerCase() ||
+            current.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()
+          )
+            return "superseded";
+          if (current.isDraft && job.requestAuthority !== "manual") return "superseded";
+          if (
+            typeof current.title !== "string" ||
+            typeof current.body !== "string" ||
+            createDescriptionObservationV1({ title: current.title, body: current.body }).observedDescriptionDigest !==
+              coherent.description.observedDescriptionDigest
+          )
+            return "superseded";
+          if (
+            job.requestAuthority === "auto_self" &&
+            !matchesAutoPrincipal(current, { id: authenticated.id, login: authenticated.login })
+          )
+            return "superseded";
+          if (
+            job.requestAuthority !== "manual" &&
+            job.requestAuthority !== "auto_self" &&
+            options.repositories.hasEffectiveFormalReview(
+              repository.id,
+              job.pullRequestNumber,
+              job.headSha,
+              job.requestEpoch,
+            )
+          )
+            return "superseded";
+          if (
+            job.requestAuthority === "assignment" &&
+            !current.requestedReviewers.some((login) => login.toLowerCase() === authenticated.login.toLowerCase())
+          )
+            return "superseded";
+          const stopped = stoppedOrBounded();
+          if (stopped !== undefined) return stopped;
+          const decisionNowMs = Math.max(
+            input.softDeadlineMs,
+            localExecutionBudget?.currentDecisionNowMs() ?? input.decisionNowMs,
+          );
+          if (decisionNowMs > input.softDeadlineMs + REVIEW_EXECUTION_DECISION_WINDOW_MS)
+            return "expired_decision_window";
+          try {
+            const grant = options.repositories.recordReviewExtensionGrant({
+              jobId: job.id,
+              claimToken: attemptId,
+              attemptId,
+              descriptorDigest: localAttemptDescriptorDigest(),
+              agentIncarnation: job.environmentIncarnation,
+              nonce: randomUUID(),
+              producerSeq: input.progress.producerSeq,
+              milestoneSeq: input.progress.milestoneSeq,
+              grantId: randomUUID(),
+              softDeadlineMs: input.softDeadlineMs,
+              extensionMs: REVIEW_EXECUTION_EXTENSION_MS,
+              now: decisionNowMs,
+            });
+            if (grant !== null) return "granted";
+            const decision = options.repositories.getReviewExtensionDecision(job.id, attemptId);
+            if (decision !== null && decision.status === "rejected")
+              return normalizeLocalExtensionRejection(decision.reason);
+            return "identity_conflict";
+          } catch (error) {
+            new StructuredLogger().warn("unable to record local review extension decision", {
+              jobId: job.id,
+              attemptId,
+              error,
+            });
+            return "unknown";
+          }
+        };
+        if (!remote) {
+          localExecutionClockStartedAtMs = Date.now();
+          localExecutionClockDurationMs = executionTimeoutMs;
+          localExecutionBudget = new LocalReviewExecutionBudget({
+            startedAtMs: localExecutionClockStartedAtMs,
+            reviewAborted: reviewAborter.signal,
+            checkProgress: (signal) => {
+              const seam = options.seams?.reviewProgressCheck;
+              if (seam !== undefined) {
+                const verdict = seam({ jobId: job.id, attemptId, signal });
+                if (typeof verdict === "string") return { verdict, producerSeq: 0, milestoneSeq: 0 };
+                return verdict.then((resolved) => ({ verdict: resolved, producerSeq: 0, milestoneSeq: 0 }));
+              }
+              if (localProgressCheck === undefined) return null;
+              try {
+                const status = localProgressCheck();
+                return {
+                  verdict: status.verdict,
+                  reason: status.reason,
+                  producerSeq: status.producerSeq,
+                  milestoneSeq: status.milestoneSeq,
+                };
+              } catch {
+                return {
+                  verdict: "unknown" as const,
+                  reason: "missing",
+                  producerSeq: 0,
+                  milestoneSeq: 0,
+                };
+              }
+            },
+            authorize: authorizeLocalExtension,
+            onExpire: (reason) => expireExecution(reason),
+            onReject: (info) => {
+              const reason = normalizeLocalExtensionRejection(info.reason);
+              if (localExecutionClockRecorded && job.environmentIncarnation !== undefined) {
+                try {
+                  options.repositories.recordReviewExtensionRejection({
+                    jobId: job.id,
+                    claimToken: attemptId,
+                    attemptId,
+                    descriptorDigest: localAttemptDescriptorDigest(),
+                    agentIncarnation: job.environmentIncarnation,
+                    reason,
+                    now: info.decisionNowMs,
+                  });
+                } catch (error) {
+                  new StructuredLogger().warn("unable to record local review extension rejection", {
+                    jobId: job.id,
+                    attemptId,
+                    reason,
+                    error,
+                  });
+                }
+              }
+              new StructuredLogger().info("review execution extension decision", {
+                jobId: job.id,
+                attemptId,
+                decision: "rejected",
+                reason,
+                observedReason: info.progress?.reason,
+                producerSeq: info.progress?.producerSeq,
+                milestoneSeq: info.progress?.milestoneSeq,
+                decisionNowMs: info.decisionNowMs,
+              });
+            },
+            onGrant: (info) => {
+              new StructuredLogger().info("review execution extension decision", {
+                jobId: job.id,
+                attemptId,
+                decision: "granted",
+                reason: info.progress.reason ?? "qualifying_progress",
+                producerSeq: info.progress.producerSeq,
+                milestoneSeq: info.progress.milestoneSeq,
+                softDeadlineMs: info.softDeadlineMs,
+                extensionDeadlineMs: info.extensionDeadlineMs,
+                decisionNowMs: info.decisionNowMs,
+              });
+            },
+          });
+        }
         if (!remote || sealed !== null) startExecutionClock(executionTimeoutMs);
         try {
           const preparePayload = async (): Promise<
@@ -3090,7 +3364,8 @@ async function createProductionRoleRuntime(
               } finally {
                 clearInterval(renewal);
                 clearTimeout(limit);
-                if (remainingMs !== undefined && !reviewAborter.signal.aborted) runExecutionClock(remainingMs);
+                if (remainingMs !== undefined && !reviewAborter.signal.aborted && (!remote || sealed !== null))
+                  runExecutionClock(remainingMs);
               }
             };
             const runRemote = async (): Promise<{ readonly stdout: string }> => {
@@ -3153,6 +3428,16 @@ async function createProductionRoleRuntime(
                   },
                   onExecutionAdmitted: (remainingMs) => {
                     if (remoteSettled || pollingSignal.aborted || reviewAborter.signal.aborted) return;
+                    if (executionClockStarted) return;
+                    if (remote) {
+                      // The SSH session manager owns the execution clock, one-time
+                      // extension decision, and absolute cap. Production only ends
+                      // preparation ownership so its own soft timer cannot fire.
+                      executionClockStarted = true;
+                      clearTimeout(remotePreparationTimer);
+                      if (remainingMs <= 0) expireExecution();
+                      return;
+                    }
                     startExecutionClock(remainingMs);
                   },
                   signal: reviewAborter.signal,
@@ -3230,6 +3515,9 @@ async function createProductionRoleRuntime(
                     headSha: job.headSha,
                     baseSha: job.baseSha,
                     onRunnerHandoff: recordLocalExecutionAdmission,
+                    onProgressCheckReady: (check) => {
+                      localProgressCheck = check;
+                    },
                     ...(diagnostics === undefined
                       ? {}
                       : {
@@ -3259,12 +3547,14 @@ async function createProductionRoleRuntime(
                   })
             ).then(
               (result) => {
+                localExecutionBudget?.markSessionSettled();
                 stopAdmissionRetry();
                 if (!remote) onLocalResult();
                 diagnostics?.captureResult(result.stdout);
                 return { kind: "ended" as const, result };
               },
               (error: unknown) => {
+                localExecutionBudget?.markSessionSettled();
                 stopAdmissionRetry();
                 return { kind: "failed" as const, error };
               },
@@ -3309,6 +3599,7 @@ async function createProductionRoleRuntime(
                 phase: "controller",
                 code: "review_session_stale",
                 reason: `Review session exceeded its ${reviewDeadlineMinutes} minute deadline.`,
+                ...(timeoutProgressReason === undefined ? {} : { progressReason: timeoutProgressReason }),
                 preset,
               } as const;
               return {
@@ -3811,7 +4102,12 @@ async function createProductionRoleRuntime(
           else if (timedOut) diagnosticOutcome = "timeout";
           if (jobSignal?.aborted) throw jobSignal.reason;
           if (timedOut) {
-            const detail = { code: "review_session_stale", reason: "Review execution exceeded its deadline.", preset };
+            const detail = {
+              code: "review_session_stale",
+              reason: "Review execution exceeded its deadline.",
+              ...(timeoutProgressReason === undefined ? {} : { progressReason: timeoutProgressReason }),
+              preset,
+            };
             return {
               detail,
               completion: executionCompletion(
@@ -3828,6 +4124,8 @@ async function createProductionRoleRuntime(
           throw error;
         } finally {
           stopAdmissionRetry();
+          localExecutionBudget?.cancel();
+          localProgressCheck = undefined;
           clearTimeout(timeoutTimer);
           clearTimeout(remotePreparationTimer);
           pollingAborter.abort();

@@ -164,6 +164,7 @@ export async function runReviewProcess(
   const diagnostics = diagnosticPath
     ? new ReviewDiagnosticsObserver((snapshot) => writeReviewExecutionDiagnostics(diagnosticPath, snapshot))
     : undefined;
+  diagnostics?.useEvidenceAcceptedAxes();
   diagnostics?.setHardening(hardened);
   diagnostics?.stage("startup");
   let credentialState: ReviewCredentialState | undefined;
@@ -211,7 +212,10 @@ export async function runReviewProcess(
   session.formatCompactContext = () => frozenContext;
   const watchdogLimits = { ...REVIEW_CRITIC_WATCHDOG_LIMITS, ...options.watchdog };
   let observationFailure: Error | undefined;
-  const criticEvidence = new ReviewCriticEvidence(() => session.getSubagentLifecycleStatuses());
+  const criticEvidence = new ReviewCriticEvidence(
+    () => session.getSubagentLifecycleStatuses(),
+    (axes) => diagnostics?.observeAcceptedAxes(axes),
+  );
   let aborted = false;
   let abortTask: Promise<void> | undefined;
   let abortRejected = false;

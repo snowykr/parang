@@ -17,15 +17,20 @@ import {
   parseReviewAgentMessage,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_PREPARATION_MS,
+  REVIEW_PROGRESS_EXTENSION_MS,
   type ReviewAgentCancelUnknownIdentity,
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
+  type ReviewProgressStatus,
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 import { type ReviewSourceFailure, ReviewSourceFetchError } from "./review-source-identity.js";
+
+/** Total resident hold from the original soft deadline while the controller decides once. */
+const PROGRESS_DECISION_WINDOW_MS = 15_000;
 
 export async function ensurePrivateAgentRoot(
   path: string,
@@ -79,7 +84,18 @@ export async function ensurePrivateAgentRoot(
 interface Running {
   abort: AbortController;
   authorizedUntil: number;
+  /** Resident-monotonic soft cutoff plus the bounded decision hold, or the applied hard cap. */
   deadline: number;
+  admittedAt?: number;
+  softDeadline?: number;
+  progressCheck?: (() => ReviewProgressStatus) | undefined;
+  progressDecision?:
+    | {
+        readonly nonce: string;
+        readonly producerSeq: number;
+        readonly milestoneSeq: number;
+      }
+    | undefined;
   sequence: number;
   directProgressAt?: number;
   directGrantOrigins: Map<number, number>;
@@ -504,8 +520,19 @@ export class ResidentReviewAgent {
       ...this.drainEvidence(attemptId, descriptorDigest),
     });
   }
+  private clearProgress(run: Running): void {
+    run.progressCheck = undefined;
+    run.progressDecision = undefined;
+  }
+  private expireExecution(run: Running, attemptId: string, descriptorDigest: string): void {
+    if (run.abort.signal.aborted) return;
+    this.journal.cancel(attemptId, descriptorDigest);
+    this.clearProgress(run);
+    run.abort.abort(new ExecutionAuthorizationExpired("Execution authorization expired"));
+  }
   private failPreparation(run: Running, attemptId: string, descriptorDigest: string): void {
     this.journal.cancel(attemptId, descriptorDigest);
+    this.clearProgress(run);
     run.abort.abort(new Error("Source preparation ended"));
   }
   private async handle(socket: Socket, message: ReviewAgentMessage): Promise<void> {
@@ -654,7 +681,10 @@ export class ResidentReviewAgent {
         if (!executionClock) throw new Error("Missing durable execution clock");
         // Keep the shorter authorization lease intact. Wall-clock changes and ACK replays
         // cannot extend this monotonic cutoff, including time spent committing the journal.
-        run.deadline = admittedAt + executionClock.durationMs;
+        // Hold only the bounded soft-deadline decision window until one durable grant lands.
+        run.admittedAt = admittedAt;
+        run.softDeadline = admittedAt + executionClock.durationMs;
+        run.deadline = run.softDeadline + PROGRESS_DECISION_WINDOW_MS;
         // This ACK records execution admission, not the start of a model child.
         // Git heartbeats during preparation must never substitute for it.
         run.executionAdmitted = true;
@@ -715,6 +745,11 @@ export class ResidentReviewAgent {
                     throw new Error("No-result completion lacks operator stop authority");
                   this.markDrained(descriptor.attemptId, message.descriptorDigest, proof, true);
                 },
+                registerProgressCheck: (check) => {
+                  if (this.running.get(descriptor.attemptId) !== run || run.abort.signal.aborted) return;
+                  run.progressCheck = check;
+                  if (check === undefined) run.progressDecision = undefined;
+                },
               });
             } finally {
               try {
@@ -773,6 +808,173 @@ export class ResidentReviewAgent {
               }
             }
           });
+        return;
+      }
+      case "status_request": {
+        if (!this.options.capabilities.includes("review_progress_extension_v1"))
+          throw new Error("Review progress extension is not supported");
+        if (message.agentIncarnation !== this.options.agentIncarnation)
+          throw new Error("Status request is not addressed to this resident incarnation");
+        const attempt = this.exact(message.attemptId, message.descriptorDigest);
+        if (attempt.descriptor.agentIncarnation !== this.options.agentIncarnation)
+          throw new Error("Status request is not addressed to the original attempt incarnation");
+        const run = this.running.get(message.attemptId);
+        if (run && !run.abort.signal.aborted && run.executionAdmitted && attempt.state === "running") {
+          try {
+            this.checkAuthorization(run, attempt.descriptor);
+          } catch {
+            this.expireExecution(run, message.attemptId, attempt.descriptorDigest);
+          }
+        }
+        let status: ReviewProgressStatus;
+        if (attempt.resultDigest !== null || attempt.state === "drained") {
+          status = {
+            verdict: "terminal",
+            producerSeq: 0,
+            milestoneSeq: 0,
+            milestoneAgeMs: null,
+            reason: "terminal_result",
+            phase: "terminal",
+          };
+        } else if (
+          run &&
+          !run.abort.signal.aborted &&
+          run.executionAdmitted &&
+          attempt.state === "running" &&
+          run.progressCheck
+        ) {
+          try {
+            status = run.progressCheck();
+          } catch {
+            status = {
+              verdict: "unknown",
+              producerSeq: 0,
+              milestoneSeq: 0,
+              milestoneAgeMs: null,
+              reason: "unreachable",
+              phase: "unknown",
+            };
+          }
+        } else {
+          status = {
+            verdict: "unknown",
+            producerSeq: 0,
+            milestoneSeq: 0,
+            milestoneAgeMs: null,
+            reason: "missing",
+            phase: "unknown",
+          };
+        }
+        if (
+          status.verdict === "running" &&
+          run &&
+          !run.abort.signal.aborted &&
+          attempt.state === "running" &&
+          attempt.resultDigest === null
+        )
+          run.progressDecision = {
+            nonce: message.nonce,
+            producerSeq: status.producerSeq,
+            milestoneSeq: status.milestoneSeq,
+          };
+        else if (run) run.progressDecision = undefined;
+        this.send(socket, {
+          version: 1,
+          type: "status_response",
+          attemptId: message.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          agentIncarnation: this.options.agentIncarnation,
+          nonce: message.nonce,
+          ...status,
+        });
+        return;
+      }
+      case "extension_grant": {
+        if (!this.options.capabilities.includes("review_progress_extension_v1"))
+          throw new Error("Review progress extension is not supported");
+        if (message.agentIncarnation !== this.options.agentIncarnation)
+          throw new Error("Extension grant is not addressed to this resident incarnation");
+        const attempt = this.exact(message.attemptId, message.descriptorDigest);
+        if (attempt.descriptor.agentIncarnation !== this.options.agentIncarnation)
+          throw new Error("Extension grant is not addressed to the original attempt incarnation");
+        const acknowledge = (receipt: {
+          readonly agentIncarnation: string;
+          readonly nonce: string;
+          readonly producerSeq: number;
+          readonly milestoneSeq: number;
+          readonly grantId: string;
+          readonly extensionMs: number;
+        }) => {
+          this.send(socket, {
+            version: 1,
+            type: "extension_ack",
+            attemptId: message.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            agentIncarnation: receipt.agentIncarnation,
+            nonce: receipt.nonce,
+            producerSeq: receipt.producerSeq,
+            milestoneSeq: receipt.milestoneSeq,
+            grantId: receipt.grantId,
+            extensionMs: REVIEW_PROGRESS_EXTENSION_MS,
+          });
+        };
+        // Replaying an already-applied grant after a lost ACK must return the
+        // same receipt without re-granting, reviving, or touching a stopped run.
+        if (this.journal.extensionGrant(message.attemptId, message.descriptorDigest)) {
+          // journal.acknowledgeExtensionGrant validates the exact binding and replays the same receipt.
+          const receipt = this.journal.acknowledgeExtensionGrant({ ...message, type: "extension_ack" });
+          acknowledge(receipt);
+          return;
+        }
+        const run = this.running.get(message.attemptId);
+        if (
+          !run ||
+          run.abort.signal.aborted ||
+          !run.executionAdmitted ||
+          attempt.state !== "running" ||
+          attempt.resultDigest !== null
+        )
+          return;
+        if (
+          !run.progressDecision ||
+          run.progressDecision.nonce !== message.nonce ||
+          run.progressDecision.producerSeq !== message.producerSeq ||
+          run.progressDecision.milestoneSeq !== message.milestoneSeq
+        )
+          return;
+        let now: number;
+        try {
+          now = this.checkAuthorization(run, attempt.descriptor);
+        } catch {
+          this.expireExecution(run, message.attemptId, message.descriptorDigest);
+          return;
+        }
+        let terminal = false;
+        try {
+          terminal = run.progressCheck?.().verdict === "terminal";
+        } catch {}
+        if (now >= run.deadline || terminal) {
+          if (now >= run.deadline) this.expireExecution(run, message.attemptId, message.descriptorDigest);
+          return;
+        }
+        let receipt: ReturnType<ReviewAgentJournal["applyExtensionGrant"]>;
+        try {
+          receipt = this.journal.applyExtensionGrant(message, this.projectedWall(now));
+        } catch (error) {
+          if (!(error instanceof ReviewAgentJournalError)) throw error;
+          if (error.code === "state" && now >= run.deadline)
+            this.expireExecution(run, message.attemptId, message.descriptorDigest);
+          return;
+        }
+        const effective = this.journal.effectiveExecutionClock(message.attemptId, message.descriptorDigest);
+        if (!effective) throw new Error("Missing effective execution clock");
+        const soft = run.softDeadline ?? run.admittedAt! + (effective.deadlineMs - effective.startedAtMs);
+        run.deadline = Math.min(
+          run.admittedAt! + (effective.deadlineMs - effective.startedAtMs),
+          soft + REVIEW_PROGRESS_EXTENSION_MS,
+        );
+        run.progressDecision = undefined;
+        acknowledge(receipt);
         return;
       }
       case "authorize": {
@@ -893,13 +1095,15 @@ export class ResidentReviewAgent {
           }
           this.journal.closeOperatorNoResult(message.attemptId, message.descriptorDigest, this.options.agentId);
         }
-        this.running
-          .get(message.attemptId)
-          ?.abort.abort(
+        const cancelledRun = this.running.get(message.attemptId);
+        if (cancelledRun) {
+          this.clearProgress(cancelledRun);
+          cancelledRun.abort.abort(
             message.reason === "operator_requeue"
               ? new OperatorRequeueAbort("Operator requested exact-attempt requeue")
               : new Error("Execution authorization cancelled"),
           );
+        }
         this.send(socket, {
           version: 1,
           type: "cancel_ack",
@@ -1094,8 +1298,7 @@ export class ResidentReviewAgent {
       if (attempt.state === "drained") continue;
       const remaining = Math.max(0, Math.ceil(this.authorityEnd(run, attempt.descriptor) - this.now()));
       if (!run.abort.signal.aborted && (remaining === 0 || this.now() >= run.deadline)) {
-        this.journal.cancel(attemptId, attempt.descriptorDigest);
-        run.abort.abort(new ExecutionAuthorizationExpired("Execution authorization expired"));
+        this.expireExecution(run, attemptId, attempt.descriptorDigest);
       }
       this.settlePreparation(attemptId, run);
       if (run.abort.signal.aborted || (attempt.state !== "preparing" && attempt.state !== "running")) continue;
