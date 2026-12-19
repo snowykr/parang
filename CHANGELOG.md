@@ -9,6 +9,33 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-19
+
+### CI accuracy
+
+- With **Require passed CI** on, an automatic review now uses GitHub's exact-head PR rollup state as its CI verdict: `FAILURE` and `ERROR` fail, `PENDING` and `EXPECTED` wait, and `SUCCESS` passes only when explicitly configured required checks are satisfied. A failing rollup shows **Inactive · CI failed** even while other checks are running or queued. Missing, partial, stale or incoherent reads grant no authority, and legacy rows need a fresh exact-head observation before authorizing work. (#402)
+- While a required rollup is unresolved (`PENDING` or `EXPECTED`), Overview distinguishes **CI in progress** (a check is running), **CI queued** (all unfinished checks are queued) and **CI pending** (other unresolved cases); the existing **CI approval waiting** hold remains separate. Completed siblings do not hide queued-only activity, and one shared rule applies to waiting requests and queued jobs without extra GitHub requests or scheduling changes. (#403)
+- Turning **Require passed CI** off removes CI as an admission, execution and publication prerequisite: running, pending, approval-held, failed, cancelled, skipped, missing checks and CI-only read failures no longer block work or show CI wait cards. With **Require passed CI** on, manual requests, conflicts, Stop and policy checks are unchanged. (#314)
+- Relaxing the CI policy promptly re-evaluates waiting requests in bounded, fair batches across affected repositories without waiting for normal CI rotation, deduplicates concurrent events and recovers after restart. Pure CI relaxation preserves otherwise valid running reviews instead of rotating them; tightening or changing policy still requires fresh evidence and keeps publication fences. (#315)
+- `parang review status <url> --inspect-ci` compares a queued check with a successful Actions attempt using read-only GitHub requests and reports `queued_check_in_successful_actions_attempt` when GitHub still reports a queued job in the same completed attempt. Missing permissions, partial data or a changed attempt leave the result unknown. Inspection never overrides required CI, reruns jobs or restarts work. (#396)
+
+### Review reliability
+
+- At a review's soft execution deadline, the controller asks the executor that owns the exact admitted GJC attempt whether it is making verifiable progress. A qualifying attempt gets one fixed 30-minute extension (60-minute default soft deadline; the absolute cap is the configured deadline plus 30 minutes, 90 minutes by default); stale, non-qualifying or unknown progress keeps the existing timeout path, and Stop, revocation, lease expiry or head/base/policy changes retain priority. Extension grants are nonce-bound, apply on both Local and SSH, and are not renewed by heartbeat or reconnect. (#268)
+- The review runtime blocks forbidden pre-cohort subagent control requests before dispatch and, only when the bundled SDK proves no dispatch, recovers with bounded guidance and a fresh critic for just the missing axis. Dispatched, ambiguous or unproven actions retain the terminal rejection; deadlines, retry allowance, critic independence and publication checks are unchanged. (#397)
+- `parang review list`, `review show` and `review status` add `publication.prePostDisposition` for retained pre-POST publication pairs: `LIVE`, `SUPERSEDED_PRE_POST` or `UNKNOWN`. A proven superseded pair omits the top-level `publicationState` while keeping raw `publication.state`. The classification is read-only, does not retire, delete or migrate retained records, and does not authorize publication or recovery. (#398)
+- Head-change errors during CI discovery and refresh now carry bounded structured context: stable repository ID, pull request number, operation, observation phase, reason and actually observed short SHA prefixes, preserving the typed mismatch/drift distinction and coalescing repeats. Failures, health, read budgets and stored snapshots are unchanged, with no extra API calls. (#399)
+
+### Operational reliability
+
+- Single-PR control CI refresh reuses its authenticated eligibility view as the opening bracket while keeping configured diagnostics and independent worker and publication authority reads, and confirms persistent base drift before updating the display fence. This partially addresses #198 item 7 through PR #283; #198 itself stays open for its other API-usage items. (PR #283)
+
+### Upgrade notes
+
+- Back up the database with its `-wal`/`-shm` files before migrating from schema 121 to 124. Migration 122 records the CI rollup state, evaluator version, policy result and CI activity on CI snapshots. Migration 123 adds the CI policy revision and enforcement-generation fields and the coalesced policy-relaxation wakeup and retry tables. Migration 124 adds immutable review execution clocks and one extension-decision record per exact admitted attempt.
+- Update the controller and every worker, including SSH residents, together to the same 0.5.8 build; there is no mixed-version operation. The bundled GJC SDK remains 0.23.0. Drain, stop both roles, retain consistent backups and keep separate runtime-root and workspace copies before switching. Upgrade SSH residents manually; `parang update` does not switch them. Every resident must advertise `review_progress_extension_v1`; an older resident is rejected as `agent_incompatible` and cannot take reviews. Put the new build in place, stop the old `review-agent serve` process so the controller starts the new one, then verify `parang review-agent probe`, `env test` and Local readiness before restoring lanes. Reopen or refresh dashboard tabs after the upgrade.
+- Never run 0.5.7 against schema 122, 123 or 124 or roots used by 0.5.8. For user units, only the matching `parang update --rollback` snapshot is supported; it restores the matched 0.5.7 runtime and database backup taken by that update, replaces subsequent jobs and settings, and cancels reviews of heads published since. Restore SSH runtimes and roots separately with the matching build. System units have no supported post-migration rollback; recover forward with a compatible build or a separate offline recovery plan with both roles stopped. Never delete migration rows, extension decisions, grants or receipts to force an older build. The 30-minute extension is fixed and `PARANG_REVIEW_DEADLINE_MINUTES` remains the soft deadline; no new operator setting or concurrency change is introduced. See the [upgrade and rollback procedure](https://github.com/snowykr/parang/blob/v0.5.8/docs/rollout-runbook.md#recovery-and-rollback).
+
 ## [0.5.7] - 2026-12-17
 
 ### Review visibility
