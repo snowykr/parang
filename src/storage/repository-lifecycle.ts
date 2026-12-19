@@ -673,9 +673,10 @@ export class RepositoryLifecycle {
 
   /**
    * Active assignment/auto-self requests with no same-head live job, in PR
-   * keyset order after `afterPr`, with due individual retries first. No CI
-   * join, failed-check backoff or OFFSET is involved; admission guards still
-   * own Stop/terminal/completed/fenced decisions when each candidate runs.
+   * keyset order after `afterPr` and at most the wakeup's fixed high-water PR,
+   * with due individual retries first. No CI join, failed-check backoff or
+   * OFFSET is involved; admission guards still own Stop/terminal/completed/fenced
+   * decisions when each candidate runs.
    */
   listPolicyRelaxationCandidates(
     repositoryId: string,
@@ -697,6 +698,12 @@ export class RepositoryLifecycle {
       if (!repository || repository.require_passed_ci !== 0) return [];
       const revision = expectedRevision ?? repository.ci_policy_revision;
       if (repository.ci_policy_revision !== revision) return [];
+      const wakeup = this.database.sqlite
+        .query<{ high_water_pr: number }, [string, number]>(
+          "SELECT high_water_pr FROM repository_policy_wakeups_v1 WHERE repository_id = ? AND ci_policy_revision = ?",
+        )
+        .get(repositoryId, revision);
+      if (!wakeup) return [];
       const timestamp = now();
       // Drop retry rows whose request moved on or already has a same-head live
       // job so they cannot pin the wakeup open after completion.
@@ -776,7 +783,7 @@ export class RepositoryLifecycle {
                   requested_at: string | null;
                   observed_at: string;
                 },
-                [string, number, number, number]
+                [string, number, number, number, number]
               >(
                 `SELECT requests.repository_id, requests.pull_request_number, requests.head_sha,
                    requests.request_epoch, requests.request_authority, requests.requested_at, requests.observed_at
@@ -785,6 +792,7 @@ export class RepositoryLifecycle {
                    AND requests.cleared_at IS NULL
                    AND requests.request_authority IN ('assignment', 'auto_self')
                    AND requests.pull_request_number > ?
+                   AND requests.pull_request_number <= ?
                    AND NOT EXISTS (
                      SELECT 1 FROM review_jobs AS live
                      WHERE live.repository_id = requests.repository_id
@@ -801,7 +809,7 @@ export class RepositoryLifecycle {
                  ORDER BY requests.pull_request_number ASC
                  LIMIT ?`,
               )
-              .all(repositoryId, afterPr, revision, remaining)
+              .all(repositoryId, afterPr, wakeup.high_water_pr, revision, remaining)
           : [];
       const mapCandidate = (
         row: {
