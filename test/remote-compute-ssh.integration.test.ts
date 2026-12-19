@@ -107,13 +107,17 @@ async function enqueue(repositories: Repositories, number: number): Promise<void
     title: `Offline integration ${number}`,
     body: "No GitHub or model call",
   });
-  repositories.recordCiAndEnqueue(repository.id, number, "a".repeat(40), "PASSED", undefined, {
+  const queued = repositories.recordCiAndEnqueue(repository.id, number, "a".repeat(40), "PASSED", undefined, {
+    ciEvaluatorVersion: 1,
+    rollupState: "SUCCESS",
+    ciPolicyResult: "SATISFIED",
     baseSha: "b".repeat(40),
     reviewConfigId: repository.reviewConfigId,
     policyDigest: repository.policyDigest,
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
   });
+  expect(queued?.state).toBe("QUEUED");
 }
 
 // Deliberately not a skipped test in ordinary `bun test`: this suite is registered

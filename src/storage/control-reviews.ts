@@ -1,7 +1,8 @@
 import type { ControlReviewJob, ControlReviewReader } from "../control/protocol.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./checkout-policy-projection.js";
 import type { ParangDatabase } from "./database.js";
-import type { JobState } from "./repository-types.js";
+import { readPrePostDispositions } from "./pre-post-disposition.js";
+import type { JobState, PublicationPrePostDisposition } from "./repository-types.js";
 import { readDashboardReviewExecutionPage, readQueuedJobWaitReasons } from "./repository-work.js";
 
 interface ControlReviewRow {
@@ -151,7 +152,7 @@ export function isSafeControlCompletionCode(value: string): boolean {
   return safeCompletionCodes.has(value);
 }
 
-function mapRow(row: ControlReviewRow): ControlReviewJob {
+function mapRow(row: ControlReviewRow, prePostDisposition?: PublicationPrePostDisposition): ControlReviewJob {
   let cancellation: ControlReviewJob["cancellation"] = null;
   if (row.publication_fenced === 0) {
     if (
@@ -193,7 +194,9 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
         ? {}
         : { completionCode: row.completion_code }),
     ...(row.retry_not_before === null ? {} : { retryNotBefore: row.retry_not_before }),
-    ...(row.publication_state === null ? {} : { publicationState: row.publication_state }),
+    ...(row.publication_state === null || prePostDisposition === "SUPERSEDED_PRE_POST"
+      ? {}
+      : { publicationState: row.publication_state }),
     cancellable: cancellation !== null,
     cancellation,
     ...(row.attempt_number === null || row.attempt_state === null
@@ -215,13 +218,14 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
             state: row.publication_native_state,
             target: row.publication_target,
             verdict: row.publication_verdict,
+            ...(prePostDisposition === undefined ? {} : { prePostDisposition }),
           },
         }),
   };
 }
 
-/** Reasons are read once per call for all queued rows, never per row. */
-function mapRows(database: ParangDatabase, rows: readonly ControlReviewRow[]): ControlReviewJob[] {
+/** Reasons and pre-POST evidence are read once per call for all rows, never per row. */
+function mapRows(database: ParangDatabase, rows: readonly ControlReviewRow[], at: string): ControlReviewJob[] {
   const reasons = readQueuedJobWaitReasons(
     database,
     rows.flatMap((row) =>
@@ -230,8 +234,23 @@ function mapRows(database: ParangDatabase, rows: readonly ControlReviewRow[]): C
         : [],
     ),
   );
+  const actionIds = [
+    ...new Set(
+      rows.flatMap((row) =>
+        row.publication_id !== null &&
+        row.publication_verdict !== null &&
+        (row.publication_native_state === "PENDING" ||
+          row.publication_native_state === "DEFERRED" ||
+          row.publication_native_state === "RESERVED")
+          ? [row.publication_id]
+          : [],
+      ),
+    ),
+  ];
+  const dispositions = readPrePostDispositions(database, actionIds, at);
   return rows.map((row): ControlReviewJob => {
-    const job = mapRow(row);
+    const disposition = row.publication_id === null ? undefined : dispositions.get(row.publication_id);
+    const job = mapRow(row, disposition);
     const waitReason = reasons.get(row.id);
     return waitReason === undefined ? job : { ...job, waitReason };
   });
@@ -252,6 +271,46 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
         ORDER BY id LIMIT 1
       `)
         .get(host, owner, name);
+    },
+    inspectionRequestVisibility(repositoryId, pullRequestNumber) {
+      const row = database.sqlite
+        .query<
+          {
+            head_sha: string;
+            requested_at: string | null;
+            observed_at: string;
+            source: string;
+            cleared_at: string | null;
+            cleared_reason: string | null;
+            request_epoch: string | null;
+            request_authority: string;
+            auto_self_review_user_id: string | null;
+            auto_self_review_host: string | null;
+          },
+          [string, number]
+        >(`
+          SELECT head_sha, requested_at, observed_at, source, cleared_at, cleared_reason,
+            request_epoch, request_authority, auto_self_review_user_id, auto_self_review_host
+          FROM review_requests WHERE repository_id = ? AND pull_request_number = ?
+        `)
+        .get(repositoryId, pullRequestNumber);
+      if (row === null) return null;
+      return {
+        active: row.cleared_at === null,
+        headSha: row.head_sha,
+        generation: JSON.stringify([
+          row.head_sha,
+          row.requested_at,
+          row.observed_at,
+          row.source,
+          row.request_epoch,
+          row.request_authority,
+          row.auto_self_review_user_id,
+          row.auto_self_review_host,
+          row.cleared_at,
+          row.cleared_reason,
+        ]),
+      };
     },
     observedHead(repositoryId, pullRequestNumber) {
       const observations = database.sqlite
@@ -290,7 +349,8 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
         throw new TypeError("Review list offset must be a nonnegative integer");
 
       const predicates: string[] = [];
-      const parameters: (string | number)[] = [queryTime()];
+      const at = queryTime();
+      const parameters: (string | number)[] = [at];
       if (filter.repositoryId !== undefined) {
         predicates.push("jobs.repository_id = ?");
         parameters.push(filter.repositoryId);
@@ -317,16 +377,17 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
           ORDER BY jobs.requested_at DESC, jobs.rowid DESC, jobs.id
           LIMIT ? OFFSET ?`)
         .all(...parameters);
-      return mapRows(database, rows);
+      return mapRows(database, rows, at);
     },
     attempts(filter) {
       return readDashboardReviewExecutionPage(database, filter);
     },
     get(jobId) {
+      const at = queryTime();
       const row = database.sqlite
         .query<ControlReviewRow, [string, string]>(`${reviewProjection} WHERE jobs.id = ?`)
-        .get(queryTime(), jobId);
-      return row === null ? undefined : mapRows(database, [row])[0];
+        .get(at, jobId);
+      return row === null ? undefined : mapRows(database, [row], at)[0];
     },
   };
 }

@@ -23,6 +23,11 @@ const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const policyDigest = "d".repeat(64);
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
 const basicDescription = createDescriptionObservationV1({
   title: "Control review",
   body: "Safe read projection fixture",
@@ -54,13 +59,25 @@ function enqueue(repositories: Repositories, repositoryId: string, pullRequestNu
     projectionDigest: basicDescription.projection.projectionDigest,
     projection: basicDescription.projection,
   });
-  const created = repositories.recordCiAndEnqueue(repositoryId, pullRequestNumber, head, "PASSED", undefined, {
-    baseSha,
-    reviewConfigId,
-    policyDigest,
-    observedDescriptionDigest: basicDescription.observedDescriptionDigest,
-    projectionDigest: basicDescription.projection.projectionDigest,
-  });
+  const created = repositories.recordCiAndEnqueue(
+    repositoryId,
+    pullRequestNumber,
+    head,
+    "PASSED",
+    undefined,
+    {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      observedDescriptionDigest: basicDescription.observedDescriptionDigest,
+      projectionDigest: basicDescription.projection.projectionDigest,
+    },
+    false,
+    false,
+    0,
+    undefined,
+    { reviewConfigId, policyDigest, ...passingCiProof },
+  );
   if (!created) throw new Error("Expected review job to be queued");
   return created;
 }
@@ -120,6 +137,7 @@ function requestPublication(
     false,
     0,
     ciFingerprint,
+    { reviewConfigId, policyDigest, ...passingCiProof },
   );
   if (!queued) throw new Error("Expected publication review job to be queued");
   database.sqlite.query("UPDATE review_jobs SET priority = 50 WHERE id = ?").run(queued.id);
@@ -979,7 +997,11 @@ test("#370 review show and status name a failed required CI wait with the card's
         undefined,
         running,
         undefined,
-        { ...policy, displayCiObservedAt: new Date().toISOString() },
+        {
+          ...policy,
+          ...(ciStatus === "PASSED" ? passingCiProof : {}),
+          displayCiObservedAt: new Date().toISOString(),
+        },
         approvalWaiting,
       );
     const confirm = (sha: string) => {
@@ -1684,6 +1706,407 @@ test("#057reg review attempts does not offer Stop for a publication-fenced live 
     const feed = repositories.dashboardReviewExecutions().find((execution) => execution.jobId === fenced.id);
     expect(feed).toMatchObject({ attempt: 1, state: "RUNNING", cancellable: false });
     expect(feed?.summary).not.toBe(stale);
+  } finally {
+    database.close();
+  }
+});
+
+test("#396 review status inspectCi is explicit, read-only and preserves the ordinary result", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("inspect-ci", "acme", "inspect-ci");
+    repositories.upsertRepository(configured);
+    const job = enqueue(repositories, configured.id, 7);
+    const reader = createControlReviewReader(database);
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const requests: unknown[] = [];
+    const confirmed = {
+      status: "confirmed" as const,
+      reason: "queued_check_in_successful_actions_attempt" as const,
+      check: {
+        name: "Affected path validation / test:packages/coding-agent/test/sdk-downgrade-rollback.test.ts",
+        link: "https://github.com/acme/inspect-ci/runs/153608939094",
+      },
+      workflowRunLink: "https://github.com/acme/inspect-ci/actions/runs/49836882299",
+      observedAt: "2026-12-18T01:02:03.000Z",
+      message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+      async (request: unknown) => {
+        requests.push(request);
+        return confirmed;
+      },
+    );
+    const url = "https://github.com/acme/inspect-ci/pull/7";
+    const before = totalChanges(database);
+
+    // Without the explicit flag the result is unchanged and no inspection is attempted.
+    const ordinary = await service.execute("review.status", { url, limit: 1, offset: 0 });
+    expect(ordinary).not.toHaveProperty("ciInspection");
+    expect(requests).toEqual([]);
+    expect(totalChanges(database)).toEqual(before);
+
+    const inspected = await service.execute("review.status", { url, inspectCi: true });
+    expect(inspected).toMatchObject({ currentJob: { id: job.id }, ciInspection: confirmed });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      repository: { id: configured.id, host: "github.com", owner: "acme", name: "inspect-ci" },
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+    });
+    // Inspection never writes, mutates scheduling, or changes the stored job.
+    expect(totalChanges(database)).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
+test("#396 review status inspectCi reports unknown when no local head exists without calling inspection", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("inspect-missing", "acme", "inspect-missing");
+    repositories.upsertRepository(configured);
+    const reader = createControlReviewReader(database);
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    let calls = 0;
+    const unusedConfirmed = {
+      status: "confirmed" as const,
+      reason: "queued_check_in_successful_actions_attempt" as const,
+      check: { name: "unused", link: null },
+      workflowRunLink: null,
+      observedAt: "2026-12-18T01:02:03.000Z",
+      message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+      async () => {
+        calls += 1;
+        return unusedConfirmed;
+      },
+    );
+    const unknown = {
+      status: "unknown",
+      reason: null,
+      check: null,
+      workflowRunLink: null,
+      message: null,
+      observedAt: expect.any(String),
+    };
+    const unregistered = await service.execute("review.status", {
+      url: "https://github.com/acme/unregistered/pull/7",
+      inspectCi: true,
+    });
+    expect(unregistered).toMatchObject({ registration: "not_registered", ciInspection: unknown });
+    const missingHead = await service.execute("review.status", {
+      url: "https://github.com/acme/inspect-missing/pull/7",
+      inspectCi: true,
+    });
+    expect(missingHead).toMatchObject({ registration: "registered", ciInspection: unknown });
+    expect(calls).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("#396 review status inspectCi invalidates evidence when the review request is cleared during inspection", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("inspect-clear", "acme", "inspect-clear");
+    repositories.upsertRepository(configured);
+    const job = enqueue(repositories, configured.id, 7);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
+    // Make the request the observed head source deterministically, not by clock order.
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ?")
+      .run(new Date(Date.now() + 60_000).toISOString(), configured.id, 7);
+    const reader = createControlReviewReader(database);
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const confirmed = {
+      status: "confirmed" as const,
+      reason: "queued_check_in_successful_actions_attempt" as const,
+      check: {
+        name: "Affected path validation / test:packages/coding-agent/test/sdk-downgrade-rollback.test.ts",
+        link: "https://github.com/acme/inspect-clear/runs/153608939094",
+      },
+      workflowRunLink: "https://github.com/acme/inspect-clear/actions/runs/49836882299",
+      observedAt: "2026-12-18T01:02:03.000Z",
+      message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+    };
+    let inspections = 0;
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+      async (request: unknown) => {
+        inspections += 1;
+        expect(request).toMatchObject({
+          repository: { id: configured.id, host: "github.com", owner: "acme", name: "inspect-clear" },
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+        });
+        repositories.clearReviewRequest(configured.id, 7, "review_request_removed", headSha, "assignment");
+        return confirmed;
+      },
+    );
+    const url = "https://github.com/acme/inspect-clear/pull/7";
+    expect(await service.execute("review.status", { url })).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: headSha, source: "request_observation" },
+      currentJob: { id: job.id },
+    });
+    const storedJob = reader.get(job.id);
+    const inspected = await service.execute("review.status", { url, inspectCi: true });
+    expect(inspections).toBe(1);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT cleared_at, cleared_reason FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(configured.id, 7),
+    ).toMatchObject({ cleared_at: expect.any(String), cleared_reason: "review_request_removed" });
+    expect(inspected).toMatchObject({
+      currentJob: { id: job.id },
+      ciInspection: {
+        status: "unknown",
+        reason: null,
+        check: null,
+        workflowRunLink: null,
+        message: null,
+        observedAt: expect.any(String),
+      },
+    });
+    // Ordinary status and the stored job are untouched by the inspection-only fence.
+    const ordinary = await service.execute("review.status", { url });
+    expect(ordinary).not.toHaveProperty("ciInspection");
+    expect(ordinary).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: headSha, source: "request_observation" },
+      currentJob: { id: job.id },
+    });
+    expect(reader.get(job.id)).toEqual(storedJob);
+  } finally {
+    database.close();
+  }
+});
+
+test("#396 review status inspectCi rejects a cleared request behind a newer same-head CI observation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("inspect-ci-cleared-ci", "acme", "inspect-ci-cleared-ci");
+    repositories.upsertRepository(configured);
+    const job = enqueue(repositories, configured.id, 7);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
+    repositories.clearReviewRequest(configured.id, 7, "review_request_removed", headSha, "assignment");
+    // CI is newer than the already-cleared request without forcing request time into the future.
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ?")
+      .run("2026-12-18T00:00:00.000Z", configured.id, 7);
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ?")
+      .run("2026-12-18T00:00:01.000Z", configured.id, 7);
+    const reader = createControlReviewReader(database);
+    expect(reader.observedHead(configured.id, 7)).toEqual({
+      sha: headSha,
+      observedAt: "2026-12-18T00:00:01.000Z",
+      source: "ci_observation",
+    });
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const confirmed = {
+      status: "confirmed" as const,
+      reason: "queued_check_in_successful_actions_attempt" as const,
+      check: {
+        name: "Affected path validation / test:packages/coding-agent/test/sdk-downgrade-rollback.test.ts",
+        link: "https://github.com/acme/inspect-ci-cleared-ci/runs/153608939094",
+      },
+      workflowRunLink: "https://github.com/acme/inspect-ci-cleared-ci/actions/runs/49836882299",
+      observedAt: "2026-12-18T01:02:03.000Z",
+      message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+      async () => confirmed,
+    );
+    const url = "https://github.com/acme/inspect-ci-cleared-ci/pull/7";
+    const before = totalChanges(database);
+    expect(await service.execute("review.status", { url })).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: headSha, source: "ci_observation" },
+      currentJob: { id: job.id },
+    });
+    const inspected = await service.execute("review.status", { url, inspectCi: true });
+    expect(inspected).toMatchObject({
+      ciInspection: {
+        status: "unknown",
+        reason: null,
+        check: null,
+        workflowRunLink: null,
+        message: null,
+        observedAt: expect.any(String),
+      },
+    });
+    expect(totalChanges(database)).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
+test("#396 review status inspectCi rejects a request-backed observation at a different active request head", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("inspect-ci-wrong-head", "acme", "inspect-ci-wrong-head");
+    repositories.upsertRepository(configured);
+    const requestHead = "e".repeat(40);
+    const newerCiHead = "f".repeat(40);
+    const job = enqueue(repositories, configured.id, 8, requestHead);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha: requestHead,
+      source: "poll",
+    });
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ?")
+      .run("2026-12-18T00:00:00.000Z", configured.id, 8);
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ?")
+      .run("2026-12-18T00:00:00.000Z", configured.id, 8);
+    database.sqlite
+      .query(
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at) VALUES (?, ?, ?, ?, 'PASSED', ?)",
+      )
+      .run("inspect-ci-wrong-head-newest", configured.id, 8, newerCiHead, "2026-12-18T00:00:01.000Z");
+    const reader = createControlReviewReader(database);
+    expect(reader.observedHead(configured.id, 8)).toEqual({
+      sha: newerCiHead,
+      observedAt: "2026-12-18T00:00:01.000Z",
+      source: "ci_observation",
+    });
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const confirmed = {
+      status: "confirmed" as const,
+      reason: "queued_check_in_successful_actions_attempt" as const,
+      check: {
+        name: "Affected path validation / test:packages/coding-agent/test/sdk-downgrade-rollback.test.ts",
+        link: "https://github.com/acme/inspect-ci-wrong-head/runs/153608939094",
+      },
+      workflowRunLink: "https://github.com/acme/inspect-ci-wrong-head/actions/runs/49836882299",
+      observedAt: "2026-12-18T01:02:03.000Z",
+      message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+      async () => confirmed,
+    );
+    const url = "https://github.com/acme/inspect-ci-wrong-head/pull/8";
+    const before = totalChanges(database);
+    expect(await service.execute("review.status", { url })).toMatchObject({
+      disposition: "stale_head",
+      observedHead: { sha: newerCiHead, source: "ci_observation" },
+      currentJob: null,
+      latestJob: { id: job.id },
+    });
+    const inspected = await service.execute("review.status", { url, inspectCi: true });
+    expect(inspected).toMatchObject({
+      ciInspection: {
+        status: "unknown",
+        reason: null,
+        check: null,
+        workflowRunLink: null,
+        message: null,
+        observedAt: expect.any(String),
+      },
+    });
+    expect(totalChanges(database)).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
+test("#396 review status inspectCi keeps requestless manual work valid behind a newer CI observation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("inspect-ci-manual", "acme", "inspect-ci-manual");
+    repositories.upsertRepository(configured);
+    const job = enqueue(repositories, configured.id, 9);
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ?")
+      .run("2026-12-18T00:00:01.000Z", configured.id, 9);
+    const reader = createControlReviewReader(database);
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_requests WHERE repository_id = ? AND pull_request_number = ?")
+        .get(configured.id, 9),
+    ).toEqual({ count: 0 });
+    expect(reader.observedHead(configured.id, 9)).toEqual({
+      sha: headSha,
+      observedAt: "2026-12-18T00:00:01.000Z",
+      source: "ci_observation",
+    });
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const confirmed = {
+      status: "confirmed" as const,
+      reason: "queued_check_in_successful_actions_attempt" as const,
+      check: {
+        name: "Affected path validation / test:packages/coding-agent/test/sdk-downgrade-rollback.test.ts",
+        link: "https://github.com/acme/inspect-ci-manual/runs/153608939094",
+      },
+      workflowRunLink: "https://github.com/acme/inspect-ci-manual/actions/runs/49836882299",
+      observedAt: "2026-12-18T01:02:03.000Z",
+      message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+      async () => confirmed,
+    );
+    const url = "https://github.com/acme/inspect-ci-manual/pull/9";
+    const before = totalChanges(database);
+    const inspected = await service.execute("review.status", { url, inspectCi: true });
+    expect(inspected).toMatchObject({ currentJob: { id: job.id }, ciInspection: confirmed });
+    expect(totalChanges(database)).toEqual(before);
   } finally {
     database.close();
   }

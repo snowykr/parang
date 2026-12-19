@@ -2,10 +2,19 @@ import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-s
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import { sha256Hex } from "../contracts/canonical.js";
 import {
+  emptyReviewControlRecovery,
+  REVIEW_CONTROL_ACTIONS,
+  REVIEW_CONTROL_OUTCOMES,
+  REVIEW_CONTROL_PHASES,
+  REVIEW_CONTROL_PROOFS,
+  REVIEW_CONTROL_RECOVERY_LIMIT,
+  REVIEW_CONTROL_WATCHDOG_REASONS,
+  REVIEW_CRITIC_AXES,
   REVIEW_CRITIC_FAILURE_CAUSES,
   REVIEW_CRITIC_REJECTIONS,
   REVIEW_PROVIDER_FAILURE_CLASSES,
   REVIEW_TASK_REFUSALS,
+  type ReviewCriticAxis,
   type ReviewCriticEvidenceSummary,
 } from "./gjc-review-evidence.js";
 import {
@@ -19,6 +28,7 @@ import {
   REVIEW_CRITIC_WATCHDOG_REASONS,
   type ReviewCriticWatchdogCounts,
 } from "./gjc-review-watchdog.js";
+import { parseReviewProgress, type ReviewProgress, ReviewProgressTracker } from "./review-progress.js";
 
 const ROLES = ["coordinator", "critic", "executor", "planner", "architect", "researcher", "other"] as const;
 const STAGES = [
@@ -138,6 +148,11 @@ export interface ReviewExecutionDiagnostics {
    * before the field existed.
    */
   criticWatchdog?: ReviewCriticWatchdogCounts;
+  /**
+   * Bounded, rolling progress diagnostics for a later host classifier. Absent
+   * in files written before the field existed.
+   */
+  progress?: ReviewProgress;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -188,6 +203,7 @@ export class ReviewDiagnosticsObserver {
   private readonly startedAt: number;
   private lastCheckpointAt = -1_000;
   private dirty = true;
+  private readonly progress = new ReviewProgressTracker();
   private readonly data: ReviewExecutionDiagnostics = {
     schema: "parang.review-execution-diagnostics.v2",
     sessionId: null,
@@ -212,9 +228,11 @@ export class ReviewDiagnosticsObserver {
           number
         >,
       },
+      controlRecovery: emptyReviewControlRecovery(),
     },
     steering: emptySteeringSummary(),
     criticWatchdog: emptyWatchdogCounts(),
+    progress: this.progress.data,
     observedEvents: 0,
     counterLimit: MAX_NUMBER,
     eventNames: EVENTS,
@@ -255,7 +273,8 @@ export class ReviewDiagnosticsObserver {
       current?.rejection === summary.rejection &&
       current.unscheduledInitialCalls === summary.unscheduledInitialCalls &&
       current.lastRefusal === summary.lastRefusal &&
-      JSON.stringify(current.criticFailures) === JSON.stringify(summary.criticFailures)
+      JSON.stringify(current.criticFailures) === JSON.stringify(summary.criticFailures) &&
+      JSON.stringify(current.controlRecovery) === JSON.stringify(summary.controlRecovery)
     )
       return;
     this.data.criticEvidence = JSON.parse(JSON.stringify(summary)) as ReviewCriticEvidenceSummary;
@@ -311,10 +330,22 @@ export class ReviewDiagnosticsObserver {
     this.data.outcome = outcome;
     this.data.terminalAssistantAccepted = terminalAssistantAccepted;
     this.data.aggregates[0]!.status = outcome === "error" ? "failed" : outcome;
+    this.progress.finish(this.elapsed());
     this.stage("terminal");
   }
 
+  /** The review process sets this so retired or synthetic child snapshots cannot count axes. */
+  useEvidenceAcceptedAxes(): void {
+    this.progress.useEvidenceAcceptedAxes();
+  }
+
+  /** Records required axes the evidence gate accepted; never synthetic or rejected yields. */
+  observeAcceptedAxes(axes: readonly ReviewCriticAxis[]): void {
+    if (this.progress.observeAcceptedAxes(axes, this.elapsed())) this.dirty = true;
+  }
+
   observeSession(event: AgentSessionEvent): void {
+    this.progress.observeCoordinatorEvent(event, this.elapsed());
     this.observeEvent("coordinator", event);
   }
 
@@ -466,6 +497,7 @@ export class ReviewDiagnosticsObserver {
     target.lifecycle[status] = increment(target.lifecycle[status]);
     target.status = status === "started" ? "running" : status;
     this.observeChildLifecycle(target.role, payload.id, status === "started" ? "running" : status);
+    this.progress.observeLifecycle(value, target.role, this.elapsed());
     this.transition(target, status === "started" ? "turn" : "terminal");
     this.checkpoint();
   }
@@ -484,7 +516,8 @@ export class ReviewDiagnosticsObserver {
       );
     } else if (target.status === "running") this.transition(target, "turn");
     else if (["completed", "failed", "aborted", "paused"].includes(target.status)) this.transition(target, "terminal");
-    this.checkpoint();
+    this.progress.observeProgress(value, target.role, this.elapsed());
+    this.checkpoint(this.progress.takeUrgentCheckpoint());
   }
 
   snapshot(): ReviewExecutionDiagnostics {
@@ -505,7 +538,11 @@ export class ReviewDiagnosticsObserver {
   checkpoint(force = false): void {
     const at = this.elapsed();
     if (!force && ((!this.dirty && this.data.outcome !== "running") || at - this.lastCheckpointAt < 1_000)) return;
-    this.write(this.snapshot());
+    const producerSeq = this.progress.nextProducerSeq();
+    const snapshot = this.snapshot();
+    if (snapshot.progress) snapshot.progress.producerSeq = producerSeq;
+    this.write(snapshot);
+    this.progress.commitProducerSeq(producerSeq);
     this.lastCheckpointAt = at;
     this.dirty = false;
   }
@@ -545,6 +582,19 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
   function enumeration(input: unknown, names: readonly string[]): void {
     if (typeof input !== "string" || !names.includes(input)) invalid();
   }
+  function axes(input: unknown): readonly string[] {
+    if (!Array.isArray(input)) return invalid();
+    const result: string[] = [];
+    let previous = -1;
+    for (const value of input) {
+      if (typeof value !== "string") return invalid();
+      const index = REVIEW_CRITIC_AXES.findIndex((axis) => axis === value);
+      if (index <= previous) invalid();
+      previous = index;
+      result.push(value);
+    }
+    return result;
+  }
   function counters(input: unknown, keys: readonly string[]): void {
     const values = object(input, keys);
     for (const key of keys) number(values[key]);
@@ -569,6 +619,7 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "criticEvidence",
     "steering",
     "criticWatchdog",
+    "progress",
   ]);
   if (Object.hasOwn(root, "criticWatchdog")) counters(root.criticWatchdog, REVIEW_CRITIC_WATCHDOG_REASONS);
   if (Object.hasOwn(root, "steering")) {
@@ -584,7 +635,7 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     const evidence = objectWithOptional(
       root.criticEvidence,
       ["rejection", "unscheduledInitialCalls", "lastRefusal"],
-      ["criticFailures"],
+      ["criticFailures", "controlRecovery"],
     );
     if (evidence.rejection !== null) enumeration(evidence.rejection, REVIEW_CRITIC_REJECTIONS);
     number(evidence.unscheduledInitialCalls);
@@ -606,6 +657,38 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
       if (sumCounters(Object.values(byCause)) !== failures.total) invalid();
       if (sumCounters(Object.values(byClass)) > byCause.retry_exhausted!) invalid();
     }
+    if (Object.hasOwn(evidence, "controlRecovery")) {
+      const recovery = object(evidence.controlRecovery, [
+        "limit",
+        "omittedAttempts",
+        "attempts",
+        "replacement",
+        "outcome",
+      ]);
+      if (recovery.limit !== REVIEW_CONTROL_RECOVERY_LIMIT) invalid();
+      number(recovery.omittedAttempts);
+      const attempts = recovery.attempts;
+      if (!Array.isArray(attempts) || attempts.length > REVIEW_CONTROL_RECOVERY_LIMIT) return invalid();
+      let previousOrder = 0;
+      for (const value of attempts) {
+        const attempt = object(value, ["order", "phase", "action", "proof", "missingAxes", "watchdog"]);
+        const order = attempt.order;
+        if (typeof order !== "number") return invalid();
+        number(order);
+        if (order <= previousOrder) invalid();
+        previousOrder = order;
+        enumeration(attempt.phase, REVIEW_CONTROL_PHASES);
+        enumeration(attempt.action, REVIEW_CONTROL_ACTIONS);
+        enumeration(attempt.proof, REVIEW_CONTROL_PROOFS);
+        axes(attempt.missingAxes);
+        if (attempt.watchdog !== null) enumeration(attempt.watchdog, REVIEW_CONTROL_WATCHDOG_REASONS);
+      }
+      const replacement = object(recovery.replacement, ["scheduled", "axes"]);
+      number(replacement.scheduled);
+      const replacementAxes = axes(replacement.axes);
+      if ((replacement.scheduled === 0) !== (replacementAxes.length === 0)) invalid();
+      enumeration(recovery.outcome, REVIEW_CONTROL_OUTCOMES);
+    }
   }
   if (root.schema !== "parang.review-execution-diagnostics.v2") invalid();
   if (
@@ -617,6 +700,13 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
   enumeration(root.outcome, OUTCOMES);
   enumeration(root.stage, STAGES);
   number(root.elapsedMs, MAX_MS);
+  if (Object.hasOwn(root, "progress")) {
+    try {
+      parseReviewProgress(root.progress, root.elapsedMs as number);
+    } catch {
+      invalid();
+    }
+  }
   if (typeof root.abortRequested !== "boolean" || typeof root.terminalAssistantAccepted !== "boolean") invalid();
   number(root.observedEvents);
   if (

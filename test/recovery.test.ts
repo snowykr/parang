@@ -14,6 +14,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { reconcileExpiredLeases } from "../src/workers/reconciler.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
@@ -25,6 +26,7 @@ const repositorySettings = {
   name: "widget",
   defaultBranch: "main",
   githubHost: "github.com",
+  requirePassedCi: true,
 };
 const repository = {
   ...repositorySettings,
@@ -57,7 +59,10 @@ test("expired-lease recovery terminalizes interrupted reviews while preserving h
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 8, head, "PASSED", undefined, reviewIdentity);
+    repositories.recordCiAndEnqueue(repository.id, 8, head, "PASSED", undefined, {
+      ...reviewIdentity,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
     markLocalReady(repositories);
     // Recovery is driven by the explicit past/future instants below, not by
     // racing a one-millisecond lease against the claim transaction itself.
@@ -217,7 +222,10 @@ test("lifecycle keeps a recovered review claimed when its exact head becomes PEN
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
+      ...reviewIdentity,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
     markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).not.toBeNull();
     const runtime: ControlPlaneRuntime = {
@@ -247,7 +255,10 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING", undefined, reviewIdentity);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING", undefined, {
+      ...reviewIdentity,
+      ...ciProof("PENDING", "NO_EVIDENCE"),
+    });
 
     expect(repositories.listPendingCiObservations()).toEqual([
       {
@@ -255,11 +266,14 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
         pullRequestNumber: 7,
         headSha: head,
         requestAuthority: "assignment",
-        ciFingerprint: "759dd81fbdbae13834d82f5bb88e2b0af7daf2b577aab9839de0e37395be539d",
+        ciFingerprint: "e7e6fbbd39afd73a62d105da384f5055cc89f2ee8c650ffeddf2401093e92477",
       },
     ]);
 
-    const first = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
+    const first = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
+      ...reviewIdentity,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
     expect(first).not.toBeNull();
     markLocalReady(repositories);
     const completed = repositories.claimNextReviewJob();
@@ -271,13 +285,19 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
         pullRequestNumber: 7,
         headSha: head,
         requestAuthority: "assignment",
-        ciFingerprint: "ba66a2527866361b11e830a3b35e5f1cf8ec957a14fd8a52ccdc26309c63a17d",
+        ciFingerprint: "b67fab0f62ebc40f5d578f3c26922fc4c84c93acbd00b8bb2ccb76656df3021a",
       },
     ]);
 
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING", undefined, reviewIdentity);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING", undefined, {
+      ...reviewIdentity,
+      ...ciProof("PENDING", "NO_EVIDENCE"),
+    });
     expect(repositories.claimNextReviewJob()).toBeNull();
-    const rerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
+    const rerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
+      ...reviewIdentity,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
     expect(rerun?.id).toBe(first?.id);
     const pendingRerun = repositories.claimNextReviewJob();
     expect(pendingRerun?.id).toBe(first?.id);
@@ -292,8 +312,14 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
       source: "poll",
       requestedAt: "2999-01-01T00:00:00.000Z",
     });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);
-    const failedRerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, {
+      ...reviewIdentity,
+      ...ciProof("FAILURE", "NO_EVIDENCE"),
+    });
+    const failedRerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
+      ...reviewIdentity,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
     expect(failedRerun?.id).toBe(first?.id);
     expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -348,7 +374,10 @@ test("CI polling does not starve an admitted withdrawn head behind orphaned snap
       source: "poll",
       requestedAt: at,
     });
-    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
+      ...reviewIdentity,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
     repositories.clearReviewRequest(repository.id, 7, "withdrawn", head);
     expect(job?.state).toBe("QUEUED");
     expect(repositories.listPendingCiObservations(4, true)).toEqual([
@@ -358,13 +387,16 @@ test("CI polling does not starve an admitted withdrawn head behind orphaned snap
         headSha: head,
         requestEpoch: at,
         requestAuthority: "assignment",
-        ciFingerprint: "ba66a2527866361b11e830a3b35e5f1cf8ec957a14fd8a52ccdc26309c63a17d",
+        ciFingerprint: "b67fab0f62ebc40f5d578f3c26922fc4c84c93acbd00b8bb2ccb76656df3021a",
       },
     ]);
     markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()?.id).toBe(job?.id);
     // A later failure is recorded; the claimed review keeps running.
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, {
+      ...reviewIdentity,
+      ...ciProof("FAILURE", "NO_EVIDENCE"),
+    });
     expect(repositories.getActiveReviewJobForHead(repository.id, 7, head)).toMatchObject({
       id: job?.id,
       state: "RUNNING",

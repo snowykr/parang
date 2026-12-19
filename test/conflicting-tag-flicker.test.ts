@@ -28,6 +28,7 @@ import {
   WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
 } from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
+import { ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 // The daemon's default poll interval (`PARANG_POLL_INTERVAL_MS` in src/cli/daemon/run.ts),
@@ -116,7 +117,7 @@ async function conflictingRequestFixture(databasePath = ":memory:", metrics?: Co
       if (checksFailure) throw checksFailure;
       return {
         pullRequest: { ...pullRequest, baseRefOid: base, mergeable },
-        checks: [
+        checks: ciRollupChecks(failedCi ? "FAILURE" : "PENDING", [
           {
             name: "CI",
             state: failedCi ? "FAILURE" : "PENDING",
@@ -124,7 +125,7 @@ async function conflictingRequestFixture(databasePath = ":memory:", metrics?: Co
             running: false,
             link: null,
           },
-        ],
+        ]),
         description: createDescriptionObservationV1(pullRequest),
         // The read's answer about the conflict, as old as the read took when it reaches the pass.
         mergeabilityObservedAt: new Date(Date.now() - readTakesMs).toISOString(),
@@ -171,6 +172,7 @@ async function conflictingRequestFixture(databasePath = ":memory:", metrics?: Co
         ciFingerprint: sha256Hex("admitted-ci"),
         observedDescriptionDigest: description.observedDescriptionDigest,
         projectionDigest: description.projection.projectionDigest,
+        ...ciProof("SUCCESS", "SATISFIED"),
       };
       const job = repositories.recordCiAndEnqueue(
         repository.id,
@@ -1332,7 +1334,9 @@ for (const [name, readBase, kept] of [
         if (input.number === 8) throw new Error("fixture GitHub read failed: HTTP 502");
         return {
           pullRequest: read(input.number),
-          checks: [{ name: "CI", state: "PENDING", bucket: "pending", running: false, link: null }],
+          checks: ciRollupChecks("PENDING", [
+            { name: "CI", state: "PENDING", bucket: "pending", running: false, link: null },
+          ]),
           description: createDescriptionObservationV1(pullRequest),
           mergeabilityObservedAt: new Date().toISOString(),
         };

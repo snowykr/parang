@@ -15,6 +15,7 @@ import {
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { type PublicationDependencies, publishReview } from "../src/workers/publication.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
@@ -36,6 +37,13 @@ const publicationIdentity = (repositoryId: string) => ({
 });
 
 function sealedObservation(repositories: Repositories, status: "PENDING" | "PASSED", sourceUrl?: string) {
+  const repository = repositories.getRepository("repo-1")!;
+  const proof =
+    status === "PENDING"
+      ? ciProof("PENDING", "NO_EVIDENCE")
+      : repository.requirePassedCi === false
+        ? {}
+        : ciProof("SUCCESS", "SATISFIED");
   repositories.upsertReviewRequest({
     requestAuthority: "assignment",
     repositoryId: "repo-1",
@@ -74,6 +82,9 @@ function sealedObservation(repositories: Repositories, status: "PENDING" | "PASS
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
     intentProjection: description.projection,
+    ...proof,
+    displayCiObservedAt: new Date().toISOString(),
+    displayCiLifetimeMs: 60_000,
     ...(sourceUrl === undefined ? {} : { sourceUrl }),
   };
 }
@@ -416,6 +427,7 @@ test("CI polling persists PENDING before scheduling exactly one PASSED current-h
         name: "widget",
         defaultBranch: "main",
         enabled: true,
+        requirePassedCi: true,
       },
     ]);
 
@@ -442,6 +454,7 @@ test("an unposted owner-confirmation verdict fails its durable job for explicit 
         name: "widget",
         defaultBranch: "main",
         enabled: true,
+        requirePassedCi: true,
       },
     ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
@@ -476,6 +489,7 @@ test("untyped review failures are terminal because lane retry is tree-local", as
         name: "widget",
         defaultBranch: "main",
         enabled: true,
+        requirePassedCi: true,
       },
     ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
@@ -592,6 +606,7 @@ test("aborted review generation becomes terminally cancelled without retry", asy
         name: "widget",
         defaultBranch: "main",
         enabled: true,
+        requirePassedCi: true,
       },
     ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
@@ -670,6 +685,8 @@ test.each([true, false])("CI approval waiting does not change admission when CI 
           requirePassedCi,
         },
       ]);
+      const headRead = repositories.captureDashboardHeadRead("repo-1", 7);
+      expect(repositories.commitDashboardHeadRead("repo-1", 7, headRead, headSha)).toBeTrue();
       const pending = processCiObservation(repositories, {
         ...sealedObservation(repositories, "PENDING"),
         ...(ciApprovalWaiting ? { ciApprovalWaiting: true as const } : {}),
@@ -679,7 +696,12 @@ test.each([true, false])("CI approval waiting does not change admission when CI 
           "SELECT ci_approval_waiting FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
         )
         .get();
-      expect(stored).toEqual({ ci_approval_waiting: ciApprovalWaiting ? 1 : 0 });
+      if (requirePassedCi) expect(stored).toEqual({ ci_approval_waiting: ciApprovalWaiting ? 1 : 0 });
+      else {
+        // Optional automatic reviews admit on PR authority, not a synthetic CI row.
+        expect(stored).toBeNull();
+        expect(pending?.state).toBe("QUEUED");
+      }
       const pendingCards = repositories.dashboardStatus().cards ?? [];
       const passed = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job;
       markLocalReady(repositories);
@@ -697,7 +719,7 @@ test.each([true, false])("CI approval waiting does not change admission when CI 
   expect(approvalWaiting).toEqual({
     ...plain!,
     pendingCards: plain!.pendingCards.map((card) =>
-      card.tag === "REVIEW REQUESTED" ? { ...card, tag: "CI APPROVAL WAITING" } : card,
+      card.tag === "REVIEW REQUESTED" ? { ...card, lane: "Inactive", tag: "CI APPROVAL WAITING" } : card,
     ),
   });
   expect(plain!.passed?.state).toBe("QUEUED");
@@ -705,7 +727,7 @@ test.each([true, false])("CI approval waiting does not change admission when CI 
   if (requirePassedCi) {
     expect(plain!.pending).toBeNull();
     expect(approvalWaiting!.pendingCards).toEqual([
-      { kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "CI APPROVAL WAITING" },
+      { kind: "REQUESTED_AWAITING_CI", lane: "Inactive", tag: "CI APPROVAL WAITING" },
     ]);
   }
 });
@@ -722,6 +744,7 @@ test("a CI snapshot persisted without admission keeps the approval flag", () => 
         name: "widget",
         defaultBranch: "main",
         enabled: true,
+        requirePassedCi: true,
       },
     ]);
     const flag = () =>
@@ -757,6 +780,7 @@ test("CI observations retain the exact-head source artifact before scheduling", 
         name: "widget",
         defaultBranch: "main",
         enabled: true,
+        requirePassedCi: true,
       },
     ]);
     const sourceUrl = "https://ci.example.test/runs/42";

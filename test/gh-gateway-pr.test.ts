@@ -2,18 +2,45 @@ import { expect, spyOn, test } from "bun:test";
 import { canonicalGitHubHost, createGhGateway } from "../src/github-user/gh-gateway.js";
 import {
   type CoherentPullRequestObservation,
+  collectPullRequestRollup,
   getCoherentPullRequestObservation,
   getPullRequest,
   getPullRequestGraphQlChecks,
   getPullRequestRestChecks,
   listOpenPullRequests,
 } from "../src/github-user/gh-gateway-pr.js";
-import { MAX_PR_BODY_BYTES } from "../src/github-user/pr-intent.js";
+import {
+  CoherentPullRequestObservationError,
+  coherentPullRequestDiagnosticOf,
+  MAX_PR_BODY_BYTES,
+} from "../src/github-user/pr-intent.js";
 import type { CommandResult } from "../src/github-user/types.js";
-import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../src/runtime/production-command.js";
+import { ciAuthorizationFingerprint, evaluateCi } from "../src/runtime/production-command.js";
+import type { CiRollupState } from "../src/storage/repository-types.js";
 
 const HEAD_SHA = "a".repeat(40);
 const BASE_SHA = "b".repeat(40);
+
+type TestCiPolicy = Readonly<{ requiredCiChecks?: readonly string[] }>;
+type TestChecks = Parameters<typeof evaluateCi>[3];
+
+function withRollupState<T extends TestChecks>(checks: T, rollupState: CiRollupState): T {
+  Object.defineProperty(checks, "rollupState", {
+    value: rollupState,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  return checks;
+}
+
+function ciStatus(policy: TestCiPolicy, checks: TestChecks) {
+  return evaluateCi(policy, HEAD_SHA, BASE_SHA, checks).status;
+}
+
+function ciProofPassed(policy: TestCiPolicy, checks: TestChecks): boolean {
+  return ciStatus(policy, checks) === "PASSED";
+}
 
 function pullRequestResponse(): string {
   return JSON.stringify({
@@ -56,6 +83,7 @@ test.each([
         return originalIterator();
       },
     });
+    withRollupState(checks, "FAILURE");
     const observation = await getCoherentPullRequestObservation(
       async (args) => {
         expect(args).toEqual([
@@ -95,6 +123,8 @@ test.each([
     expect(observation.mergeabilityObservedAt).toBe(new Date(finalReadTime).toISOString());
     expect(observation.mergeabilityObservedAt).not.toBe(new Date(bufferedTime).toISOString());
     expect(observation.checks).toEqual(checks);
+    expect(observation.checks.rollupState).toBe("FAILURE");
+    expect(Object.keys(observation.checks)).toEqual(observation.checks.map((_check, index) => String(index)));
     expect(observation.checks[0]).toBe(checks[0]);
     expect(observation.checks[1]).toBe(checks[1]);
     expect(observation.pullRequest.title).toBe("PR");
@@ -149,18 +179,160 @@ test.each([
   expect(checkReads).toBe(1);
 });
 
+const DIAGNOSTIC_SHA_PREFIX_LENGTH = 12;
+const SECRET_PR_TITLE = "SECRET_PR_TITLE_MARKER";
+const SECRET_PR_BODY = "SECRET_PR_BODY_MARKER";
+const coherentDiagnosticKeys = new Set([
+  "pullRequestNumber",
+  "phase",
+  "reason",
+  "expectedHeadPrefix",
+  "observedHeadPrefix",
+  "correlationKey",
+]);
+
+function coherentDiagnostic(error: unknown): Record<string, unknown> {
+  expect(error).toBeInstanceOf(CoherentPullRequestObservationError);
+  const diagnostic = (error as { diagnostic?: unknown }).diagnostic;
+  expect(diagnostic).toBeDefined();
+  expect(typeof diagnostic).toBe("object");
+  const record = diagnostic as Record<string, unknown>;
+  for (const key of Object.keys(record)) expect(coherentDiagnosticKeys.has(key)).toBeTrue();
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value === "string") expect(value.length).toBeLessThanOrEqual(128);
+  }
+  if (record.correlationKey !== undefined) expect(record.correlationKey).toMatch(/^[A-Za-z0-9:._-]{1,64}$/);
+  const serialized = JSON.stringify(record);
+  expect(serialized).not.toContain(SECRET_PR_TITLE);
+  expect(serialized).not.toContain(SECRET_PR_BODY);
+  expect(serialized).not.toContain(HEAD_SHA);
+  expect(serialized).not.toContain(BASE_SHA);
+  return record;
+}
+
+test("coherent PR observation reports bounded before-read head mismatch diagnostics", async () => {
+  const observed = "c".repeat(40);
+  let reads = 0;
+  let checks = 0;
+  const error = await getCoherentPullRequestObservation(
+    async () => {
+      reads += 1;
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ...JSON.parse(pullRequestResponse()),
+          headRefOid: observed,
+          title: SECRET_PR_TITLE,
+          body: SECRET_PR_BODY,
+        }),
+        stderr: "",
+      };
+    },
+    { owner: "acme", repo: "widget", number: 42 },
+    HEAD_SHA,
+    async () => {
+      checks += 1;
+      return [];
+    },
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught,
+  );
+  expect(error).toMatchObject({ kind: "expected_head_mismatch", diagnosticCode: "expected_head_mismatch" });
+  expect(coherentDiagnostic(error)).toMatchObject({
+    pullRequestNumber: 42,
+    phase: "initial_head",
+    reason: "expected_head_mismatch",
+    expectedHeadPrefix: HEAD_SHA.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+    observedHeadPrefix: observed.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+  });
+  expect(reads).toBe(1);
+  expect(checks).toBe(0);
+});
+
+test("coherent PR gateway reports reread-phase head drift diagnostics", async () => {
+  const observed = "c".repeat(40);
+  let reads = 0;
+  let checks = 0;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async ({ args }) => {
+    expect(args.slice(0, 2)).toEqual(["pr", "view"]);
+    reads += 1;
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        ...JSON.parse(pullRequestResponse()),
+        headRefOid: reads === 1 ? HEAD_SHA : observed,
+        title: SECRET_PR_TITLE,
+        body: SECRET_PR_BODY,
+      }),
+      stderr: "",
+    };
+  });
+  const caught = await gateway.getCoherentPullRequestObservation!(
+    { owner: "acme", repo: "widget", number: 42 },
+    HEAD_SHA,
+    async () => {
+      checks += 1;
+      return [];
+    },
+  ).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(caught).toMatchObject({ kind: "head_drift", diagnosticCode: "head_drift" });
+  expect(coherentDiagnostic(caught)).toMatchObject({
+    pullRequestNumber: 42,
+    phase: "reread",
+    reason: "head_drift",
+    expectedHeadPrefix: HEAD_SHA.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+    observedHeadPrefix: observed.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+  });
+  expect(reads).toBe(2);
+  expect(checks).toBe(1);
+});
+
+test("coherent PR observation omits an unvalidated observed SHA prefix", async () => {
+  const error = await getCoherentPullRequestObservation(
+    async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ ...JSON.parse(pullRequestResponse()), headRefOid: "not-a-sha" }),
+      stderr: "",
+    }),
+    { owner: "acme", repo: "widget", number: 42 },
+    HEAD_SHA,
+    async () => [],
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught,
+  );
+  expect(error).toMatchObject({ kind: "expected_head_mismatch", diagnosticCode: "expected_head_mismatch" });
+  const diagnostic = coherentDiagnostic(error);
+  expect(diagnostic).toMatchObject({
+    pullRequestNumber: 42,
+    phase: "initial_head",
+    reason: "expected_head_mismatch",
+    expectedHeadPrefix: HEAD_SHA.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+  });
+  expect(Object.hasOwn(diagnostic, "observedHeadPrefix")).toBeFalse();
+});
+
 test("a coherent CI-only seam without mergeability timestamp remains valid CI without display freshness", async () => {
   const complete = await getCoherentPullRequestObservation(
     async () => ({ exitCode: 0, stdout: pullRequestResponse(), stderr: "" }),
     { owner: "acme", repo: "widget", number: 42 },
     HEAD_SHA,
-    async () => [{ name: "CI", state: "SUCCESS", bucket: "pass", link: null, workflow: "CI", running: false }],
+    async () =>
+      withRollupState(
+        [{ name: "CI", state: "SUCCESS", bucket: "pass", link: null, workflow: "CI", running: false }],
+        "SUCCESS",
+      ),
   );
   const ciOnly: CoherentPullRequestObservation = {
     pullRequest: complete.pullRequest,
     checks: complete.checks,
     description: complete.description,
   };
+  expect(complete.checks.rollupState).toBe("SUCCESS");
   expect(Object.hasOwn(ciOnly, "mergeabilityObservedAt")).toBeFalse();
   expect(ciStatus({ requiredCiChecks: ["CI"] }, ciOnly.checks)).toBe("PASSED");
   expect(ciProofPassed({ requiredCiChecks: ["CI"] }, ciOnly.checks)).toBeTrue();
@@ -479,11 +651,38 @@ function legacyStatus(context: string, state = "SUCCESS") {
   return { __typename: "StatusContext", context, state, targetUrl: null };
 }
 
+function inferredRollupState(nodes: readonly unknown[] | null): "SUCCESS" | "FAILURE" | "PENDING" {
+  if (nodes === null || nodes.length === 0) return "PENDING";
+  let failed = false;
+  let pending = false;
+  for (const node of nodes) {
+    if (node === null || typeof node !== "object") continue;
+    const value = node as Record<string, unknown>;
+    if (value.__typename === "CheckRun") {
+      const status = typeof value.status === "string" ? value.status.toUpperCase() : "";
+      const conclusion = typeof value.conclusion === "string" ? value.conclusion.toUpperCase() : "";
+      if (status !== "COMPLETED") pending = true;
+      else if (
+        ["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "CANCELLED", "STALE"].includes(conclusion)
+      )
+        failed = true;
+    } else if (value.__typename === "StatusContext") {
+      const state = typeof value.state === "string" ? value.state.toUpperCase() : "";
+      if (["FAILURE", "ERROR"].includes(state)) failed = true;
+      else if (["PENDING", "EXPECTED"].includes(state)) pending = true;
+    }
+  }
+  if (failed) return "FAILURE";
+  if (pending) return "PENDING";
+  return "SUCCESS";
+}
+
 function rollup(
   nodes: readonly unknown[] | null,
   hasNextPage = false,
   endCursor: string | null = null,
   overrides: Readonly<Record<string, unknown>> = {},
+  state: unknown = inferredRollupState(nodes),
 ) {
   return {
     data: {
@@ -498,7 +697,7 @@ function rollup(
                   id: "commit-id",
                   oid: HEAD_SHA,
                   statusCheckRollup:
-                    nodes === null ? null : { contexts: { nodes, pageInfo: { hasNextPage, endCursor } } },
+                    nodes === null ? null : { state, contexts: { nodes, pageInfo: { hasNextPage, endCursor } } },
                 },
               },
             ],
@@ -510,12 +709,17 @@ function rollup(
   };
 }
 
-function rollupPage(nodes: readonly unknown[], hasNextPage = false, endCursor: string | null = null) {
+function rollupPage(
+  nodes: readonly unknown[],
+  hasNextPage = false,
+  endCursor: string | null = null,
+  state: unknown = inferredRollupState(nodes),
+) {
   return {
     data: {
       node: {
         oid: HEAD_SHA,
-        statusCheckRollup: { contexts: { nodes, pageInfo: { hasNextPage, endCursor } } },
+        statusCheckRollup: { state, contexts: { nodes, pageInfo: { hasNextPage, endCursor } } },
       },
     },
   };
@@ -654,7 +858,11 @@ test("both modes retain independent same-name jobs in the same App and workflow 
             fixtureRunner(nodes, (args) => {
               if (args[1] === "graphql" && paginated) {
                 pages += 1;
-                return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+                return result(
+                  pages === 1
+                    ? rollup([nodes[0]], true, "cursor", {}, "FAILURE")
+                    : rollupPage([nodes[1]], false, null, "FAILURE"),
+                );
               }
               return args[1] === "repos/acme/widget/check-runs/101" ? result(failedDetail(101)) : undefined;
             }),
@@ -672,7 +880,10 @@ test("both modes retain independent same-name jobs in the same App and workflow 
                 policy,
                 HEAD_SHA,
                 BASE_SHA,
-                checks.filter((check) => check.bucket !== "fail"),
+                withRollupState(
+                  checks.filter((check) => check.bucket !== "fail"),
+                  "FAILURE",
+                ),
               ),
             );
           }
@@ -709,7 +920,11 @@ test("both modes retain same-named checks from distinct Apps regardless of respo
           fixtureRunner(nodes, (args) => {
             if (args[1] === "graphql" && paginated) {
               pages += 1;
-              return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+              return result(
+                pages === 1
+                  ? rollup([nodes[0]], true, "cursor", {}, "FAILURE")
+                  : rollupPage([nodes[1]], false, null, "FAILURE"),
+              );
             }
             if (args[1] === "repos/acme/widget/check-runs/101") {
               details.push(args[1]);
@@ -760,7 +975,11 @@ test("both modes retain checks with colliding workflow display names across resp
           fixtureRunner(nodes, (args) => {
             if (args[1] === "graphql" && paginated) {
               pages += 1;
-              return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+              return result(
+                pages === 1
+                  ? rollup([nodes[0]], true, "cursor", {}, "FAILURE")
+                  : rollupPage([nodes[1]], false, null, "FAILURE"),
+              );
             }
             return args[1] === "repos/acme/widget/check-runs/101" ? result(failedDetail(101)) : undefined;
           }),
@@ -827,7 +1046,11 @@ test("both modes retain ambiguous null-start terminal checks beside dated succes
               fixtureRunner(nodes, (args) => {
                 if (args[1] === "graphql" && paginated) {
                   pages += 1;
-                  return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+                  return result(
+                    pages === 1
+                      ? rollup([nodes[0]], true, "cursor", {}, "FAILURE")
+                      : rollupPage([nodes[1]], false, null, "FAILURE"),
+                  );
                 }
                 return args[1] === "repos/acme/widget/check-runs/101" ? result(failedDetail(101)) : undefined;
               }),
@@ -837,7 +1060,7 @@ test("both modes retain ambiguous null-start terminal checks beside dated succes
             expect(checks).toHaveLength(2);
             expect(checks.map((check) => check.state).sort()).toEqual([conclusion, "SUCCESS"].sort());
             for (const policy of [{ requiredCiChecks: ["build"] }, { requiredCiChecks: [] }]) {
-              expect(ciStatus(policy, checks)).toBe(conclusion === "FAILURE" ? "FAILED" : "PENDING");
+              expect(ciStatus(policy, checks)).toBe("FAILED");
               expect(ciProofPassed(policy, checks)).toBeFalse();
             }
           }
@@ -941,7 +1164,11 @@ test("both modes retain all same-name checks when either diagnostic database ID 
               fixtureRunner(nodes, (args) => {
                 if (args[1] === "graphql" && paginated) {
                   pages += 1;
-                  return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+                  return result(
+                    pages === 1
+                      ? rollup([nodes[0]], true, "cursor", {}, "FAILURE")
+                      : rollupPage([nodes[1]], false, null, "FAILURE"),
+                  );
                 }
                 if (args[1] === "repos/acme/widget/check-runs/101") {
                   details.push(args[1]);
@@ -1040,7 +1267,11 @@ test("both modes retain legacy duplicate failure evidence in either order and ac
             calls.push([...args]);
             if (args[1] === "graphql" && paginated) {
               pages += 1;
-              return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+              return result(
+                pages === 1
+                  ? rollup([nodes[0]], true, "cursor", {}, "FAILURE")
+                  : rollupPage([nodes[1]], false, null, "FAILURE"),
+              );
             }
             return undefined;
           }),
@@ -1180,7 +1411,11 @@ test("both modes reject disappearing or changed commits during rollup pagination
           fixtureRunner([], (args) => {
             if (args[1] === "graphql") {
               pages += 1;
-              return result(pages === 1 ? rollup([], true, "cursor") : rollupPage([legacyStatus("CI")]));
+              return result(
+                pages === 1
+                  ? rollup([], true, "cursor", {}, "SUCCESS")
+                  : rollupPage([legacyStatus("CI")], false, null, "SUCCESS"),
+              );
             }
             if (args[0] === "pr") {
               expect(pages).toBe(2);
@@ -1566,7 +1801,19 @@ test("gateway routine checks propagate expectedHeadSha and reject a stale reques
     calls.push([...args]);
     return result(rollup([checkRun(1, "CI", { conclusion: "FAILURE" })]));
   });
-  await expect(gateway.getPullRequestChecks(PR, "c".repeat(40))).rejects.toThrow("requested exact SHA");
+  const caught = await gateway.getPullRequestChecks(PR, "c".repeat(40)).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(caught).toBeInstanceOf(Error);
+  expect((caught as Error).message).toContain("requested exact SHA");
+  expect(coherentPullRequestDiagnosticOf(caught)).toMatchObject({
+    pullRequestNumber: 42,
+    phase: "reread",
+    reason: "head_drift",
+    expectedHeadPrefix: "c".repeat(12),
+    observedHeadPrefix: HEAD_SHA.slice(0, 12),
+  });
   expect(calls).toHaveLength(1);
 });
 
@@ -1625,7 +1872,12 @@ test("both modes flag workflows awaiting approval from the same bounded rollup q
       // Display-only: CI status and authorization evidence are unchanged.
       expect(ciStatus({ requiredCiChecks: [] }, checks)).toBe("PENDING");
       expect(ciAuthorizationFingerprint({ requiredCiChecks: [] }, HEAD_SHA, BASE_SHA, checks)).toBe(
-        ciAuthorizationFingerprint({ requiredCiChecks: [] }, HEAD_SHA, BASE_SHA, []),
+        ciAuthorizationFingerprint(
+          { requiredCiChecks: [] },
+          HEAD_SHA,
+          BASE_SHA,
+          withRollupState([], nodes === null ? null : "PENDING"),
+        ),
       );
       expect(calls.map((args) => args.slice(0, 2))).toEqual([
         ["api", "graphql"],
@@ -1740,7 +1992,7 @@ test("both modes find the 51st suite with null, empty or all-pending contexts wi
 test("both modes finish required context paging before deciding whether to fetch more suites", async () => {
   for (const observe of checkObservers) {
     for (const state of ["PENDING", "SUCCESS", null]) {
-      const first = rollup([legacyStatus("external", "PENDING")], true, "context-next");
+      const first = rollup([legacyStatus("external", "PENDING")], true, "context-next", {}, "PENDING");
       Object.assign(first.data.repository.pullRequest.commits.nodes[0]!.commit, {
         checkSuites: suitePage([queuedSuite], true, "suite-next"),
       });
@@ -1752,7 +2004,7 @@ test("both modes finish required context paging before deciding whether to fetch
           cursors.push(cursor);
           if (cursor === undefined) return result(first);
           if (cursor === "after=suite-next") return result(suiteContinuation(suitePage([heldSuite])));
-          return result(rollupPage([state === null ? null : legacyStatus("second", state)]));
+          return result(rollupPage([state === null ? null : legacyStatus("second", state)], false, null, "PENDING"));
         }),
         PR,
         HEAD_SHA,
@@ -1878,6 +2130,8 @@ test("coherent PR observation carries approval waiting only when the check obser
   );
   expect(flagged.ciApprovalWaiting).toBeTrue();
   expect(flagged.checks).toEqual([]);
+  expect(flagged.checks.ciApprovalWaiting).toBeTrue();
+  expect(Object.keys(flagged.checks)).toEqual([]);
   const plain = await getCoherentPullRequestObservation(run, PR, HEAD_SHA, async () => []);
   expect(plain).not.toHaveProperty("ciApprovalWaiting");
 });
@@ -1897,6 +2151,30 @@ test("both modes reject GraphQL validation errors without REST fallback or passi
     ).rejects.toThrow("GraphQL query returned errors");
     expect(calls.map((args) => args.slice(0, 2))).toEqual([["api", "graphql"]]);
   }
+});
+
+test.each([
+  ["first page", 42, "PENDING", 1],
+  ["later page", "PENDING", { value: "PENDING" }, 2],
+  ["non-string first page", true, ["PENDING"], 1],
+] as const)("#402 inspection rejects malformed rollup state strictly on the %s", async (_label, firstState, nextState, expectedCalls) => {
+  const calls: string[][] = [];
+  await expect(
+    collectPullRequestRollup(
+      async (args) => {
+        calls.push([...args]);
+        if (args.some((arg) => arg.startsWith("after="))) {
+          return result(rollupPage([checkRun(2, "build")], false, null, nextState));
+        }
+        return result(rollup([checkRun(1, "CI")], true, "next", {}, firstState));
+      },
+      PR,
+      HEAD_SHA,
+    ),
+  ).rejects.toThrow("gh GraphQL status-check rollup state must be a string");
+  expect(calls.map((args) => args.slice(0, 2))).toEqual(
+    Array.from({ length: expectedCalls }, () => ["api", "graphql"]),
+  );
 });
 
 test("both modes reject malformed selection inputs and partial GraphQL responses without REST fallback", async () => {
@@ -1931,6 +2209,231 @@ test("both modes reject malformed selection inputs and partial GraphQL responses
         ),
       ).rejects.toThrow();
       expect(calls).toBe(1);
+    }
+  }
+});
+
+function statefulRollup(
+  state: unknown,
+  nodes: readonly unknown[] | null,
+  hasNextPage = false,
+  endCursor: string | null = null,
+  overrides: Readonly<Record<string, unknown>> = {},
+) {
+  const response = rollup(nodes, hasNextPage, endCursor, overrides);
+  const rollupNode = response.data.repository.pullRequest.commits.nodes[0]!.commit.statusCheckRollup;
+  if (rollupNode !== null) rollupNode.state = state;
+  return response;
+}
+
+function statefulRollupPage(
+  state: unknown,
+  nodes: readonly unknown[],
+  hasNextPage = false,
+  endCursor: string | null = null,
+  oid = HEAD_SHA,
+) {
+  const response = rollupPage(nodes, hasNextPage, endCursor) as {
+    data: { node: { oid: string; statusCheckRollup: Record<string, unknown> } };
+  };
+  response.data.node.oid = oid;
+  response.data.node.statusCheckRollup.state = state;
+  return response;
+}
+
+function withoutRollupState(response: unknown) {
+  const rollupNode = (
+    response as {
+      data: {
+        repository: {
+          pullRequest: {
+            commits: { nodes: [{ commit: { statusCheckRollup: Record<string, unknown> } }] };
+          };
+        };
+      };
+    }
+  ).data.repository.pullRequest.commits.nodes[0]!.commit.statusCheckRollup;
+  delete rollupNode.state;
+  return response;
+}
+
+function statefulRollupRunner(respond: (args: readonly string[]) => unknown) {
+  return async (args: readonly string[]): Promise<CommandResult> => {
+    if (args[0] === "api" && args[1] === "graphql") {
+      const response = respond(args);
+      if (response === undefined) throw new Error(`unexpected pagination request: ${args.join(" ")}`);
+      return result(response);
+    }
+    if (args[0] === "api" && args[1]?.match(/^repos\/acme\/widget\/check-runs\/(\d+)$/)) {
+      const id = Number(args[1].split("/").at(-1));
+      return result(failedDetail(id));
+    }
+    if (args[0] === "pr" && args[1] === "view") return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
+    throw new Error(`unexpected command: ${args.join(" ")}`);
+  };
+}
+
+test("both modes expose #729 rollup FAILURE with seven successes and a cancelled same-name check", async () => {
+  const contexts = [
+    checkRun(101, "darwin-arm64", { conclusion: "CANCELLED", completedAt: "2026-12-17T05:10:08Z" }),
+    checkRun(102, "darwin-arm64", { conclusion: "SUCCESS", completedAt: "2026-12-17T05:36:49Z" }),
+    ...Array.from({ length: 6 }, (_, index) => checkRun(103 + index, `check-${index + 1}`)),
+  ];
+  for (const observe of checkObservers) {
+    const queries: string[] = [];
+    const checks = await observe(
+      statefulRollupRunner((args) => {
+        queries.push(args.find((arg) => arg.startsWith("query=")) ?? "");
+        return statefulRollup("FAILURE", contexts);
+      }),
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks.rollupState).toBe("FAILURE");
+    expect(Object.keys(checks)).toEqual(checks.map((_check, index) => String(index)));
+    expect([...checks].filter((check) => check.bucket === "pass")).toHaveLength(7);
+    expect([...checks].filter((check) => check.state === "CANCELLED")).toEqual([
+      expect.objectContaining({ name: "darwin-arm64", bucket: "cancel", running: false }),
+    ]);
+    expect([...checks]).toHaveLength(8);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain("state");
+  }
+});
+
+test.each([
+  "SUCCESS",
+  "FAILURE",
+  "ERROR",
+  "PENDING",
+  "EXPECTED",
+] as const)("both modes expose GitHub rollup state %s", async (state) => {
+  for (const observe of checkObservers) {
+    const checks = await observe(
+      statefulRollupRunner(() => statefulRollup(state, [checkRun(1, "CI")])),
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks.rollupState).toBe(state);
+  }
+});
+
+test("both modes treat only an absent rollup object as unobserved and reject explicit null state", async () => {
+  for (const observe of checkObservers) {
+    await expect(
+      observe(
+        statefulRollupRunner(() => statefulRollup(null, [checkRun(1, "CI")])),
+        PR,
+        HEAD_SHA,
+      ),
+    ).rejects.toThrow();
+    const absentRollup = await observe(fixtureRunner(null), PR, HEAD_SHA);
+    expect(absentRollup.rollupState).toBeNull();
+    expect(absentRollup).toEqual([]);
+    expect(Object.keys(absentRollup)).toEqual([]);
+  }
+});
+
+test.each([
+  ["missing", (response: unknown) => withoutRollupState(response)],
+  ["unknown", (_response: unknown) => statefulRollup("CANCELLED", [checkRun(1, "CI")])],
+  ["non-string", (_response: unknown) => statefulRollup(42, [checkRun(1, "CI")])],
+  ["empty", (_response: unknown) => statefulRollup("", [checkRun(1, "CI")])],
+] as const)("both modes reject %s rollup state without REST fallback", async (_label, makeResponse) => {
+  for (const observe of checkObservers) {
+    let calls = 0;
+    await expect(
+      observe(
+        async (args) => {
+          calls += 1;
+          expect(args.slice(0, 2)).toEqual(["api", "graphql"]);
+          return result(makeResponse(statefulRollup("SUCCESS", [checkRun(1, "CI")])));
+        },
+        PR,
+        HEAD_SHA,
+      ),
+    ).rejects.toThrow();
+    expect(calls).toBe(1);
+  }
+});
+
+test("both modes expose FAILURE with unfinished paginated contexts and retain running evidence", async () => {
+  const firstPage = [
+    ...Array.from({ length: 98 }, (_, index) => checkRun(index + 1, `ok-${index + 1}`)),
+    checkRun(201, "gate-a", { conclusion: "FAILURE" }),
+    checkRun(202, "gate-b", { conclusion: "FAILURE" }),
+  ];
+  const secondPage = [
+    ...Array.from({ length: 28 }, (_, index) => checkRun(300 + index, `later-${index + 1}`)),
+    checkRun(401, "queued-gate", { status: "QUEUED", conclusion: null, completedAt: null }),
+    checkRun(402, "waiting-gate", { status: "WAITING", conclusion: null, completedAt: null }),
+    checkRun(403, "running-gate", { status: "IN_PROGRESS", conclusion: null, completedAt: null }),
+  ];
+  for (const observe of checkObservers) {
+    const detailReads: number[] = [];
+    let pages = 0;
+    const runner = statefulRollupRunner((args) => {
+      pages += 1;
+      if (!args.some((arg) => arg.startsWith("after="))) {
+        return statefulRollup("FAILURE", firstPage, true, "cursor-1");
+      }
+      expect(args).toContain("after=cursor-1");
+      return statefulRollupPage("FAILURE", secondPage);
+    });
+    const checks = await observe(
+      async (args) => {
+        if (args[0] === "api" && args[1]?.match(/^repos\/acme\/widget\/check-runs\/(\d+)$/)) {
+          detailReads.push(Number(args[1].split("/").at(-1)));
+        }
+        return runner(args);
+      },
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks.rollupState).toBe("FAILURE");
+    expect([...checks]).toHaveLength(131);
+    expect([...checks].filter((check) => check.bucket === "fail").map((check) => check.name)).toEqual([
+      "gate-a",
+      "gate-b",
+    ]);
+    expect([...checks].filter((check) => check.running === true).map((check) => [check.name, check.state])).toEqual([
+      ["queued-gate", "QUEUED"],
+      ["waiting-gate", "WAITING"],
+      ["running-gate", "IN_PROGRESS"],
+    ]);
+    expect(detailReads).toEqual(observe === getPullRequestRestChecks ? [201, 202] : []);
+    expect(pages).toBe(2);
+  }
+});
+
+test("both modes reject rollup state drift and missing or invalid continuation state", async () => {
+  for (const observe of checkObservers) {
+    for (const nextPage of [
+      statefulRollupPage("SUCCESS", [legacyStatus("CI")]),
+      statefulRollupPage("PENDING", [legacyStatus("CI")]),
+      statefulRollupPage(null, [legacyStatus("CI")]),
+      statefulRollupPage("CANCELLED", [legacyStatus("CI")]),
+      statefulRollupPage(42, [legacyStatus("CI")]),
+      (() => {
+        const response = statefulRollupPage("FAILURE", [legacyStatus("CI")]);
+        delete response.data.node.statusCheckRollup.state;
+        return response;
+      })(),
+    ]) {
+      let pages = 0;
+      await expect(
+        observe(
+          statefulRollupRunner(() => {
+            pages += 1;
+            return pages === 1
+              ? statefulRollup("FAILURE", [checkRun(1, "CI", { conclusion: "FAILURE" })], true, "cursor")
+              : nextPage;
+          }),
+          PR,
+          HEAD_SHA,
+        ),
+      ).rejects.toThrow();
+      expect(pages).toBe(2);
     }
   }
 });

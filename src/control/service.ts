@@ -16,10 +16,15 @@ import {
 } from "../storage/repository-types.js";
 import { executeEnvironmentOperation, isEnvironmentOperation } from "./environments.js";
 import {
+  type CiInspection,
+  type CiInspectionRequest,
+  type CiInspector,
   ControlError,
+  type ControlObservedHead,
   type ControlOperation,
   type ControlReviewFilter,
   type ControlReviewReader,
+  type ControlReviewRequestVisibility,
   type ControlService,
   parseReviewDismissal,
   type RepositoryPolicyPatch,
@@ -137,6 +142,89 @@ function safeControlStatus(status: DashboardStatus): DashboardStatus {
   };
 }
 
+const ciQueuedCheckReason = "queued_check_in_successful_actions_attempt" as const;
+const ciQueuedCheckMessage =
+  "GitHub still reports a queued check for a completed workflow. Required CI is still pending.";
+
+function unknownCiInspection(observedAt = new Date().toISOString()): CiInspection {
+  return {
+    status: "unknown",
+    reason: null,
+    check: null,
+    workflowRunLink: null,
+    observedAt,
+    message: null,
+  };
+}
+
+function boundedInspectionLink(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 2_048 &&
+    value.trim() === value &&
+    /^https:\/\/[^\s]+$/.test(value)
+  );
+}
+
+function boundedCiInspection(value: unknown, fallbackObservedAt: string): CiInspection {
+  if (!isRecord(value)) return unknownCiInspection(fallbackObservedAt);
+  const observedAtValue = value.observedAt;
+  const observedAt = validText(observedAtValue, 64) ? observedAtValue : fallbackObservedAt;
+  if (value.status !== "confirmed" || value.reason !== ciQueuedCheckReason) return unknownCiInspection(observedAt);
+  const check = value.check;
+  if (!isRecord(check)) return unknownCiInspection(observedAt);
+  const name = check.name;
+  if (!validText(name, 255) || /[\u0000-\u001f\u007f]/.test(name)) return unknownCiInspection(observedAt);
+  let link: string | null;
+  if (check.link === null) link = null;
+  else if (boundedInspectionLink(check.link)) link = check.link;
+  else return unknownCiInspection(observedAt);
+  let workflowRunLink: string | null;
+  if (value.workflowRunLink === null) workflowRunLink = null;
+  else if (boundedInspectionLink(value.workflowRunLink)) workflowRunLink = value.workflowRunLink;
+  else return unknownCiInspection(observedAt);
+  return {
+    status: "confirmed",
+    reason: ciQueuedCheckReason,
+    check: { name, link },
+    workflowRunLink,
+    observedAt,
+    message: ciQueuedCheckMessage,
+  };
+}
+
+function sameObservedHeadGeneration(left: ControlObservedHead, right: ControlObservedHead | null): boolean {
+  if (left.sha === null || right === null || right.sha === null) return false;
+  return (
+    left.observedAt === right.observedAt &&
+    left.source === right.source &&
+    left.sha.toLowerCase() === right.sha.toLowerCase()
+  );
+}
+
+function sameRequestVisibility(
+  left: ControlReviewRequestVisibility | null,
+  right: ControlReviewRequestVisibility | null,
+): boolean {
+  if (left === null || right === null) return left === right;
+  return (
+    left.active === right.active &&
+    left.headSha.toLowerCase() === right.headSha.toLowerCase() &&
+    left.generation === right.generation
+  );
+}
+
+function requestVisibilityMatchesObservation(
+  visibility: ControlReviewRequestVisibility | null,
+  observedHead: ControlObservedHead,
+): boolean {
+  // Absent review_requests row is genuinely requestless manual work, not a cleared request.
+  if (visibility === null) return true;
+  if (!visibility.active || observedHead.sha === null) return false;
+  return visibility.headSha.toLowerCase() === observedHead.sha.toLowerCase();
+}
+
 function inputRecord(input: unknown): Readonly<Record<string, unknown>> {
   if (!isRecord(input)) usage("Input must be an object");
   return input;
@@ -146,6 +234,7 @@ async function executeOperation(
   controls: DashboardControl,
   lifecycle: RepositoryCliApi,
   reviews: ControlReviewReader,
+  inspectCi: CiInspector | undefined,
   operation: ControlOperation,
   rawInput: Readonly<Record<string, unknown>>,
 ): Promise<unknown> {
@@ -157,8 +246,12 @@ async function executeOperation(
       return safeControlStatus(controls.status());
     }
     case "review.status": {
-      if (!exactKeys(input, ["url", "limit", "offset"], ["url"]) || !validText(input.url, 2_048))
-        usage("url and optional history limit/offset are required");
+      if (!exactKeys(input, ["url", "limit", "offset", "inspectCi"], ["url"]) || !validText(input.url, 2_048))
+        usage("url and optional history limit/offset/inspectCi are required");
+      if (Object.hasOwn(input, "inspectCi") && typeof input.inspectCi !== "boolean")
+        usage("inspectCi must be a boolean");
+      const shouldInspectCi = input.inspectCi === true;
+      const inspector = shouldInspectCi ? inspectCi : undefined;
       const limit = input.limit ?? 20;
       const offset = input.offset ?? 0;
       if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 500)
@@ -171,6 +264,7 @@ async function executeOperation(
       } catch {
         usage("url must be an HTTPS GitHub pull request URL");
       }
+      if (shouldInspectCi && inspector === undefined) unavailable("CI inspection is unavailable");
       const repository = reviews.repository(target.host, target.owner, target.name);
       if (target.host !== "github.com" && repository === null) usage("url host is not registered for this repository");
       const canonical = {
@@ -182,8 +276,8 @@ async function executeOperation(
         freshness: "local_observation_not_live",
         remoteAccess: "not_checked",
       };
-      if (repository === null)
-        return {
+      if (repository === null) {
+        const result = {
           ...canonical,
           disposition: "never_seen",
           observedHead: null,
@@ -191,6 +285,8 @@ async function executeOperation(
           latestJob: null,
           history: { limit, offset, jobs: [], hasMore: false },
         };
+        return shouldInspectCi ? { ...result, ciInspection: unknownCiInspection() } : result;
+      }
       const filter = { repositoryId: repository.id, pullRequestNumber: target.pullRequestNumber };
       const observedHead = reviews.observedHead(repository.id, target.pullRequestNumber);
       const latestJob = reviews.list({ ...filter, limit: 1 })[0] ?? null;
@@ -222,7 +318,7 @@ async function executeOperation(
                   BLOCKED: "blocked",
                 } as const satisfies Readonly<Record<PublicReviewState, string>>
               )[currentJob.state];
-      return {
+      const result = {
         ...canonical,
         disposition,
         observedHead,
@@ -230,6 +326,42 @@ async function executeOperation(
         latestJob,
         history: { limit, offset, jobs, hasMore },
       };
+      if (!shouldInspectCi || inspector === undefined) return result;
+      if (observedHead?.sha == null) return { ...result, ciInspection: unknownCiInspection() };
+      const hasRequestVisibility = reviews.inspectionRequestVisibility !== undefined;
+      const requestVisibility = reviews.inspectionRequestVisibility?.(repository.id, target.pullRequestNumber) ?? null;
+      if (hasRequestVisibility && !requestVisibilityMatchesObservation(requestVisibility, observedHead))
+        return { ...result, ciInspection: unknownCiInspection() };
+      const request: CiInspectionRequest = {
+        repository: { id: repository.id, host: target.host, owner: repository.owner, name: repository.name },
+        pullRequestNumber: target.pullRequestNumber,
+        headSha: observedHead.sha,
+        baseSha: currentJob?.baseSha ?? null,
+        observedAt: observedHead.observedAt,
+      };
+      let inspection: CiInspection;
+      try {
+        inspection = boundedCiInspection(await inspector(request), new Date().toISOString());
+      } catch {
+        inspection = unknownCiInspection();
+      }
+      const afterHead = reviews.observedHead(repository.id, target.pullRequestNumber);
+      const afterRequestVisibility =
+        reviews.inspectionRequestVisibility?.(repository.id, target.pullRequestNumber) ?? null;
+      if (afterHead === null || !sameObservedHeadGeneration(observedHead, afterHead)) {
+        inspection = unknownCiInspection();
+      } else if (
+        hasRequestVisibility &&
+        (!sameRequestVisibility(requestVisibility, afterRequestVisibility) ||
+          !requestVisibilityMatchesObservation(afterRequestVisibility, afterHead))
+      ) {
+        inspection = unknownCiInspection();
+      } else if (afterHead.sha !== null) {
+        const afterJob = reviews.list({ ...filter, headSha: afterHead.sha, limit: 1 })[0] ?? null;
+        if (afterJob?.id !== currentJob?.id || (afterJob?.baseSha ?? null) !== (currentJob?.baseSha ?? null))
+          inspection = unknownCiInspection();
+      }
+      return { ...result, ciInspection: inspection };
     }
     case "review.request": {
       if (!exactKeys(input, ["url"]) || !validText(input.url, 2_048)) usage("url must be a pull request URL");
@@ -555,10 +687,11 @@ export function createControlService(
   controls: DashboardControl,
   lifecycle: RepositoryCliApi,
   reviews: ControlReviewReader,
+  inspectCi: CiInspector | undefined = lifecycle.inspectCi,
 ): ControlService {
   return {
     async execute(operation, input) {
-      return await executeOperation(controls, lifecycle, reviews, operation, input);
+      return await executeOperation(controls, lifecycle, reviews, inspectCi, operation, input);
     },
   };
 }

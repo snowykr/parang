@@ -152,6 +152,7 @@ async function world(pulls: Record<number, Remote>) {
                       id: `commit-${number}`,
                       oid: sha,
                       statusCheckRollup: {
+                        state: pulls[number]!.failing ? "FAILURE" : "SUCCESS",
                         contexts: {
                           pageInfo: { hasNextPage: false, endCursor: null },
                           nodes: [

@@ -310,6 +310,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
   const handlers = new Map();
   let statuses = [];
   const session = {
+    agent: {},
     sessionId: "11111111-1111-4111-8111-111111111111",
     state: { messages: [] },
     subscribe: fn => { listener = fn; return () => { listener = undefined; }; },

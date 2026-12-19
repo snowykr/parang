@@ -15,7 +15,11 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import { createGhGateway, type GhGateway, type PullRequestReview } from "../src/github-user/gh-gateway.js";
-import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import {
+  CoherentPullRequestObservationError,
+  coherentPullRequestDiagnosticOf,
+  createDescriptionObservationV1,
+} from "../src/github-user/pr-intent.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
@@ -57,7 +61,11 @@ import {
   RemoteReviewSourceFetchError,
   verifyRemoteCheckoutPolicyBlock,
 } from "../src/runtime/remote-review-compute.js";
-import { type ReviewAgentResult, reviewAgentResultDigest } from "../src/runtime/review-agent-protocol.js";
+import {
+  type ReviewAgentResult,
+  type ReviewProgressStatus,
+  reviewAgentResultDigest,
+} from "../src/runtime/review-agent-protocol.js";
 import { sendReviewTerminalAnalysis, startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
@@ -71,6 +79,7 @@ import {
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { type CiRollupChecks, ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { activeReviewJobs, deferClaimedReview } from "./fixtures/repositories.js";
 import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
@@ -401,7 +410,11 @@ test.each([
         gateway: nativeGateway({
           verifyUser: async () => ({ id: "101", login: "reviewer" }),
           getPullRequest: async () => exactPullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest: exactPullRequest, description, checks: [] }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest: exactPullRequest,
+            description,
+            checks: ciRollupChecks(null, []),
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[]) => {
             if (args.includes("POST")) posts += 1;
@@ -587,6 +600,7 @@ test.each([
   "evidence_failed_running",
   "evidence_failed_after_result",
   "evidence_undrained",
+  "controller evidence deadline",
 ] as const)("remote production compute boundary: %s", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -599,7 +613,10 @@ test.each([
     expect(job.environmentId).toBe(environment.id);
     const { claimToken, environmentIncarnation, preparationDeadline } = job;
     const descriptorDigest = "d".repeat(64);
-    const executionTimeoutMs = scenario === "deadline" || scenario === "evidence_slow" ? 120 : 5_000;
+    const executionTimeoutMs =
+      scenario === "deadline" || scenario === "evidence_slow" || scenario === "controller evidence deadline"
+        ? 120
+        : 5_000;
     const graph = { headSha, baseSha, mergeBaseSha: baseSha };
     const citationScenario = scenario.startsWith("citation_");
     const stdout =
@@ -654,6 +671,8 @@ test.each([
     let cancellationTime = 0;
     let admittedDeadline = 0;
     let prepareCalls = 0;
+    let remoteResultAt = 0;
+    let evidenceFinishedAt = 0;
     const compute: RemoteReviewCompute = {
       reject: async (rejected) => {
         rejections += 1;
@@ -737,6 +756,8 @@ test.each([
           input.onExecutionAdmitted?.(executionTimeoutMs + 5_000);
           await Bun.sleep(25);
           expect(input.signal.aborted).toBeFalse();
+          // The SSH session manager owns the execution timer after admission.
+          setTimeout(() => input.onExecutionExpired?.(), executionTimeoutMs);
         }
         launches += 1;
         launched.resolve();
@@ -745,6 +766,14 @@ test.each([
           database.sqlite
             .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
             .run(new Date(Date.now() + 200).toISOString(), job.id);
+        if (scenario === "controller evidence deadline") {
+          remoteResultAt = Date.now();
+          // The result is on time and the lease is renewable, but controller
+          // evidence must still not outlive the execution deadline into publication.
+          database.sqlite
+            .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+            .run(new Date(Date.now() + 200).toISOString(), job.id);
+        }
         if (
           scenario === "deadline" ||
           scenario === "closed" ||
@@ -844,7 +873,11 @@ test.each([
             prReads += 1;
             return scenario === "closed" && launches > 0 ? { ...pullRequest, state: "CLOSED" } : pullRequest;
           },
-          getCoherentPullRequestObservation: async () => ({ pullRequest, description, checks: [] }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            description,
+            checks: ciRollupChecks(null, []),
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[]) => {
             if (args.includes("POST")) posts += 1;
@@ -854,12 +887,31 @@ test.each([
         prepareRemoteEvidence: async (input) => {
           prepareCalls += 1;
           expect(input.preparationDeadlineMs).toBeGreaterThanOrEqual(Date.parse(preparationDeadline));
-          if (scenario.startsWith("evidence_")) {
+          if (scenario === "controller evidence deadline") {
+            await launched.promise;
+            await Bun.sleep(400);
+            evidenceFinishedAt = Date.now();
+          } else if (scenario.startsWith("evidence_")) {
             await launched.promise;
             if (scenario === "evidence_failed_running") throw new RemoteReviewSourceFetchError("fetch failed");
             if (scenario === "evidence_undrained") throw new UndrainedCommandError("native writer");
+            if (scenario === "evidence_slow")
+              input.signal.addEventListener(
+                "abort",
+                () => {
+                  cancelled = true;
+                  cancellationTime = Date.now();
+                },
+                { once: true },
+              );
             await Bun.sleep(400);
-            expect(input.signal.aborted).toBeFalse();
+            if (scenario === "evidence_slow") {
+              expect(input.signal.aborted).toBeTrue();
+              expect(cancelled).toBeTrue();
+              expect(cancellationTime).toBeGreaterThanOrEqual(admittedDeadline);
+              expect(cancellationTime).toBeLessThan(admittedDeadline + 1_000);
+              expect(Date.now()).toBeGreaterThan(admittedDeadline);
+            } else expect(input.signal.aborted).toBeFalse();
             expect({ acknowledgements, posts }).toEqual({ acknowledgements: 0, posts: 0 });
             if (scenario === "evidence_failed_after_result") throw new Error("graph mismatch");
           }
@@ -931,8 +983,18 @@ test.each([
                       : scenario === "closed"
                         ? "pull_request_closed"
                         : "published";
-      if (scenario === "success" || scenario === "evidence_slow")
-        expect(execution.completion?.kind).toBe("completed_publication");
+      if (scenario === "controller evidence deadline") {
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_session_stale",
+        });
+      } else if (scenario === "success") expect(execution.completion?.kind).toBe("completed_publication");
+      else if (scenario === "evidence_slow")
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_session_stale",
+          retry: "defer",
+        });
       else expect(execution.completion?.code).toBe(expectedCode);
       if (scenario === "result_rejected") {
         expect(execution.completion?.retry).toBe("defer");
@@ -970,13 +1032,30 @@ test.each([
       expect(repositories.readAcceptedComputeResult(job.claimToken!)).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
     }
-    const published = scenario === "success" || scenario === "evidence_slow";
+    const published = scenario === "success";
     expect(acknowledgements).toBe(published || scenario === "ack_lost" ? 1 : 0);
     expect(posts).toBe(published ? 1 : 0);
     if (scenario.startsWith("evidence_") && !published) {
       expect(cancelled).toBe(scenario !== "evidence_failed_after_result");
       expect(repositories.readNegativeComputeResult(claimToken)).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    }
+    if (scenario === "evidence_slow") {
+      expect(repositories.readAcceptedComputeResult(claimToken)).toBeNull();
+      expect(repositories.computeEnvironments.listReservations(environment.id)[0]?.state).toBe("RUNNING");
+    }
+    if (scenario === "controller evidence deadline") {
+      expect(remoteResultAt).toBeLessThan(admittedDeadline);
+      expect(evidenceFinishedAt).toBeGreaterThan(admittedDeadline);
+      expect(evidenceReady).toBeTrue();
+      const lease = database.sqlite
+        .query<{ lease_expires_at: string }, [string]>("SELECT lease_expires_at FROM review_jobs WHERE id=?")
+        .get(job.id);
+      expect(lease).not.toBeNull();
+      expect(Date.parse(lease!.lease_expires_at)).toBeGreaterThan(admittedDeadline + 1_000);
+      expect(repositories.readAcceptedComputeResult(claimToken)).toBeNull();
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+      expect(repositories.computeEnvironments.listReservations(environment.id)[0]?.state).toBe("RUNNING");
     }
     if (scenario === "deadline" || scenario === "closed") {
       expect(cancelled).toBeTrue();
@@ -1105,7 +1184,11 @@ test("#376 production SSH review is Preparing until authenticated start, In prog
         gateway: nativeGateway({
           verifyUser: async () => ({ id: "101", login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, description, checks: [] }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            description,
+            checks: ciRollupChecks(null, []),
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[]) => {
             if (args.includes("POST")) observe("publication");
@@ -1169,7 +1252,7 @@ test("#376 production Local review is Preparing through checkout, In progress at
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
       getPullRequestReviews: async () => [],
@@ -1268,7 +1351,7 @@ test("#057reg #376 a production Local runner handoff whose admission writes are 
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
       getPullRequestReviews: async () => [],
@@ -1415,7 +1498,7 @@ test("#057reg #376 an unrelated ci_failure action owned by the live Local job is
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
       getPullRequestReviews: async () => [],
@@ -1645,11 +1728,11 @@ async function checkoutRefusalFixture(
       gateway: {
         ...nativeGateway({
           getPullRequest: async () => ({ ...pullRequest, state: remoteClosed ? "CLOSED" : "OPEN" }),
-          getPullRequestChecks: async () => [],
+          getPullRequestChecks: async () => ciRollupChecks(null, []),
           getPullRequestReviews: async () => [],
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async () => {
@@ -2034,10 +2117,10 @@ test.each([
         { number: 7, headSha, baseSha, authorLogin: pr.authorLogin, draft: pr.isDraft, requestedReviewers: [] },
       ],
       getPullRequest: async () => pr,
-      getPullRequestChecks: async () => [],
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
       getCoherentPullRequestObservation: async () => ({
         pullRequest: pr,
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description: createDescriptionObservationV1(pr),
       }),
       run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
@@ -2086,10 +2169,14 @@ test("auto-self light discovery invalidates flags and author without reading unr
       getPullRequest: async () => current(),
       getPullRequestReviews: async () => [],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: "2026-11-01T00:00:00Z" }],
-      getPullRequestChecks: async () => [],
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
       getCoherentPullRequestObservation: async () => {
         reads += 1;
-        return { pullRequest: current(), checks: [], description: createDescriptionObservationV1(current()) };
+        return {
+          pullRequest: current(),
+          checks: ciRollupChecks(null, []),
+          description: createDescriptionObservationV1(current()),
+        };
       },
       run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
     });
@@ -2155,13 +2242,16 @@ test.each([
       ...repository,
       githubHost: "github.com",
       autoSelfReview: true,
-      ...(startupRebind ? { requirePassedCi: true, requiredCiChecks: ["CI"] } : {}),
+      requirePassedCi: true,
+      requiredCiChecks: ["CI"],
     };
     repositories.upsertRepository(configured);
     let author = "reviewer";
     let userId = "101";
     let currentHead = headSha;
-    let checks = [{ name: "CI", state: "in_progress", bucket: "pending", running: true, link: null, workflow: null }];
+    let checks = ciRollupChecks("PENDING", [
+      { name: "CI", state: "in_progress", bucket: "pending", running: true as boolean, link: null, workflow: null },
+    ]);
     let posts = 0;
     let launches = 0;
     let remoteCompletionArrived = false;
@@ -2253,7 +2343,9 @@ test.each([
     const waiting = await control.refreshCi(configured, 7, headSha);
     expect(waiting).toMatchObject({ requestAuthority: "auto_self", status: "PENDING", running: true });
     expect(processCiObservation(repositories, waiting!).job).toBeNull();
-    checks = [{ name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null }];
+    checks = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null },
+    ]);
     const ready = await control.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
     const readyObservation = ready.get(`7:${headSha}`)!;
     const readyFingerprint = readyObservation.ciFingerprint;
@@ -2476,7 +2568,9 @@ async function autoSelfDescriptionEditHarness(database: ParangDatabase, reposito
   let launches = 0;
   let pauseNextListing: { paused: () => void; release: Promise<void> } | undefined;
   const current = () => ({ ...pullRequest, body: live.body, authorLogin: "reviewer", requestedReviewers: [] });
-  const checks = [{ name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null }];
+  const checks = ciRollupChecks("SUCCESS", [
+    { name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null },
+  ]);
   const reserved = () =>
     database.sqlite
       .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations WHERE state = 'RESERVED'")
@@ -2819,7 +2913,11 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
       const gateway = nativeGateway({
         verifyUser: async () => ({ login: "reviewer" }),
         getPullRequest: async () => metadata,
-        getCoherentPullRequestObservation: async () => ({ pullRequest: metadata, checks, description }),
+        getCoherentPullRequestObservation: async () => ({
+          pullRequest: metadata,
+          checks: ciRollupChecks("SUCCESS", checks),
+          description,
+        }),
         getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
         getPullRequestReviews: async () => [],
       } as unknown as GhGateway);
@@ -2924,7 +3022,7 @@ test("a delayed POST response preserves a newer same-head request for discovery 
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestAt }],
       getPullRequestReviews: async () => [],
@@ -3332,7 +3430,7 @@ test("rate-limited startup refreshes stable publisher identity before publishing
           getPullRequest: async () => pullRequest,
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async (args: readonly string[]) => {
@@ -3591,8 +3689,10 @@ test.each([
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
             checks: changedContext
-              ? [{ name: "needs-human", state: "failure", bucket: "fail", link: null, running: false }]
-              : [],
+              ? ciRollupChecks("FAILURE", [
+                  { name: "needs-human", state: "failure", bucket: "fail", link: null, running: false },
+                ])
+              : ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
@@ -3758,7 +3858,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
           getPullRequest: async () => pullRequest,
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
@@ -4018,7 +4118,7 @@ for (const scenario of [
           const pr = current();
           return {
             pullRequest: pr,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pr.title, body: pr.body }),
           };
         },
@@ -4283,7 +4383,7 @@ for (const scenario of [
               getPullRequest: async () => current,
               getCoherentPullRequestObservation: async () => ({
                 pullRequest: current,
-                checks: [],
+                checks: ciRollupChecks(null, []),
                 description: createDescriptionObservationV1({ title: current.title, body: current.body }),
               }),
               getPullRequestReviews: async () => {
@@ -4392,7 +4492,7 @@ for (const scenario of [
           if (recovering) throw new Error("reconciliation must use the sealed body");
           return {
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           };
         },
@@ -4608,7 +4708,7 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
             }),
             getCoherentPullRequestObservation: async () => ({
               pullRequest,
-              checks: [],
+              checks: ciRollupChecks(null, []),
               description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
             }),
             getPullRequestReviews: async () => [submittedReview(91)],
@@ -4710,7 +4810,11 @@ for (const scenario of ["deadline", "shutdown"] as const) {
               }
               return pullRequest;
             },
-            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: ciRollupChecks(null, []),
+              description,
+            }),
             getPullRequestReviews: async () => [],
             run: async () => {
               posts += 1;
@@ -4908,7 +5012,11 @@ test("an abort between the two preflights skips the sealed-target reads and stil
               preflightPullRequestReads += 1;
             return pullRequest;
           },
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
           run: async () => {
             posts += 1;
@@ -4992,7 +5100,11 @@ test("a deadline that lands inside the sealed-target preflight releases the rese
             }
             return pullRequest;
           },
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
           run: async () => {
             posts += 1;
@@ -5936,7 +6048,13 @@ test("an abort inside admission CI binds every review read and terminates its su
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    const queued = admitNativeJob(repositories, repository, "2026-09-03T00:00:00.000Z", false);
+    const configured = { ...repository, requirePassedCi: true };
+    const queued = admitNativeJob(repositories, configured, "2026-09-03T00:00:00.000Z", false);
+    repositories.recordCiSnapshot(configured.id, 7, headSha, "PASSED", undefined, false, undefined, {
+      reviewConfigId: configured.reviewConfigId,
+      policyDigest: configured.policyDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
     // Assignment-driven analysis retains the independent CI admission guard.
     database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(queued.id);
     const job = repositories.claimNextReviewJob();
@@ -6351,7 +6469,7 @@ test.each([
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
@@ -6395,7 +6513,7 @@ test.each([
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway);
     const generic: CommandRunner = async () => {
@@ -6465,7 +6583,7 @@ async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" |
       getPullRequest: async () => exactPullRequest,
       getCoherentPullRequestObservation: async () => ({
         pullRequest: exactPullRequest,
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description,
       }),
       getPullRequestReviews: async () => (reviewPublished ? [recordedReview] : []),
@@ -6704,7 +6822,7 @@ test.each([
       getPullRequest: async () => exactPullRequest,
       getCoherentPullRequestObservation: async () => ({
         pullRequest: exactPullRequest,
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description,
       }),
       getPullRequestReviews: async () => [],
@@ -6885,7 +7003,11 @@ test("worker protects preparation and pending cleanup from the workspace janitor
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => (launched ? [submittedReview(99)] : []),
         } as unknown as GhGateway),
         createWorktree: async () => {
@@ -6939,7 +7061,11 @@ test.each([
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         createWorktree: async () => {
@@ -7002,7 +7128,11 @@ test("each native review receives a fresh 60-minute deadline and drains after ex
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         createWorktree: async () => ({
@@ -7102,7 +7232,11 @@ test("a configured review deadline sets the session timer and names its minutes"
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
@@ -7129,6 +7263,783 @@ test("a configured review deadline sets the session timer and names its minutes"
     await runtime?.stopReviewRuntime?.();
     timer.mockRestore();
     database.close();
+  }
+});
+
+type SoftDeadlineVerdict = "running" | "stale" | "unknown" | "terminal";
+type SoftDeadlineProgressInput = {
+  readonly jobId: string;
+  readonly attemptId: string;
+  readonly signal: AbortSignal;
+};
+type SoftDeadlineTimerEntry = {
+  readonly handle: { unref: () => unknown };
+  readonly due: number;
+  readonly milliseconds: number;
+  readonly callback: (...args: unknown[]) => void;
+  readonly args: unknown[];
+};
+
+function softDeadlineAuthorizationGate() {
+  return {
+    reached: Promise.withResolvers<void>(),
+    release: Promise.withResolvers<void>(),
+    completed: Promise.withResolvers<void>(),
+  };
+}
+type SoftDeadlineAuthorizationGate = ReturnType<typeof softDeadlineAuthorizationGate>;
+
+function softDeadlineClock() {
+  const base = performance.now();
+  let current = base;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = new Map<unknown, SoftDeadlineTimerEntry>();
+  const recorded: SoftDeadlineTimerEntry[] = [];
+  const performanceSpy = spyOn(performance, "now").mockImplementation(() => current);
+  const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 15_000) {
+      const handle: { unref: () => unknown; ref: () => unknown } = { unref: () => handle, ref: () => handle };
+      const entry: SoftDeadlineTimerEntry = { handle, due: current + milliseconds, milliseconds, callback, args };
+      timers.set(handle, entry);
+      recorded.push(entry);
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(((handle: unknown) => {
+    if (timers.delete(handle)) return;
+    originalClearTimeout(handle as ReturnType<typeof setTimeout>);
+  }) as typeof clearTimeout);
+  const flush = async (): Promise<void> => {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    await Bun.sleep(0);
+  };
+  const advanceTo = async (target: number): Promise<void> => {
+    if (target < current) throw new Error("Fake deadline clock cannot move backwards");
+    current = target;
+    await flush();
+    for (;;) {
+      const next = [...timers.values()]
+        .filter((entry) => entry.due <= current)
+        .sort((left, right) => left.due - right.due)[0];
+      if (next === undefined) break;
+      timers.delete(next.handle);
+      next.callback(...next.args);
+      await flush();
+    }
+  };
+  return {
+    base,
+    active: (): SoftDeadlineTimerEntry[] => [...timers.values()],
+    recorded,
+    flush,
+    advanceTo,
+    restore(): void {
+      clearTimeoutSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      performanceSpy.mockRestore();
+    },
+  };
+}
+
+async function softDeadlineWaitUntil(condition: () => boolean, timeoutMs = 1_000): Promise<boolean> {
+  const started = Date.now();
+  while (!condition()) {
+    if (Date.now() - started >= timeoutMs) return false;
+    await Bun.sleep(2);
+  }
+  return true;
+}
+
+async function softDeadlineProductionFixture(input: {
+  readonly progressCheck?: (input: SoftDeadlineProgressInput) => SoftDeadlineVerdict | Promise<SoftDeadlineVerdict>;
+  readonly localProgressCheck?: () => ReviewProgressStatus;
+  readonly rejectOnAbort?: boolean;
+}) {
+  const softDeadlineMs = 60 * 60_000;
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const requestedAt = new Date().toISOString();
+    admitNativeJob(repositories, repository, requestedAt, false);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("Expected an admitted Local review job");
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const session = Promise.withResolvers<{ readonly stdout: string; readonly stderr: string }>();
+    const started = Promise.withResolvers<void>();
+    const checks: SoftDeadlineProgressInput[] = [];
+    let signal: AbortSignal | undefined;
+    let aborted = false;
+    let posts = 0;
+    let cleaned = false;
+    let armAuthorizationRead: SoftDeadlineAuthorizationGate | undefined;
+    let pendingAuthorizationRead: SoftDeadlineAuthorizationGate | undefined;
+    let pendingAuthorizationReadFailure = false;
+    let sessionSettled = false;
+    let postSettlementReadGate: SoftDeadlineAuthorizationGate | undefined;
+    let retainTerminalAnalysis: ((text: string) => void) | undefined;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        reviewSessionTimeoutMs: softDeadlineMs,
+        remoteObservationIntervalMs: 1_000,
+        gateway: nativeGateway({
+          verifyUser: async () => {
+            if (armAuthorizationRead !== undefined) {
+              pendingAuthorizationRead = armAuthorizationRead;
+              armAuthorizationRead = undefined;
+            }
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => {
+            const publicationGate = sessionSettled ? postSettlementReadGate : undefined;
+            if (publicationGate !== undefined) {
+              postSettlementReadGate = undefined;
+              publicationGate.reached.resolve();
+              await publicationGate.release.promise;
+              publicationGate.completed.resolve();
+            }
+            const gate = pendingAuthorizationRead;
+            if (gate !== undefined) {
+              const fail = pendingAuthorizationReadFailure;
+              pendingAuthorizationRead = undefined;
+              pendingAuthorizationReadFailure = false;
+              gate.reached.resolve();
+              await gate.release.promise;
+              gate.completed.resolve();
+              if (fail) throw new Error("transient gated pull request read failure");
+            }
+            return pullRequest;
+          },
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
+          listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+          getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+          getPullRequestReviews: async () => [],
+          run: async (args: readonly string[]) => {
+            if (args.includes("POST")) posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async (sessionInput: Parameters<typeof runGjcReviewSession>[0]) => {
+          signal = sessionInput.signal;
+          retainTerminalAnalysis = sessionInput.diagnostics?.retainTerminalAnalysis;
+          sessionInput.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              if (input.rejectOnAbort ?? true) session.reject(sessionInput.signal!.reason);
+            },
+            { once: true },
+          );
+          if (input.localProgressCheck !== undefined) sessionInput.onProgressCheckReady?.(input.localProgressCheck);
+          started.resolve();
+          return session.promise;
+        },
+        ...(input.progressCheck === undefined
+          ? {}
+          : {
+              reviewProgressCheck: (checkInput: SoftDeadlineProgressInput) => {
+                checks.push(checkInput);
+                return input.progressCheck!(checkInput);
+              },
+            }),
+      },
+    } as unknown as Parameters<typeof createProductionReviewWorkerRuntime>[0]);
+    const clock = softDeadlineClock();
+    const pending = runtime.executeReview(job);
+    void pending.catch(() => {});
+    try {
+      await Promise.race([
+        started.promise,
+        pending.then(
+          () => {
+            throw new Error("Review ended before reaching the Local session handoff");
+          },
+          (error: unknown) => {
+            throw error;
+          },
+        ),
+      ]);
+      await clock.flush();
+    } catch (error) {
+      clock.restore();
+      await runtime.stopReviewRuntime?.().catch(() => {});
+      throw error;
+    }
+    const resolveSession = (stdout = analysisOutput()): void => {
+      sessionSettled = true;
+      session.resolve({ stdout, stderr: "" });
+    };
+    return {
+      database,
+      repositories,
+      job,
+      runtime,
+      clock,
+      checks,
+      pending,
+      resolveSession,
+      armPostSettlementRead() {
+        const gate = softDeadlineAuthorizationGate();
+        postSettlementReadGate = gate;
+        return {
+          reached: gate.reached.promise,
+          completed: gate.completed.promise,
+          release: () => gate.release.resolve(),
+        };
+      },
+      armAuthorizationRead(options: { readonly failGetPullRequest?: boolean } = {}) {
+        const gate = softDeadlineAuthorizationGate();
+        armAuthorizationRead = gate;
+        pendingAuthorizationReadFailure = options.failGetPullRequest === true;
+        return {
+          reached: gate.reached.promise,
+          completed: gate.completed.promise,
+          release: () => gate.release.resolve(),
+        };
+      },
+      recordLocalResult(text = analysisOutput()): boolean {
+        if (retainTerminalAnalysis === undefined) return false;
+        retainTerminalAnalysis(text);
+        return true;
+      },
+      get signal(): AbortSignal | undefined {
+        return signal;
+      },
+      get aborted(): boolean {
+        return aborted;
+      },
+      get posts(): number {
+        return posts;
+      },
+      get cleaned(): boolean {
+        return cleaned;
+      },
+      async dispose(): Promise<void> {
+        try {
+          resolveSession();
+          await runtime.stopReviewRuntime?.();
+          await pending.catch(() => {});
+        } finally {
+          clock.restore();
+          database.close();
+        }
+      },
+    };
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
+function captureSoftDeadlineDecisionLogs() {
+  const entries: Array<Record<string, unknown>> = [];
+  const spy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    for (const arg of args) {
+      if (typeof arg !== "string") continue;
+      for (const line of arg.split("\n")) {
+        if (!line.startsWith("{")) continue;
+        try {
+          const parsed = JSON.parse(line) as {
+            readonly message?: unknown;
+            readonly fields?: Record<string, unknown>;
+          };
+          if (parsed.message === "review execution extension decision" && parsed.fields !== undefined)
+            entries.push(parsed.fields);
+        } catch {
+          // Keep unrelated diagnostics on the same stderr sink out of the capture.
+        }
+      }
+    }
+  });
+  return { entries, restore: () => spy.mockRestore() };
+}
+
+test("#268 a live Local soft-deadline decision holds before abort and grants one 30-minute extension to the exact hard limit", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({ progressCheck: () => decision.promise });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    const hardDeadlineAt = softDeadlineAt + 30 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt - 1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.checks).toHaveLength(0);
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.checks[0]).toMatchObject({ jobId: fixture.job.id, attemptId: fixture.job.claimToken });
+    expect(fixture.checks[0]!.signal).toBeInstanceOf(AbortSignal);
+    expect(fixture.signal?.aborted).toBeFalse();
+    await fixture.clock.advanceTo(softDeadlineAt + 10_000);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.checks).toHaveLength(1);
+    expect(fixture.clock.active().some((entry) => entry.due >= hardDeadlineAt)).toBeFalse();
+    decision.resolve("running");
+    await fixture.clock.flush();
+    expect(
+      await softDeadlineWaitUntil(() => fixture.clock.active().some((entry) => entry.due === hardDeadlineAt)),
+    ).toBeTrue();
+    expect(fixture.checks).toHaveLength(1);
+    await fixture.clock.advanceTo(hardDeadlineAt - 1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    await fixture.clock.advanceTo(hardDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.checks).toHaveLength(1);
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    expect(fixture.posts).toBe(0);
+    expect(fixture.cleaned).toBeTrue();
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test.each([
+  "stale",
+  "unknown",
+] as const)("#268 a %s Local soft-deadline verdict cancels with the timeout disposition and does not free the lane before drain", async (verdict) => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    decision.resolve(verdict);
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.cleaned).toBeFalse();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    fixture.resolveSession();
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.posts).toBe(0);
+    expect(fixture.checks).toHaveLength(1);
+  } finally {
+    decision.resolve("unknown");
+    await fixture.dispose();
+  }
+});
+
+test("#268 an unresponsive Local soft-deadline check cancels at the 15-second decision boundary without premature cleanup", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    await fixture.clock.advanceTo(softDeadlineAt + 15_000 - 1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.aborted).toBeFalse();
+    expect(fixture.checks).toHaveLength(1);
+    await fixture.clock.advanceTo(softDeadlineAt + 15_000);
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.checks[0]!.signal.aborted).toBeTrue();
+    expect(fixture.cleaned).toBeFalse();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    fixture.resolveSession();
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.posts).toBe(0);
+    expect(fixture.checks).toHaveLength(1);
+  } finally {
+    decision.resolve("unknown");
+    await fixture.dispose();
+  }
+});
+
+test("#268 operator Stop during a Local soft-deadline decision wins over a late running verdict", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({ progressCheck: () => decision.promise });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    fixture.runtime.abortReviewJob!(fixture.job.claimToken!, "operator stop during decision");
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    decision.resolve("running");
+    await fixture.clock.flush();
+    await expect(fixture.pending).rejects.toThrow("operator stop during decision");
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.posts).toBe(0);
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    await fixture.clock.advanceTo(softDeadlineAt + 30 * 60_000);
+    expect(fixture.checks).toHaveLength(1);
+    expect(fixture.posts).toBe(0);
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("#268 exact regression: Local fractional decision delay persists an integer grant", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({ progressCheck: () => decision.promise });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    const hardDeadlineAt = softDeadlineAt + 30 * 60_000;
+    const clock = fixture.repositories.readReviewExecutionClock(fixture.job.id, claimToken);
+    if (clock === null) throw new Error("Expected the Local execution clock");
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    await fixture.clock.advanceTo(softDeadlineAt + 250.5);
+    expect(fixture.signal?.aborted).toBeFalse();
+    decision.resolve("running");
+    expect(
+      await softDeadlineWaitUntil(
+        () => fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken) !== null,
+      ),
+    ).toBeTrue();
+    const grant = fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken);
+    expect(grant).not.toBeNull();
+    expect(Number.isSafeInteger(grant!.grantedAtMs)).toBeTrue();
+    expect(grant!.softDeadlineMs).toBe(clock.deadlineMs);
+    expect(grant!.extensionDeadlineMs).toBe(clock.deadlineMs + 30 * 60_000);
+    expect(grant!.grantedAtMs).toBeGreaterThanOrEqual(clock.deadlineMs + 250);
+    expect(grant!.grantedAtMs).toBeLessThanOrEqual(clock.deadlineMs + 251);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.clock.active().some((entry) => Math.abs(entry.due - hardDeadlineAt) < 0.001)).toBeTrue();
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("#268 exact regression: Local fractional decision delay persists an integer rejection", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    const clock = fixture.repositories.readReviewExecutionClock(fixture.job.id, claimToken);
+    if (clock === null) throw new Error("Expected the Local execution clock");
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    await fixture.clock.advanceTo(softDeadlineAt + 125.5);
+    decision.resolve("stale");
+    expect(
+      await softDeadlineWaitUntil(
+        () => fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken) !== null,
+      ),
+    ).toBeTrue();
+    expect(fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken)).toEqual({
+      status: "rejected",
+      reason: "stale",
+    });
+    const row = fixture.database.sqlite
+      .query<{ decided_at_ms: number }, [string]>(
+        "SELECT decided_at_ms FROM review_execution_extension_decisions_v1 WHERE claim_token = ?",
+      )
+      .get(claimToken);
+    expect(row).toBeDefined();
+    expect(Number.isSafeInteger(row!.decided_at_ms)).toBeTrue();
+    expect(row!.decided_at_ms).toBeGreaterThanOrEqual(clock.deadlineMs + 125);
+    expect(row!.decided_at_ms).toBeLessThanOrEqual(clock.deadlineMs + 126);
+    expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toBeNull();
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    fixture.resolveSession();
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+    expect(fixture.posts).toBe(0);
+    expect(fixture.cleaned).toBeTrue();
+  } finally {
+    decision.resolve("stale");
+    await fixture.dispose();
+  }
+});
+
+test("#268 exact regression: Local terminal handoff during authorization completes after delayed session drain", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+  });
+  const claimToken = fixture.job.claimToken!;
+  try {
+    expect(fixture.repositories.openLocalResultHandoff(fixture.job.id, claimToken)).toBeTrue();
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    const authorization = fixture.armAuthorizationRead();
+    decision.resolve("running");
+    expect(await Promise.race([authorization.reached.then(() => true), Bun.sleep(1_000).then(() => false)])).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.recordLocalResult()).toBeTrue();
+    authorization.release();
+    expect(
+      await Promise.race([authorization.completed.then(() => true), Bun.sleep(1_000).then(() => false)]),
+    ).toBeTrue();
+    await fixture.clock.flush();
+    await Bun.sleep(10);
+    expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toBeNull();
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.aborted).toBeFalse();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    fixture.resolveSession(analysisOutput());
+    const execution = await fixture.pending;
+    expect(execution.completion?.kind).toBe("completed_publication");
+    expect(fixture.posts).toBe(1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.checks).toHaveLength(1);
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("#268 a terminal Local result during a soft-deadline decision completes normally and is never extended", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    fixture.resolveSession(analysisOutput());
+    const execution = await fixture.pending;
+    expect(execution.completion?.kind).toBe("completed_publication");
+    expect(fixture.posts).toBe(1);
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    decision.resolve("running");
+    await fixture.clock.flush();
+    await fixture.clock.advanceTo(softDeadlineAt + 30 * 60_000);
+    expect(fixture.checks).toHaveLength(1);
+    expect(fixture.posts).toBe(1);
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("#268 Local session settlement cannot cancel the execution deadline before publication", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  const publicationRead = fixture.armPostSettlementRead();
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    fixture.resolveSession(analysisOutput());
+    expect(
+      await Promise.race([publicationRead.reached.then(() => true), Bun.sleep(1_000).then(() => false)]),
+    ).toBeTrue();
+    await fixture.clock.advanceTo(softDeadlineAt + 15_000);
+    expect(await softDeadlineWaitUntil(() => fixture.aborted, 250)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.posts).toBe(0);
+    publicationRead.release();
+    expect(
+      await Promise.race([publicationRead.completed.then(() => true), Bun.sleep(1_000).then(() => false)]),
+    ).toBeTrue();
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+  } finally {
+    publicationRead.release();
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("final boundary: a transient authorization GET failure after exact Local terminal handoff completes normally", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  const claimToken = fixture.job.claimToken!;
+  try {
+    expect(fixture.repositories.openLocalResultHandoff(fixture.job.id, claimToken)).toBeTrue();
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    const authorization = fixture.armAuthorizationRead({ failGetPullRequest: true });
+    decision.resolve("running");
+    expect(await Promise.race([authorization.reached.then(() => true), Bun.sleep(1_000).then(() => false)])).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.recordLocalResult()).toBeTrue();
+    authorization.release();
+    expect(
+      await Promise.race([authorization.completed.then(() => true), Bun.sleep(1_000).then(() => false)]),
+    ).toBeTrue();
+    await fixture.clock.flush();
+    await Bun.sleep(10);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toBeNull();
+    fixture.resolveSession(analysisOutput());
+    const execution = await fixture.pending;
+    expect(execution.completion?.kind).toBe("completed_publication");
+    expect(fixture.posts).toBe(1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("final boundary: a granted Local extension decision logs the qualifying milestone age", async () => {
+  const logs = captureSoftDeadlineDecisionLogs();
+  const fixture = await softDeadlineProductionFixture({
+    localProgressCheck: () => ({
+      verdict: "running",
+      reason: "qualifying_progress",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 12_000,
+      phase: "model_wait_or_stream",
+    }),
+  });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(
+      await softDeadlineWaitUntil(
+        () => fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken) !== null,
+      ),
+    ).toBeTrue();
+    expect(await softDeadlineWaitUntil(() => logs.entries.length === 1)).toBeTrue();
+    expect(logs.entries[0]).toMatchObject({
+      jobId: fixture.job.id,
+      attemptId: claimToken,
+      decision: "granted",
+      reason: "qualifying_progress",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 12_000,
+    });
+  } finally {
+    logs.restore();
+    await fixture.dispose();
+  }
+});
+
+test("final boundary: a rejected Local extension decision logs the qualifying milestone age", async () => {
+  const logs = captureSoftDeadlineDecisionLogs();
+  const fixture = await softDeadlineProductionFixture({
+    rejectOnAbort: false,
+    localProgressCheck: () => ({
+      verdict: "stale",
+      reason: "no_qualifying_progress",
+      producerSeq: 9,
+      milestoneSeq: 4,
+      milestoneAgeMs: 12_000,
+      phase: "model_wait_or_stream",
+    }),
+  });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(
+      await softDeadlineWaitUntil(
+        () => fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken) !== null,
+      ),
+    ).toBeTrue();
+    expect(await softDeadlineWaitUntil(() => logs.entries.length === 1)).toBeTrue();
+    expect(logs.entries[0]).toMatchObject({
+      jobId: fixture.job.id,
+      attemptId: claimToken,
+      decision: "rejected",
+      reason: "stale",
+      observedReason: "no_qualifying_progress",
+      producerSeq: 9,
+      milestoneSeq: 4,
+      milestoneAgeMs: 12_000,
+    });
+  } finally {
+    logs.restore();
+    await fixture.dispose();
+  }
+});
+
+test("final boundary: an unknown Local extension decision logs a null milestone age", async () => {
+  const logs = captureSoftDeadlineDecisionLogs();
+  const fixture = await softDeadlineProductionFixture({
+    rejectOnAbort: false,
+    localProgressCheck: () => ({
+      verdict: "unknown",
+      reason: "missing",
+      producerSeq: 0,
+      milestoneSeq: 0,
+      milestoneAgeMs: null,
+      phase: "unknown",
+    }),
+  });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => logs.entries.length === 1)).toBeTrue();
+    expect(logs.entries[0]).toMatchObject({
+      jobId: fixture.job.id,
+      attemptId: claimToken,
+      decision: "rejected",
+      reason: "unknown",
+      observedReason: "missing",
+      milestoneAgeMs: null,
+    });
+  } finally {
+    logs.restore();
+    await fixture.dispose();
   }
 });
 
@@ -7178,7 +8089,11 @@ test.each([
                     : "OPEN",
             };
           },
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () =>
             aborted && scenario === "submitted_at_timeout" ? [submittedReview(101)] : [],
           run: async () => {
@@ -7251,7 +8166,7 @@ test("production rejects malformed analysis without reflecting model stdout into
           getPullRequest: async () => pullRequest,
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async () => {
@@ -7291,8 +8206,8 @@ test("production reloads the execution preset for each review", async () => {
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => reviews,
     } as unknown as GhGateway);
     const registry = new PrometheusMetrics();
@@ -7360,8 +8275,8 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => reviews,
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
@@ -7431,8 +8346,8 @@ test("production rejects malformed or unreadable execution config without stale 
         pullRequestReads += 1;
         return pullRequest;
       },
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
@@ -7488,7 +8403,9 @@ test("production keeps queued admission identity stable across a preset-only edi
       requestedAt,
     });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const checks = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", link: null, running: false },
+    ]);
     let reviews: PullRequestReview[] = [];
     let launches = 0;
     const gateway = nativeGateway({
@@ -7567,7 +8484,9 @@ test("production publishes a review when the file names the same GitHub host dif
       requestedAt,
     });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const checks = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", link: null, running: false },
+    ]);
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
@@ -7627,8 +8546,8 @@ test("production rejects exact-head drift after long-running analysis", async ()
         pullRequestReads += 1;
         return pullRequestReads === 1 ? pullRequest : { ...pullRequest, headRefOid: "f".repeat(40) };
       },
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => {
         reviewReads += 1;
         return reviewReads === 1
@@ -7695,7 +8614,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as cons
             getPullRequest: async () => ({ ...pullRequest, headRefOid: launched ? advancedHead : headSha }),
             getCoherentPullRequestObservation: async () => ({
               pullRequest,
-              checks: [],
+              checks: ciRollupChecks(null, []),
               description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
             }),
             getPullRequestReviews: async () => [{ ...submittedReview(91), commitId: advancedHead, state: reviewState }],
@@ -8031,7 +8950,7 @@ for (const scenario of [
             getPullRequest: async () => pullRequest,
             getCoherentPullRequestObservation: async () => ({
               pullRequest,
-              checks: [],
+              checks: ciRollupChecks(null, []),
               description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
             }),
             run: async (args: readonly string[], stdin?: string | Uint8Array) => {
@@ -8111,7 +9030,7 @@ test("review worker rejects durable host drift before reading pull requests or c
         coherentReads += 1;
         return {
           pullRequest,
-          checks: [],
+          checks: ciRollupChecks(null, []),
           description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
         };
       },
@@ -8174,7 +9093,7 @@ test("review worker rejects a reloaded provider-host change before GitHub reads"
         coherentReads += 1;
         return {
           pullRequest,
-          checks: [],
+          checks: ciRollupChecks(null, []),
           description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
         };
       },
@@ -8297,7 +9216,7 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
       if (failure) throw failure;
       return {
         pullRequest: { ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha },
-        checks: [
+        checks: ciRollupChecks(passed ? "SUCCESS" : "PENDING", [
           {
             name: "CI",
             state: passed ? "SUCCESS" : "PENDING",
@@ -8305,7 +9224,7 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
             running: false,
             link: null,
           },
-        ],
+        ]),
         description: createDescriptionObservationV1(pullRequest),
         ...(observedAt === undefined ? {} : { mergeabilityObservedAt: observedAt }),
       };
@@ -8910,7 +9829,7 @@ test.each(
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    const configured = { ...repository, ciSource, githubHost: "github.com" };
+    const configured = { ...repository, ciSource, githubHost: "github.com", requirePassedCi: true };
     repositories.upsertRepository(configured);
     const registry = new PrometheusMetrics();
     const calls: string[] = [];
@@ -8918,7 +9837,7 @@ test.each(
       calls.push(mode);
       if (outcome !== "success")
         throw new Error(outcome === "rate_limited" ? "API rate limit exceeded" : "check observation failed");
-      return [{ name: "CI", state: "success", bucket: "pass", running: false, link: null }];
+      return ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", running: false, link: null }]);
     };
     const coherent: NonNullable<GhGateway["getCoherentPullRequestObservation"]> = async (pr, sha, observe) => ({
       pullRequest,
@@ -8958,6 +9877,684 @@ test.each(
     );
     expect(metrics).not.toContain('operation="rest_check_runs"');
     expect(metrics).not.toContain('operation="graphql_check_rollup"');
+  } finally {
+    database.close();
+  }
+});
+
+async function ciRefreshBracketFixture(
+  database: ParangDatabase,
+  ciSource: NonNullable<RepositoryInput["ciSource"]> = "rest_check_runs",
+) {
+  const repositories = new Repositories(database);
+  markLocalReady(repositories);
+  const settings = { ...repository, ciSource, requirePassedCi: true, githubHost: "github.com" };
+  const configured = { ...settings, reviewConfigId: policyReviewConfigId(settings, "github.com") };
+  const requestedAt = "2026-12-01T00:00:00.000Z";
+  repositories.upsertRepository(configured);
+  repositories.upsertReviewRequest({
+    repositoryId: configured.id,
+    pullRequestNumber: 7,
+    headSha,
+    requestedAt,
+    requestEpoch: requestedAt,
+    source: "poll",
+    requestAuthority: "assignment",
+  });
+
+  const calls: string[] = [];
+  const remote = {
+    before: {} as Record<string, unknown>,
+    after: {} as Record<string, unknown>,
+    rollupHead: headSha,
+    rollupBase: baseSha,
+    failed: false,
+    awaitingApproval: false,
+    hasNextPage: false,
+    diagnosticRateLimited: false,
+    diagnosticSummary: null as string | null,
+    afterError: undefined as Error | undefined,
+    onInitialRead: undefined as (() => void) | undefined,
+    onCheckRead: undefined as (() => void) | undefined,
+    onClosingRead: undefined as (() => void) | undefined,
+  };
+  const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+  const runner: CommandRunner = async ({ args }) => {
+    const afterRollup = calls.includes("api graphql");
+    const command = args.slice(0, 2).join(" ");
+    calls.push(command);
+    switch (command) {
+      case "api user":
+        return result({ id: 101, login: "reviewer" });
+      case "pr view":
+        if (calls.length === 1) remote.onInitialRead?.();
+        if (afterRollup && remote.afterError) throw remote.afterError;
+        expect(args[2]).toBe("7");
+        if (afterRollup) remote.onClosingRead?.();
+        return result({
+          ...pullRequest,
+          author: { login: pullRequest.authorLogin },
+          reviewRequests: [{ __typename: "User", login: "reviewer" }],
+          ...(afterRollup ? remote.after : remote.before),
+        });
+      case "api graphql": {
+        expect(args).toContain("number=7");
+        remote.onCheckRead?.();
+        const build = { __typename: "StatusContext", context: "build", state: "SUCCESS", targetUrl: null };
+        const failedTest = {
+          __typename: "CheckRun",
+          databaseId: 1,
+          name: "test",
+          status: "COMPLETED",
+          conclusion: "FAILURE",
+          completedAt: requestedAt,
+          detailsUrl: null,
+          checkSuite: { workflowRun: null },
+        };
+        const commit = {
+          id: "commit-node-7",
+          oid: remote.rollupHead,
+          checkSuites: {
+            nodes: [{ status: "COMPLETED", conclusion: "ACTION_REQUIRED", checkRuns: { totalCount: 0 } }],
+          },
+          statusCheckRollup: {
+            state: remote.awaitingApproval ? "EXPECTED" : remote.failed ? "FAILURE" : "SUCCESS",
+            contexts: {
+              pageInfo: { hasNextPage: remote.hasNextPage, endCursor: null },
+              nodes: remote.awaitingApproval ? [] : remote.failed ? [build, failedTest] : [build],
+            },
+          },
+        };
+        return result({
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: remote.rollupHead,
+                baseRefOid: remote.rollupBase,
+                commits: { nodes: [{ commit }] },
+              },
+            },
+          },
+        });
+      }
+      case "api repos/acme/widget/check-runs/1":
+        if (remote.diagnosticRateLimited)
+          return { exitCode: 1, stdout: "", stderr: "HTTP 403: API rate limit exceeded; retry after 60" };
+        return result({
+          id: 1,
+          head_sha: headSha,
+          output: { summary: remote.diagnosticSummary, annotations_count: 0 },
+        });
+      case "api repos/acme/widget/pulls/7/reviews?per_page=100":
+        return result([
+          [
+            {
+              id: 1,
+              commit_id: headSha,
+              state: "CHANGES_REQUESTED",
+              user: { login: "reviewer" },
+              submitted_at: requestedAt,
+            },
+          ],
+        ]);
+      case "api repos/acme/widget/pulls/7":
+        return result({ commits: 1 });
+      case "api repos/acme/widget/pulls/7/commits?per_page=100":
+        return result([[{ sha: headSha }]]);
+      default:
+        throw new Error(`unexpected CI refresh command: ${args.join(" ")}`);
+    }
+  };
+  const registry = new PrometheusMetrics();
+  const runtime = await createProductionControlRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    runner,
+    metrics: new ControlPlaneMetrics(registry),
+    environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token" },
+  });
+  expect(calls).toEqual(["api user"]);
+  const refresh = (reuseNegativeCheckDiagnostics = false, expectedHeadSha = headSha) => {
+    calls.length = 0;
+    return runtime.refreshCi(configured, 7, expectedHeadSha, false, { reuseNegativeCheckDiagnostics });
+  };
+  return { calls, configured, refresh, remote, repositories, requestedAt, registry, runtime };
+}
+
+const ciRefreshBracketCalls = ["pr view", "api graphql", "pr view"];
+
+type CiRefreshBracketFixture = Awaited<ReturnType<typeof ciRefreshBracketFixture>>;
+
+async function bracketRefreshLifecycleDiagnostic(
+  database: ParangDatabase,
+  mutateRemote: (remote: CiRefreshBracketFixture["remote"]) => void,
+) {
+  const fixture = await ciRefreshBracketFixture(database);
+  const { configured, repositories, remote, calls, runtime } = fixture;
+  repositories.recordCiSnapshot(configured.id, 7, headSha, "PENDING", undefined, false, undefined, configured);
+  const generation = repositories.captureDashboardHeadRead(configured.id, 7);
+  expect(repositories.commitDashboardHeadRead(configured.id, 7, generation, headSha)).toBeTrue();
+  const authority = repositories.captureWaitingMergeabilityAuthority(configured.id, 7, headSha);
+  if (!authority) throw new Error("expected waiting display authority");
+  expect(
+    repositories.commitWaitingMergeabilityIfCurrent(authority, {
+      headSha,
+      baseSha,
+      mergeability: "CONFLICTING",
+      observedAt: new Date().toISOString(),
+    }),
+  ).toBe("applied");
+  mutateRemote(remote);
+  calls.length = 0;
+  const before = {
+    ci: database.sqlite.query("SELECT * FROM ci_snapshots").all(),
+    jobs: database.sqlite.query("SELECT * FROM review_jobs").all(),
+    requests: repositories.listOpenReviewRequests(configured.id),
+  };
+  const diagnoses: Record<string, unknown>[] = [];
+  const stop = startDaemonLifecycle(repositories, {
+    refreshCi: runtime.refreshCi,
+    ...(runtime.rateLimitGate === undefined ? {} : { rateLimitGate: runtime.rateLimitGate }),
+    reconciliationIntervalMs: 600_000,
+    diagnose: (diagnostic) => diagnoses.push(diagnostic as unknown as Record<string, unknown>),
+  });
+  try {
+    await stop.startupReady;
+  } finally {
+    await stop();
+  }
+  return { ...fixture, diagnoses, before };
+}
+
+function assertBracketRefreshDiagnosticDidNotPromote(
+  database: ParangDatabase,
+  fixture: Awaited<ReturnType<typeof bracketRefreshLifecycleDiagnostic>>,
+  observedHead: string,
+  rejectedBase?: string,
+) {
+  expect(
+    database.sqlite
+      .query(
+        "SELECT COUNT(*) AS count FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7 AND lower(head_sha) = ? AND confirmed_at IS NOT NULL",
+      )
+      .get(fixture.configured.id, observedHead),
+  ).toEqual({ count: 0 });
+  expect(
+    database.sqlite
+      .query("SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
+      .all(fixture.configured.id),
+  ).toEqual([{ head_sha: headSha }]);
+  expect(
+    database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots WHERE lower(head_sha) = ?").get(observedHead),
+  ).toEqual({ count: 0 });
+  const display = database.sqlite
+    .query(
+      "SELECT head_sha, base_sha FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = 7",
+    )
+    .all(fixture.configured.id) as { head_sha: string; base_sha: string }[];
+  for (const row of display) {
+    expect(row.head_sha).not.toBe(observedHead);
+    if (rejectedBase !== undefined) expect(row.base_sha).not.toBe(rejectedBase);
+  }
+  expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(fixture.before.ci);
+  expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(fixture.before.jobs);
+  expect(fixture.repositories.listOpenReviewRequests(fixture.configured.id)).toEqual(fixture.before.requests);
+}
+
+test.each([
+  "rest_check_runs",
+  "graphql_status_check_rollup",
+] as const)("exact refreshCi uses three GraphQL-related round trips in %s and preserves configured diagnostics", async (ciSource) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote, requestedAt, registry } = await ciRefreshBracketFixture(database, ciSource);
+    await expect(refresh()).resolves.toMatchObject({
+      status: "PASSED",
+      headSha,
+      baseSha,
+      requestAuthority: "assignment",
+      requestEpoch: requestedAt,
+    });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+    expect(registry.render()).toContain(
+      'parang_api_requests_total{operation="pr_check_observation",outcome="success"} 1',
+    );
+
+    remote.failed = true;
+    remote.diagnosticSummary = "requires needs-human";
+    const rest = ciSource === "rest_check_runs";
+    await expect(refresh()).resolves.toMatchObject({
+      status: "FAILED",
+      failedChecks: rest ? [] : [{ name: "test" }],
+    });
+    expect(calls).toEqual(
+      rest ? ["pr view", "api graphql", "api repos/acme/widget/check-runs/1", "pr view"] : ciRefreshBracketCalls,
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi preserves negative diagnostic reuse and approval waiting", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
+    remote.failed = true;
+    await expect(refresh()).resolves.toMatchObject({ status: "FAILED" });
+    expect(calls).toEqual(["pr view", "api graphql", "api repos/acme/widget/check-runs/1", "pr view"]);
+    await expect(refresh(true)).resolves.toMatchObject({ status: "FAILED" });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+    remote.awaitingApproval = true;
+    await expect(refresh()).resolves.toMatchObject({ status: "PENDING", ciApprovalWaiting: true });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi rejects an incomplete page and keeps the shared gate on a diagnostic rate limit", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote, registry } = await ciRefreshBracketFixture(database);
+    remote.hasNextPage = true;
+    await expect(refresh()).rejects.toThrow("pagination cursor is missing");
+    expect(calls).toEqual(["pr view", "api graphql"]);
+    remote.hasNextPage = false;
+    remote.failed = true;
+    remote.diagnosticRateLimited = true;
+    await expect(refresh()).rejects.toBeInstanceOf(GhRateLimitedError);
+    expect(calls).toEqual(["pr view", "api graphql", "api repos/acme/widget/check-runs/1"]);
+    await expect(refresh()).rejects.toBeInstanceOf(GhRateLimitedError);
+    expect(calls).toEqual([]);
+    expect(registry.render()).toContain(
+      'parang_api_requests_total{operation="pr_check_observation",outcome="failure"} 1',
+    );
+    expect(registry.render()).toContain(
+      'parang_api_requests_total{operation="pr_check_observation",outcome="rate_limited"} 1',
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("exact refreshCi clears an obsolete conflict without erasing a newer commit: %s", async (refreshDisplayDuringRead) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { refresh, remote, repositories } = await ciRefreshBracketFixture(database);
+    const replacementBase = "d".repeat(40);
+    const commitConflict = (base: string) => {
+      const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+      if (!authority) throw new Error("expected waiting display authority");
+      expect(
+        repositories.commitWaitingMergeabilityIfCurrent(authority, {
+          headSha,
+          baseSha: base,
+          mergeability: "CONFLICTING",
+          observedAt: new Date().toISOString(),
+        }),
+      ).toBe("applied");
+    };
+    commitConflict(baseSha);
+    const readDisplay = () =>
+      database.sqlite.query("SELECT mergeability, base_sha FROM pull_request_mergeability_display_v1").get();
+    expect(readDisplay()).toEqual({ mergeability: "CONFLICTING", base_sha: baseSha });
+    remote.rollupBase = replacementBase;
+    remote.after = { baseRefOid: replacementBase };
+    if (refreshDisplayDuringRead) remote.onInitialRead = () => commitConflict(replacementBase);
+    await expect(refresh()).rejects.toMatchObject({ kind: "base_drift" });
+    expect(readDisplay()).toMatchObject(
+      refreshDisplayDuringRead ? { mergeability: "CONFLICTING", base_sha: replacementBase } : { mergeability: null },
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test.each(["rollupHead", "rollupBase"] as const)("exact refreshCi refuses A→B→A drift at %s", async (field) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
+    remote[field] = "d".repeat(40);
+    await expect(refresh()).rejects.toThrow(field === "rollupHead" ? "requested exact SHA" : "head or base changed");
+    expect(calls).toEqual(field === "rollupHead" ? ["pr view", "api graphql"] : ciRefreshBracketCalls);
+    remote[field] = field === "rollupHead" ? headSha : baseSha;
+    await expect(refresh()).resolves.toMatchObject({ status: "PASSED", baseSha });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+  } finally {
+    database.close();
+  }
+});
+
+test("concrete control refresh rollup head mismatch diagnoses head drift without promoting evidence or extra reads", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const observedHead = "c".repeat(40);
+    const fixture = await bracketRefreshLifecycleDiagnostic(database, (remote) => {
+      remote.rollupHead = observedHead;
+    });
+    expect(fixture.calls).toEqual(["pr view", "api graphql"]);
+    expect(fixture.diagnoses).toHaveLength(1);
+    expect(fixture.diagnoses[0]).toMatchObject({
+      component: "reconciliation",
+      operation: "refresh",
+      repositoryId: fixture.configured.id,
+      pullRequestNumber: 7,
+      phase: "reread",
+      reason: "head_drift",
+      expectedHeadPrefix: headSha.slice(0, 12),
+      observedHeadPrefix: observedHead.slice(0, 12),
+    });
+    const error = fixture.diagnoses[0]!.error;
+    expect(error).toBeInstanceOf(Error);
+    if (!(error instanceof Error)) throw new Error("Missing diagnostic exception");
+    expect(error.message).toContain("Pull request head does not match the requested exact SHA");
+    assertBracketRefreshDiagnosticDidNotPromote(database, fixture, observedHead);
+  } finally {
+    database.close();
+  }
+});
+
+test("concrete control base recheck head drift diagnoses the PR and prefixes without promoting evidence or extra reads", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const observedHead = "c".repeat(40);
+    const rejectedBase = "d".repeat(40);
+    const fixture = await bracketRefreshLifecycleDiagnostic(database, (remote) => {
+      remote.rollupHead = headSha;
+      remote.rollupBase = rejectedBase;
+      remote.after = { headRefOid: observedHead, baseRefOid: rejectedBase };
+    });
+    expect(fixture.calls).toEqual(ciRefreshBracketCalls);
+    expect(fixture.diagnoses).toHaveLength(1);
+    expect(fixture.diagnoses[0]).toMatchObject({
+      component: "reconciliation",
+      operation: "refresh",
+      repositoryId: fixture.configured.id,
+      pullRequestNumber: 7,
+      phase: "reread",
+      reason: "head_drift",
+      expectedHeadPrefix: headSha.slice(0, 12),
+      observedHeadPrefix: observedHead.slice(0, 12),
+    });
+    const error = fixture.diagnoses[0]!.error;
+    expect(error).toBeInstanceOf(Error);
+    if (!(error instanceof Error)) throw new Error("Missing diagnostic exception");
+    expect(error.message).toContain("Pull request head changed while observing CI");
+    assertBracketRefreshDiagnosticDidNotPromote(database, fixture, observedHead, rejectedBase);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  [{ body: "edited body" }, "description_drift"],
+  [{ state: "CLOSED" }, "state_drift"],
+  [{ isDraft: true }, "draft_drift"],
+  [{ author: { login: "different-author" } }, "state_drift"],
+  [{ headRefOid: "d".repeat(40) }, "head_drift"],
+  [{ baseRefOid: "d".repeat(40) }, "base_drift"],
+] as const)("exact refreshCi rejects drift between initial and final PR views: %j", async (after, kind) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
+    remote.after = after;
+    await expect(refresh()).rejects.toMatchObject({ kind });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  [{ state: "CLOSED" }, { status: "STALE", staleReason: "closed" }],
+  [{ state: "MERGED" }, { status: "MERGED", reviewState: "CHANGES_REQUESTED" }],
+  [{ headRefOid: "d".repeat(40) }, undefined],
+  [{ isDraft: true }, undefined],
+] as const)("exact refreshCi omits CI but preserves terminal history on first view: %j", async (before, ended) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
+    remote.before = before;
+    const observation = await refresh();
+    if (ended === undefined) expect(observation).toBeUndefined();
+    else expect(observation).toMatchObject({ status: "CANCELLED", endedPullRequest: ended });
+    expect(calls).toEqual(
+      ended?.status === "MERGED"
+        ? [
+            "pr view",
+            "api repos/acme/widget/pulls/7/reviews?per_page=100",
+            "api repos/acme/widget/pulls/7",
+            "api repos/acme/widget/pulls/7/commits?per_page=100",
+          ]
+        : ["pr view"],
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi fences an eligible job admitted while the initial read was in flight when its after read fails", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote, repositories } = await ciRefreshBracketFixture(database);
+    const passed = await refresh();
+    if (passed === undefined) throw new Error("expected a passing CI observation to admit during the next read");
+    remote.onInitialRead = () => {
+      expect(processCiObservation(repositories, passed).job).toMatchObject({ state: "QUEUED" });
+    };
+    const failure = new Error("final PR read unavailable");
+    remote.afterError = failure;
+    await expect(refresh()).rejects.toBe(failure);
+    expect(calls).toEqual(ciRefreshBracketCalls);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
+      status: "PENDING",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi revokes carried head A before checks and keeps it hidden when the rollup returns A for expected B", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, configured, refresh, remote, repositories } = await ciRefreshBracketFixture(database);
+    const expectedHead = "d".repeat(40);
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+    const confirmedHead = () =>
+      database.sqlite
+        .query(
+          "SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7 AND confirmed_at IS NOT NULL",
+        )
+        .get(repository.id);
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+    expect(confirmedHead()).toEqual({ head_sha: headSha });
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    remote.before = { headRefOid: expectedHead };
+    remote.rollupHead = headSha;
+    remote.rollupBase = baseSha;
+    let duringChecks: { blocked: boolean; confirmed: unknown } | undefined;
+    remote.onCheckRead = () => {
+      duringChecks = { blocked: card()?.kind === "CI_BLOCKED", confirmed: confirmedHead() };
+    };
+    await expect(refresh(false, expectedHead)).rejects.toThrow("requested exact SHA");
+    expect(calls).toEqual(["pr view", "api graphql"]);
+    expect(duringChecks).toEqual({ blocked: false, confirmed: null });
+    expect(card()?.kind).not.toBe("CI_BLOCKED");
+    expect(confirmedHead()).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+  } finally {
+    database.close();
+  }
+});
+
+test("deferred A→B→A webhook failure flushes the opening B revocation and clears carried A confirmation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+    repositories.upsertRepository(configured);
+    const requestedAt = new Date().toISOString();
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...configured,
+      displayCiObservedAt: requestedAt,
+    });
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    const newHead = "d".repeat(40);
+    const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+    const runner: CommandRunner = async ({ args }) => {
+      const command = args.slice(0, 2).join(" ");
+      switch (command) {
+        case "api user":
+          return result({ id: 101, login: "reviewer" });
+        case "pr view":
+          expect(args[2]).toBe("7");
+          return result({
+            ...pullRequest,
+            headRefOid: newHead,
+            author: { login: pullRequest.authorLogin },
+            reviewRequests: [{ __typename: "User", login: "reviewer" }],
+          });
+        case "api repos/acme/widget/pulls?state=open&per_page=100&page=1":
+          return result([
+            {
+              number: 7,
+              head: { sha: newHead },
+              base: { sha: baseSha },
+              requested_reviewers: [{ login: "reviewer" }],
+              user: { login: pullRequest.authorLogin },
+              draft: false,
+            },
+          ]);
+        case "api repos/acme/widget/pulls/7/reviews?per_page=100":
+        case "api repos/acme/widget/issues/7/timeline?per_page=100":
+          return result([]);
+        case "api graphql": {
+          expect(args).toContain("number=7");
+          const commit = {
+            id: "commit-node-7",
+            oid: headSha,
+            checkSuites: { nodes: [] },
+            statusCheckRollup: {
+              state: "SUCCESS",
+              contexts: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [{ __typename: "StatusContext", context: "build", state: "SUCCESS", targetUrl: null }],
+              },
+            },
+          };
+          return result({
+            data: {
+              repository: {
+                pullRequest: {
+                  headRefOid: headSha,
+                  baseRefOid: baseSha,
+                  commits: { nodes: [{ commit }] },
+                },
+              },
+            },
+          });
+        }
+        default:
+          throw new Error(`unexpected deferred A→B→A command: ${args.join(" ")}`);
+      }
+    };
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+    });
+    await expect(
+      dispatchDaemonWebhook(repositories, runtime, {
+        deliveryId: "deferred-a-b-a-revocation",
+        event: "pull_request",
+        payload: {
+          action: "synchronize",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: newHead }, base: { sha: baseSha } },
+        },
+      } as never),
+    ).rejects.toThrow("requested exact SHA");
+    expect(
+      database.sqlite
+        .query(
+          "SELECT head_sha, confirmed_at FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7",
+        )
+        .get(repository.id),
+    ).toEqual({ head_sha: headSha, confirmed_at: null });
+    expect(card()?.kind).not.toBe("CI_BLOCKED");
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi paused while its closing PR view is in flight records one logical check failure without approval or admission", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote, repositories, registry } = await ciRefreshBracketFixture(database);
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    let pausedDuringClosingRead = false;
+    remote.onClosingRead = () => {
+      expect(calls).toEqual(ciRefreshBracketCalls);
+      pausedDuringClosingRead = true;
+      expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({
+        kind: "updated",
+        managed: false,
+      });
+    };
+    await expect(refresh()).rejects.toThrow("is paused");
+    expect(pausedDuringClosingRead).toBeTrue();
+    expect(calls).toEqual(ciRefreshBracketCalls);
+    const metrics = registry.render();
+    expect(metrics.split("\n").filter((line) => line.includes('operation="pr_check_observation"'))).toEqual([
+      'parang_api_requests_total{operation="pr_check_observation",outcome="failure"} 1',
+    ]);
+    expect(metrics).toContain('parang_api_requests_total{operation="refresh_ci",outcome="failure"} 1');
+    expect(metrics).not.toContain('operation="refresh_ci",outcome="success"');
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 0,
+    });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get()).toEqual({ count: 0 });
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
   } finally {
     database.close();
   }
@@ -9026,6 +10623,7 @@ test.each([
                           id: `commit-node-${number}`,
                           oid: headSha,
                           statusCheckRollup: {
+                            state: failed ? "FAILURE" : "SUCCESS",
                             contexts: {
                               pageInfo: { hasNextPage: false, endCursor: null },
                               nodes: [
@@ -9380,6 +10978,7 @@ test.each([
                           id: `commit-node-${number}`,
                           oid: headSha,
                           statusCheckRollup: {
+                            state: failed && number === 7 ? "FAILURE" : "SUCCESS",
                             contexts: {
                               pageInfo: { hasNextPage: false, endCursor: null },
                               nodes: [
@@ -9708,7 +11307,9 @@ async function pendingCiListFixture(database: ParangDatabase) {
     getPullRequestChecks: async ({ number }, expectedHeadSha) => {
       expect(expectedHeadSha?.toLowerCase()).toBe(views.get(number)!.headRefOid.toLowerCase());
       reads.ci.push(number);
-      return [{ name: "CI", state: "in_progress", bucket: "pending", running: true, link: null, workflow: null }];
+      return ciRollupChecks("PENDING", [
+        { name: "CI", state: "in_progress", bucket: "pending", running: true, link: null, workflow: null },
+      ]);
     },
     getPullRequestReviewRequests: async ({ number }) => {
       reads.timeline.push(number);
@@ -9989,7 +11590,7 @@ test("production isolates a drifting PR from the remaining CI refresh batch", as
       verifyUser: async () => ({ login: "reviewer" }),
       getCoherentPullRequestObservation: async (input: { number: number }) => {
         if (input.number === 7) throw new CoherentPullRequestObservationError("expected_head_mismatch");
-        return { pullRequest: { ...pullRequest, number: 8 }, checks: [], description };
+        return { pullRequest: { ...pullRequest, number: 8 }, checks: ciRollupChecks(null, []), description };
       },
     } as unknown as GhGateway);
     const runtime = await createProductionControlRuntime({
@@ -10036,7 +11637,6 @@ for (const running of [false, true]) {
         }
         const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
         const passed = { name: "CI", state: "success", bucket: "pass", link: null, running: false };
-        const ignored = scenario === "needs-human" || scenario === "marked" || scenario === "removed_request";
         const adverse = {
           name: scenario === "needs-human" || scenario === "removed_request" ? "needs-human" : "contract",
           state: running ? "in_progress" : "failure",
@@ -10045,7 +11645,7 @@ for (const running of [false, true]) {
           running,
           ...(scenario === "marked" ? { needsHuman: true } : {}),
         };
-        let checks = scenario === "ordinary" ? [passed] : [passed, adverse];
+        let checks = ciRollupChecks("SUCCESS", [passed]);
         let assigned = scenario !== "manual";
         let worktrees = 0;
         let launches = 0;
@@ -10114,16 +11714,17 @@ for (const running of [false, true]) {
           });
         }
 
-        // Ordinary CI may regress after admission. The claim, not the claimed
-        // analysis, is gated on it: once observed, the queued review is held.
-        checks = [passed, adverse];
+        // CI may regress after admission. The claim, not the claimed analysis,
+        // is gated on GitHub's raw rollup; #402 keeps needs-human failures
+        // blocking instead of filtering them into a pass.
+        checks = ciRollupChecks(running ? "PENDING" : "FAILURE", [passed, adverse]);
         const expectedCi = {
-          status: ignored ? "PASSED" : running ? "PENDING" : "FAILED",
-          running: !ignored && running,
+          status: running ? "PENDING" : "FAILED",
+          running,
         };
         const regressed = await control.refreshCi(configured, 7, headSha);
         expect(regressed).toMatchObject(expectedCi);
-        if (scenario === "ordinary") expect(processCiObservation(repositories, regressed!).job).toBeNull();
+        if (scenario !== "manual") expect(processCiObservation(repositories, regressed!).job).toBeNull();
         const batch = await control.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
         expect(batch.get(`7:${headSha}`)).toMatchObject(expectedCi);
         if (scenario === "removed_request") assigned = false;
@@ -10137,9 +11738,9 @@ for (const running of [false, true]) {
               execution = await runtime.executeReview(job);
               return execution;
             }),
-          ).toBe(scenario !== "ordinary");
+          ).toBeFalse();
         }
-        const shouldLaunch = scenario !== "ordinary";
+        const shouldLaunch = scenario === "manual";
         expect(worktrees).toBe(shouldLaunch ? 1 : 0);
         expect(launches).toBe(shouldLaunch ? 1 : 0);
         if (shouldLaunch)
@@ -10152,12 +11753,10 @@ for (const running of [false, true]) {
             expect.objectContaining({ headSha, state: "QUEUED" }),
           ]);
         }
-        // A withdrawn same-head assignment still publishes the completed
-        // analysis as a comment; an ordinary CI failure never launches.
+        // Manual authority still publishes the completed analysis as a
+        // comment; an automatic CI failure or pending rollup never launches.
         expect(posts).toBe(shouldLaunch ? 1 : 0);
-        expect(postEvents).toEqual(
-          shouldLaunch ? [scenario === "manual" || scenario === "removed_request" ? "COMMENT" : "APPROVE"] : [],
-        );
+        expect(postEvents).toEqual(shouldLaunch ? ["COMMENT"] : []);
       } finally {
         database.close();
       }
@@ -10183,7 +11782,9 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         requestedAt,
       });
       const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-      const checks = [{ name: "CI", state: bucket, bucket, link: null, running: false }];
+      const checks = ciRollupChecks(bucket === "pending" ? "PENDING" : bucket === "fail" ? "FAILURE" : "SUCCESS", [
+        { name: "CI", state: bucket, bucket, link: null, running: false },
+      ]);
       let launched = 0;
       const gateway = nativeGateway({
         verifyUser: async () => ({ login: "reviewer" }),
@@ -10739,7 +12340,11 @@ for (const outcome of [
             return { login: "reviewer", id: "101" };
           },
           getPullRequest: async () => live(),
-          getCoherentPullRequestObservation: async () => ({ pullRequest: live(), checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest: live(),
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[], stdin?: string | Uint8Array) => {
             if (args.includes("POST")) {
@@ -11752,7 +13357,11 @@ await new Promise(() => {});
             expect(
               repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
             ).toBe("checking");
-            const rotated = { ...configured, requirePassedCi: !configured.requirePassedCi };
+            const rotated = {
+              ...configured,
+              requirePassedCi: !configured.requirePassedCi,
+              ciEnforcementGeneration: 1,
+            };
             const nextReviewConfigId = policyReviewConfigId(rotated, "github.com");
             expect(nextReviewConfigId).not.toBe(configured.reviewConfigId);
             expect(
@@ -11951,7 +13560,11 @@ await new Promise(() => {});
           if (outcome !== "sealed-worktree") {
             const rotated = outcome === "policy-rotation-sealed-worktree";
             if (rotated) {
-              const input = { ...configured, requirePassedCi: !configured.requirePassedCi };
+              const input = {
+                ...configured,
+                requirePassedCi: !configured.requirePassedCi,
+                ciEnforcementGeneration: 1,
+              };
               const nextReviewConfigId = policyReviewConfigId(input, "github.com");
               expect(
                 repositories.applyRepositoryPolicy(repository.id, (current) => ({
@@ -12488,7 +14101,11 @@ await new Promise(() => {});
         const gateway = nativeGateway({
           verifyUser: async () => ({ login: "reviewer", id: "101" }),
           getPullRequest: async () => live,
-          getCoherentPullRequestObservation: async () => ({ pullRequest: live, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest: live,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[], stdin?: string | Uint8Array) => {
             if (args.includes("POST")) {
@@ -12792,7 +14409,7 @@ interface HeadFirstAuthority {
   /** Live pull request state; open unless a test closes it. */
   state?: "OPEN" | "CLOSED";
   /** Exact-head checks GitHub reports; none leaves CI unproven (PENDING). */
-  checks?: readonly { name: string; state: string; bucket: string; link: null; running: boolean }[];
+  checks?: CiRollupChecks<{ name: string; state: string; bucket: string; link: null; running: boolean }>;
 }
 
 interface HeadFirstPost {
@@ -12843,7 +14460,7 @@ async function headFirstReviewHarness(
     getCoherentPullRequestObservation: async () => {
       const live = livePullRequest();
       const description = createDescriptionObservationV1({ title: live.title, body: live.body });
-      const observation = { pullRequest: live, checks: [...(authority.checks ?? [])], description };
+      const observation = { pullRequest: live, checks: authority.checks ?? ciRollupChecks(null, []), description };
       authority.afterCoherentRead?.();
       return observation;
     },
@@ -13125,7 +14742,12 @@ test.each([
     const configured = { ...repository, requirePassedCi: true };
     const sealedEpoch = "2026-09-03T00:00:00.000Z";
     const liveEpoch = rediscovered === "the admitted request" ? sealedEpoch : "2026-09-03T00:05:00.000Z";
-    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch, checks: [] };
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: sealedEpoch,
+      checks: ciRollupChecks(null, []),
+    };
     const harness = await headFirstReviewHarness(repositories, authority, async ({ control }) => {
       // The control loop observes the same passed head again mid-run, with
       // or without a `/re-review` having re-added the request meanwhile.
@@ -13157,7 +14779,9 @@ test.each([
     const unproven = await harness.control.refreshCi(configured, 7, headSha);
     expect(unproven).toMatchObject({ headSha, status: "PENDING" });
     expect(processCiObservation(repositories, unproven!).job).toBeNull();
-    authority.checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    authority.checks = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", link: null, running: false },
+    ]);
     const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch, configured);
 
     expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
@@ -13229,7 +14853,14 @@ test("#73 head-first: a review published under a superseded same-head request ep
     const liveEpoch = "2026-09-03T00:05:00.000Z";
     const submittedAt = "2026-09-03T00:30:00.000Z";
     const laterEpoch = "2026-09-03T00:45:00.000Z";
-    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch, reviews: [] };
+    const configured = { ...repository, requirePassedCi: true, requiredCiChecks: ["CI"] };
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: sealedEpoch,
+      reviews: [],
+      checks: ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }]),
+    };
     // GitHub consumes the reviewer's request when the review is submitted and
     // lists the submitted review from then on.
     authority.onPost = (post) => {
@@ -13265,9 +14896,9 @@ test("#73 head-first: a review published under a superseded same-head request ep
       // and the control loop projects the newer request before the POST.
       authority.requestedAt = liveEpoch;
       observeRequest(liveEpoch);
-      expect(await pollPendingCiOnce(repositories, control)).toHaveLength(1);
+      expect(await pollPendingCiOnce(repositories, control, configured)).toHaveLength(1);
     });
-    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch, configured);
 
     expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
     expect(harness.posts).toHaveLength(1);
@@ -13281,7 +14912,7 @@ test("#73 head-first: a review published under a superseded same-head request ep
     // The author edits the PR description before open-PR discovery runs
     // again; the CI poller and the worker each get another turn.
     authority.body = `${pullRequest.body}\n\nEdited after the review was published.`;
-    const repolled = await pollPendingCiOnce(repositories, harness.control);
+    const repolled = await pollPendingCiOnce(repositories, harness.control, configured);
     await runOneReview(repositories, harness.runtime.executeReview);
     expect(harness.posts).toHaveLength(1);
     expect(harness.launches()).toBe(1);
@@ -13295,7 +14926,7 @@ test("#73 head-first: a review published under a superseded same-head request ep
     authority.requested = true;
     authority.requestedAt = laterEpoch;
     observeRequest(laterEpoch);
-    expect(await pollPendingCiOnce(repositories, harness.control)).toHaveLength(1);
+    expect(await pollPendingCiOnce(repositories, harness.control, configured)).toHaveLength(1);
     expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
       expect.objectContaining({ id: job.id, headSha, state: "QUEUED", requestEpoch: laterEpoch }),
     ]);
@@ -13304,7 +14935,7 @@ test("#73 head-first: a review published under a superseded same-head request ep
     expect(harness.posts).toHaveLength(2);
     expect(harness.posts[1]).toMatchObject({ event: "APPROVE", commit_id: headSha });
     expect(requestRow()).toEqual({ request_epoch: laterEpoch, cleared_reason: "review_submitted" });
-    expect(await pollPendingCiOnce(repositories, harness.control)).toEqual([]);
+    expect(await pollPendingCiOnce(repositories, harness.control, configured)).toEqual([]);
     expect(activeReviewJobs(database, repositories, repository.id)).toEqual([]);
   } finally {
     database.close();
@@ -13459,9 +15090,15 @@ test("inner CI confirmation drift remains a worker read failure without admittin
     markLocalReady(repositories);
     const epoch = "2026-09-03T00:00:00.000Z",
       advanced = "f".repeat(40);
-    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const configured = { ...repository, requirePassedCi: true, requiredCiChecks: ["CI"] };
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: epoch,
+      checks: ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }]),
+    };
     const harness = await headFirstReviewHarness(repositories, authority);
-    const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch, configured);
     let prReads = 0;
     const concrete = createGhGateway({ kind: "github_user", token: "token" }, async ({ args }) => {
       let result: unknown;
@@ -13487,6 +15124,7 @@ test("inner CI confirmation drift remains a worker read failure without admittin
                         id: "commit",
                         oid: headSha,
                         statusCheckRollup: {
+                          state: "EXPECTED",
                           contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
                         },
                       },
@@ -13700,7 +15338,7 @@ test.each([
       headSha,
       requested: true,
       requestedAt: epoch,
-      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+      checks: ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }]),
     };
     let replacementReadFailed = false;
     const advancedJobs = () =>
@@ -13889,7 +15527,13 @@ test.each([
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    const configured = { ...repository, githubHost: "github.com", useWebhook: true };
+    const configured = {
+      ...repository,
+      githubHost: "github.com",
+      useWebhook: true,
+      requirePassedCi: true,
+      requiredCiChecks: ["CI"],
+    };
     repositories.upsertRepository(configured);
     const manualEpoch = "2026-09-03T00:00:00.000Z";
     // Nobody is assigned on GitHub and no request projection was ever recorded.
@@ -13898,7 +15542,7 @@ test.each([
       headSha,
       requested: false,
       requestedAt: manualEpoch,
-      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+      checks: ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }]),
     };
     const harness = await headFirstReviewHarness(repositories, authority);
     let manual: ReviewJob | undefined;
@@ -14017,7 +15661,7 @@ test.each([
       headSha,
       requested: true,
       requestedAt: sealedEpoch,
-      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+      checks: ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }]),
     };
     let stopWorker: (() => Promise<void>) | undefined;
     const harness = await headFirstReviewHarness(repositories, authority, async () => {
@@ -14116,12 +15760,14 @@ test.each([
     markLocalReady(repositories);
     const configured = { ...repository, requirePassedCi: true };
     const sealedEpoch = "2026-09-03T00:00:00.000Z";
-    const passed = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const passed = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", link: null, running: false },
+    ]);
     const authority: HeadFirstAuthority = {
       headSha,
       requested: true,
       requestedAt: sealedEpoch,
-      checks: history === "passed only" ? passed : [],
+      checks: history === "passed only" ? passed : ciRollupChecks(null, []),
     };
     let stopWorker: (() => Promise<void>) | undefined;
     const harness = await headFirstReviewHarness(repositories, authority, async () => {
@@ -14182,7 +15828,7 @@ test.each([
 });
 
 interface UnresolvedPostLive {
-  checks: { name: string; state: string; bucket: string; link: null; running: boolean }[];
+  checks: CiRollupChecks<{ name: string; state: string; bucket: string; link: null; running: boolean }>;
   title: string;
   failPost: boolean;
   remoteReviews: unknown[];
@@ -14190,7 +15836,12 @@ interface UnresolvedPostLive {
 
 /** Real control and worker runtimes over one gateway whose review POST outcome can be lost. */
 async function unresolvedPostHarness(repositories: Repositories, requestedAt: string) {
-  const live: UnresolvedPostLive = { checks: [], title: pullRequest.title, failPost: true, remoteReviews: [] };
+  const live: UnresolvedPostLive = {
+    checks: ciRollupChecks(null, []),
+    title: pullRequest.title,
+    failPost: true,
+    remoteReviews: [],
+  };
   const counts = { launches: 0, posts: 0, workerReads: 0, reconciliationReads: 0 };
   const postedBodies: string[] = [];
   let workerActive = false;
@@ -14347,8 +15998,12 @@ test.each([
     const repositories = new Repositories(database);
     markLocalReady(repositories);
     const requestedAt = "2026-09-03T00:00:00.000Z";
+    const configured = { ...repository, requirePassedCi: true };
     const harness = await unresolvedPostHarness(repositories, requestedAt);
-    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt);
+    harness.live.checks = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", link: null, running: false },
+    ]);
+    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt, configured);
 
     // The POST outcome is lost: the action is ambiguous and reconciliation owns it.
     expect(await harness.workerPass()).toBeTrue();
@@ -14362,7 +16017,9 @@ test.each([
 
     // A check changes state, so the CI authorization fingerprint changes while
     // the prior POST is still unresolved. Repeated control passes observe it.
-    harness.live.checks = [{ name: "lint", state: "SUCCESS", bucket: "pass", link: null, running: false }];
+    harness.live.checks = ciRollupChecks("SUCCESS", [
+      { name: "lint", state: "SUCCESS", bucket: "pass", link: null, running: false },
+    ]);
     await harness.controlPass();
     await harness.controlPass();
     expect(harness.counts.reconciliationReads).toBe(1);
@@ -14544,7 +16201,11 @@ test("a worker shutdown during the checkout's git fetch stops the fetch and requ
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         runReviewSession: async () => {
@@ -14636,7 +16297,11 @@ for (const failure of ["fetch", "exit"] as const)
           gateway: nativeGateway({
             verifyUser: async () => ({ login: "reviewer" }),
             getPullRequest: async () => pullRequest,
-            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: ciRollupChecks(null, []),
+              description,
+            }),
             getPullRequestReviews: async () => [],
           } as unknown as GhGateway),
           runReviewSession: async ({ cwd }) => {
@@ -14754,7 +16419,11 @@ for (const failure of ["init", "marker"] as const)
           gateway: nativeGateway({
             verifyUser: async () => ({ login: "reviewer" }),
             getPullRequest: async () => pullRequest,
-            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: ciRollupChecks(null, []),
+              description,
+            }),
             getPullRequestReviews: async () => [],
           } as unknown as GhGateway),
           runReviewSession: async () => {
@@ -14884,7 +16553,11 @@ test("a review process that refuses its configuration fails at once instead of r
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         runReviewSession: async ({ cwd }) => {
@@ -15271,7 +16944,7 @@ test("edited assignment revalidation revokes a confirmed head after authenticate
       }),
       getCoherentPullRequestObservation: async () => ({
         pullRequest,
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description: createDescriptionObservationV1(pullRequest),
       }),
     } as unknown as GhGateway);
@@ -15318,7 +16991,7 @@ test("one accepted deferred read batch settles only its latest observed head", a
       getPullRequest: async () => ({ ...pullRequest, headRefOid: currentHead }),
       getCoherentPullRequestObservation: async () => ({
         pullRequest: { ...pullRequest, headRefOid: currentHead },
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description: createDescriptionObservationV1(pullRequest),
       }),
     } as unknown as GhGateway);
@@ -15347,6 +17020,440 @@ test("one accepted deferred read batch settles only its latest observed head", a
         .query("SELECT confirmed_at FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
         .get(repository.id),
     ).toEqual({ confirmed_at: null });
+  } finally {
+    database.close();
+  }
+});
+
+function productionCheckRun(id: number, name: string, overrides: Readonly<Record<string, unknown>> = {}) {
+  return {
+    __typename: "CheckRun",
+    databaseId: id,
+    name,
+    completedAt: "2026-12-17T05:36:49Z",
+    status: "COMPLETED",
+    conclusion: "SUCCESS",
+    detailsUrl: null,
+    checkSuite: { workflowRun: null },
+    ...overrides,
+  };
+}
+
+function productionRollup(
+  state: unknown,
+  contexts: readonly unknown[],
+  hasNextPage = false,
+  endCursor: string | null = null,
+) {
+  return {
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid: headSha,
+          baseRefOid: baseSha,
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  id: "commit-node",
+                  oid: headSha,
+                  statusCheckRollup: {
+                    state,
+                    contexts: { pageInfo: { hasNextPage, endCursor }, nodes: contexts },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+}
+
+function productionRollupPage(
+  state: unknown,
+  contexts: readonly unknown[],
+  hasNextPage = false,
+  endCursor: string | null = null,
+) {
+  return {
+    data: {
+      node: {
+        oid: headSha,
+        statusCheckRollup: {
+          state,
+          contexts: { pageInfo: { hasNextPage, endCursor }, nodes: contexts },
+        },
+      },
+    },
+  };
+}
+
+function productionPullRequestView() {
+  return {
+    number: pullRequest.number,
+    author: { login: pullRequest.authorLogin },
+    reviewRequests: [{ __typename: "User", login: "reviewer" }],
+    headRefOid: pullRequest.headRefOid,
+    baseRefOid: pullRequest.baseRefOid,
+    baseRefName: pullRequest.baseRefName,
+    title: pullRequest.title,
+    body: pullRequest.body,
+    state: pullRequest.state,
+    isDraft: pullRequest.isDraft,
+    mergeable: pullRequest.mergeable,
+  };
+}
+
+async function productionCiControl(repositories: Repositories, respondGraphQl: (args: readonly string[]) => unknown) {
+  const calls: string[][] = [];
+  const gateway = createGhGateway({ kind: "github_user", token: "github-token" }, async ({ args }) => {
+    calls.push([...args]);
+    if (args[0] === "api" && args[1] === "user") {
+      return { exitCode: 0, stdout: JSON.stringify({ login: "reviewer", id: 101 }), stderr: "" };
+    }
+    if (args[0] === "pr" && args[1] === "view") {
+      return { exitCode: 0, stdout: JSON.stringify(productionPullRequestView()), stderr: "" };
+    }
+    if (args[0] === "api" && args[1] === "graphql") {
+      return { exitCode: 0, stdout: JSON.stringify(respondGraphQl(args)), stderr: "" };
+    }
+    if (args[0] === "api") {
+      const detail = args[1]?.match(/^repos\/acme\/widget\/check-runs\/(\d+)$/);
+      if (detail) {
+        const id = Number(detail[1]);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id,
+            head_sha: headSha,
+            output: { title: null, summary: null, text: null, annotations_count: 0 },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[1]?.includes("/annotations?")) return { exitCode: 0, stdout: "[]", stderr: "" };
+    }
+    throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+  });
+  const control = await createProductionControlRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+    seams: { gateway },
+  });
+  return { control, calls };
+}
+
+function seedProductionCiRequest(repositories: Repositories, configured: typeof repository) {
+  repositories.upsertRepository(configured);
+  markLocalReady(repositories);
+  const requestedAt = new Date().toISOString();
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestAuthority: "assignment",
+    requestedAt,
+    requestEpoch: requestedAt,
+  });
+}
+
+test.each([
+  "rest_check_runs",
+  "graphql_status_check_rollup",
+] as const)("#402 actual gateway #729 FAILURE rollup renders one Inactive CI failed card and admits nothing (%s)", async (ciSource) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true, ciSource, githubHost: "github.com" };
+    seedProductionCiRequest(repositories, configured);
+    const contexts = [
+      productionCheckRun(101, "darwin-arm64", {
+        conclusion: "CANCELLED",
+        completedAt: "2026-12-17T05:10:08Z",
+      }),
+      productionCheckRun(102, "darwin-arm64", {
+        conclusion: "SUCCESS",
+        completedAt: "2026-12-17T05:36:49Z",
+      }),
+      ...Array.from({ length: 6 }, (_, index) => productionCheckRun(103 + index, `check-${index + 1}`)),
+    ];
+    const { control, calls } = await productionCiControl(repositories, () => productionRollup("FAILURE", contexts));
+    const observation = await control.refreshCi(configured, 7, headSha);
+    expect(observation).toMatchObject({ headSha, status: "FAILED", running: false });
+    expect(observation?.failedChecks).toEqual([]);
+    expect(processCiObservation(repositories, observation!).job).toBeNull();
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_notices_v1").get()).toEqual({
+      count: 0,
+    });
+    const cards = repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED", headSha });
+    expect(calls.filter((args) => args[0] === "api" && args[1] === "graphql")).toHaveLength(1);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "rest_check_runs",
+  "graphql_status_check_rollup",
+] as const)("#402 actual gateway FAILURE with unfinished paginated contexts renders one Inactive CI failed card (%s)", async (ciSource) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true, ciSource, githubHost: "github.com" };
+    seedProductionCiRequest(repositories, configured);
+    const firstPage = [
+      ...Array.from({ length: 98 }, (_, index) => productionCheckRun(index + 1, `ok-${index + 1}`)),
+      productionCheckRun(201, "gate-a", { conclusion: "FAILURE" }),
+      productionCheckRun(202, "gate-b", { conclusion: "FAILURE" }),
+    ];
+    const secondPage = [
+      ...Array.from({ length: 28 }, (_, index) => productionCheckRun(300 + index, `later-${index + 1}`)),
+      productionCheckRun(401, "queued-gate", { status: "QUEUED", conclusion: null, completedAt: null }),
+      productionCheckRun(402, "waiting-gate", { status: "WAITING", conclusion: null, completedAt: null }),
+      productionCheckRun(403, "running-gate", { status: "IN_PROGRESS", conclusion: null, completedAt: null }),
+    ];
+    const { control, calls } = await productionCiControl(repositories, (args) => {
+      if (!args.some((arg) => arg.startsWith("after="))) {
+        return productionRollup("FAILURE", firstPage, true, "cursor-1");
+      }
+      expect(args).toContain("after=cursor-1");
+      return productionRollupPage("FAILURE", secondPage);
+    });
+    const observation = await control.refreshCi(configured, 7, headSha);
+    expect(observation).toMatchObject({ headSha, status: "FAILED", running: true });
+    expect(observation?.failedChecks?.map((check) => check.name)).toEqual(["gate-a", "gate-b"]);
+    expect(processCiObservation(repositories, observation!).job).toBeNull();
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    const cards = repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED", headSha });
+    expect(calls.filter((args) => args[0] === "api" && args[1] === "graphql")).toHaveLength(2);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "rest_check_runs",
+  "graphql_status_check_rollup",
+] as const)("#402 actual gateway rejects rollup state drift during pagination without creating CI authority (%s)", async (ciSource) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true, ciSource, githubHost: "github.com" };
+    seedProductionCiRequest(repositories, configured);
+    const { control, calls } = await productionCiControl(repositories, (args) => {
+      if (!args.some((arg) => arg.startsWith("after="))) {
+        return productionRollup(
+          "FAILURE",
+          [productionCheckRun(1, "gate", { conclusion: "FAILURE" })],
+          true,
+          "cursor-1",
+        );
+      }
+      expect(args).toContain("after=cursor-1");
+      return productionRollupPage("SUCCESS", [productionCheckRun(2, "later")]);
+    });
+    await expect(control.refreshCi(configured, 7, headSha)).rejects.toThrow();
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_notices_v1").get()).toEqual({
+      count: 0,
+    });
+    const cards = repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "REVIEW REQUESTED" });
+    expect(cards[0]?.kind).not.toBe("CI_BLOCKED");
+    expect(calls.filter((args) => args[0] === "api" && args[1] === "graphql")).toHaveLength(2);
+  } finally {
+    database.close();
+  }
+});
+
+test("non-bracket REST and GraphQL observation callbacks stay single and a rollup mismatch preserves the confirmed head", async () => {
+  for (const ciSource of ["rest_check_runs", "graphql_status_check_rollup"] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const configured = { ...repository, ciSource, requirePassedCi: true, githubHost: "github.com" };
+      repositories.upsertRepository(configured);
+      const requestedAt = new Date().toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+        ...configured,
+        displayCiObservedAt: requestedAt,
+      });
+      const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+      expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+      const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+      const confirmedHead = () =>
+        database.sqlite
+          .query(
+            "SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7 AND confirmed_at IS NOT NULL",
+          )
+          .get(repository.id);
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      expect(confirmedHead()).toEqual({ head_sha: headSha });
+      const remote = { rollupHead: headSha };
+      const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+      const runner: CommandRunner = async ({ args }) => {
+        if (args[0] === "api" && args[1] === "user") return result({ id: 101, login: "reviewer" });
+        if (args[0] === "pr" && args[1] === "view") {
+          expect(args[2]).toBe("7");
+          return result({
+            ...pullRequest,
+            author: { login: pullRequest.authorLogin },
+            reviewRequests: [{ __typename: "User", login: "reviewer" }],
+          });
+        }
+        if (args[0] === "api" && args[1] === "graphql") {
+          expect(args).toContain("number=7");
+          const commit = {
+            id: "commit-node-7",
+            oid: remote.rollupHead,
+            statusCheckRollup: {
+              state: "SUCCESS",
+              contexts: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [{ __typename: "StatusContext", context: "build", state: "SUCCESS", targetUrl: null }],
+              },
+            },
+          };
+          return result({
+            data: {
+              repository: {
+                pullRequest: {
+                  headRefOid: remote.rollupHead,
+                  baseRefOid: baseSha,
+                  commits: { nodes: [{ commit }] },
+                },
+              },
+            },
+          });
+        }
+        throw new Error(`unexpected non-bracket observation command: ${args.join(" ")}`);
+      };
+      const concrete = createGhGateway({ kind: "github_user", token: "token" }, runner);
+      const observedCallbacks: string[] = [];
+      const track = (onHeadRead?: (headSha: string) => void) => {
+        if (onHeadRead === undefined) return undefined;
+        return (sha: string) => {
+          observedCallbacks.push(sha);
+          onHeadRead(sha);
+        };
+      };
+      const gateway = nativeGateway({
+        ...concrete,
+        getPullRequestRestChecks: async (pr, expectedHeadSha, reuseNegativeDiagnostics, onHeadRead) =>
+          concrete.getPullRequestRestChecks!(pr, expectedHeadSha, reuseNegativeDiagnostics, track(onHeadRead)),
+        getPullRequestGraphQlChecks: async (pr, expectedHeadSha, onHeadRead) =>
+          concrete.getPullRequestGraphQlChecks!(pr, expectedHeadSha, track(onHeadRead)),
+      });
+      const runtime = await createProductionControlRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+        seams: { gateway },
+      });
+      const refresh = () => runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
+      const passed = await refresh();
+      expect(passed.get(`7:${headSha}`)).toMatchObject({ status: "PASSED", headSha });
+      expect(observedCallbacks).toEqual([headSha]);
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+      observedCallbacks.length = 0;
+      remote.rollupHead = "c".repeat(40);
+      await expect(refresh()).rejects.toThrow("requested exact SHA");
+      expect(observedCallbacks).toEqual([]);
+      expect(confirmedHead()).toEqual({ head_sha: headSha });
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("#399 standalone refreshCi reports an opening head mismatch without changing its result, display, or reads", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const fixture = await ciRefreshBracketFixture(database);
+    const { calls, configured, remote, repositories, runtime } = fixture;
+    const observedHead = "c".repeat(40);
+    const display = () =>
+      database.sqlite
+        .query(
+          "SELECT mergeability FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = 7",
+        )
+        .get(configured.id);
+    const authority = repositories.captureWaitingMergeabilityAuthority(configured.id, 7, headSha);
+    if (!authority) throw new Error("expected waiting display authority");
+    expect(
+      repositories.commitWaitingMergeabilityIfCurrent(authority, {
+        headSha,
+        baseSha,
+        mergeability: "CONFLICTING",
+        observedAt: new Date().toISOString(),
+      }),
+    ).toBe("applied");
+    expect(display()).toMatchObject({ mergeability: "CONFLICTING" });
+    remote.before = { headRefOid: observedHead };
+    calls.length = 0;
+    const reported: { repositoryId: string; error: unknown }[] = [];
+    const observation = await runtime.refreshCi(configured, 7, headSha, false, {
+      reportCoherentDiagnostic: (repositoryId, error) => reported.push({ repositoryId, error }),
+    });
+    expect(observation).toBeUndefined();
+    expect(calls).toEqual(["pr view"]);
+    expect(display()).toMatchObject({ mergeability: null });
+    expect(reported).toHaveLength(1);
+    expect(reported[0]).toMatchObject({ repositoryId: configured.id });
+    expect(reported[0]!.error).toBeInstanceOf(Error);
+    expect(coherentPullRequestDiagnosticOf(reported[0]!.error)).toMatchObject({
+      pullRequestNumber: 7,
+      phase: "initial_head",
+      reason: "expected_head_mismatch",
+      expectedHeadPrefix: headSha.slice(0, 12),
+      observedHeadPrefix: observedHead.slice(0, 12),
+    });
+    expect(calls).toEqual(["pr view"]);
+
+    // A newer open request for the same pull request supersedes this pending head.
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha: "d".repeat(40),
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt: "2026-12-02T00:00:00.000Z",
+      requestEpoch: "2026-12-02T00:00:00.000Z",
+    });
+    calls.length = 0;
+    await expect(
+      runtime.refreshCi(configured, 7, headSha, false, {
+        reportCoherentDiagnostic: (repositoryId, error) => reported.push({ repositoryId, error }),
+      }),
+    ).resolves.toBeUndefined();
+    expect(calls).toEqual(["pr view"]);
+    expect(reported).toHaveLength(1);
   } finally {
     database.close();
   }

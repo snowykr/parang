@@ -15,6 +15,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { testTls } from "./fixtures/tls.js";
 
@@ -254,6 +255,7 @@ test("authenticated status redacts credential-bearing worker errors", async () =
       policyDigest: repository.policyDigest,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!job) throw new Error("Expected queued review");
     markLocalReady(repositories);
@@ -316,6 +318,7 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
     policyDigest: repository.policyDigest,
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
+    ...ciProof("SUCCESS", "SATISFIED"),
   });
   if (!job) throw new Error("Expected queued review");
   database.sqlite.query("UPDATE review_jobs SET request_authority = 'manual' WHERE id = ?").run(job.id);
@@ -396,6 +399,7 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
           baseSha: "b".repeat(40),
           reviewConfigId: repository.reviewConfigId,
           policyDigest: "d".repeat(64),
+          ...ciProof("SUCCESS", "SATISFIED"),
           observedDescriptionDigest: description.observedDescriptionDigest,
           projectionDigest: description.projection.projectionDigest,
         },

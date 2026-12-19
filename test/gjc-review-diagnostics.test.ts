@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bindDispatchedToolIdentity, markNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-identity";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import {
@@ -12,8 +13,13 @@ import {
   type ReviewExecutionDiagnostics,
 } from "../src/runtime/gjc-review-diagnostics.js";
 import {
+  REVIEW_CRITIC_AXES,
   REVIEW_CRITIC_FAILURE_CAUSES,
   REVIEW_PROVIDER_FAILURE_CLASSES,
+  type ReviewCriticControlAttempt,
+  type ReviewCriticControlRecovery,
+  ReviewCriticEvidence,
+  type ReviewCriticEvidenceSummary,
   type ReviewCriticFailureCause,
   type ReviewCriticFailures,
 } from "../src/runtime/gjc-review-evidence.js";
@@ -39,6 +45,17 @@ function failures(
 
 const secret = "credential-secret-prose-DO-NOT-RETAIN";
 const sessionId = "df5311b2-3a0e-4e3b-bc34-a1d2e3f45678";
+// The bounded pre-cohort control recovery shape pinned for #397.
+const CONTROL_RECOVERY_LIMIT = 16;
+function emptyControlRecovery(): ReviewCriticControlRecovery {
+  return {
+    limit: CONTROL_RECOVERY_LIMIT,
+    omittedAttempts: 0,
+    attempts: [],
+    replacement: { scheduled: 0, axes: [] },
+    outcome: "none",
+  };
+}
 
 function fixture() {
   let time = 0;
@@ -634,6 +651,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
   let statuses = [];
   const handlers = new Map();
   const session = {
+    agent: {},
     sessionId: ${JSON.stringify(sessionId)}, state: { messages: [] },
     subscribe: (fn) => { listener = fn; return () => { listener = undefined; }; },
     getSubagentLifecycleStatuses: () => statuses,
@@ -772,6 +790,7 @@ test.each([
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures(byCause),
+    controlRecovery: emptyControlRecovery(),
   });
   expect(result.snapshot?.steering).toEqual({
     turns: REVIEW_STEERING_TURN_LIMIT,
@@ -830,12 +849,14 @@ test("records the critic evidence rule and failure counts and still parses earli
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures(),
+    controlRecovery: emptyControlRecovery(),
   });
   const counted = {
     rejection: "replacement_limit",
     unscheduledInitialCalls: 2,
     lastRefusal: "spawn_gate",
     criticFailures: failures({ retry_exhausted: 2, yield_aborted: 1 }, 3, { rate_limit: 1 }),
+    controlRecovery: { ...richControlRecovery(), outcome: "rejected" },
   } as const;
   observer.setCriticEvidence(counted);
   const snapshot = observer.snapshot();
@@ -884,6 +905,315 @@ test("records the critic evidence rule and failure counts and still parses earli
     expect(() => parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence })).toThrow(
       "Invalid review execution diagnostics",
     );
+});
+
+const recoveredControlAttempts: ReviewCriticControlAttempt[] = [
+  {
+    order: 1,
+    phase: "launch",
+    action: "steer",
+    proof: "blocked_before_dispatch",
+    missingAxes: [...REVIEW_CRITIC_AXES],
+    watchdog: null,
+  },
+  {
+    order: 2,
+    phase: "replacement",
+    action: "resume",
+    proof: "blocked_before_dispatch",
+    missingAxes: ["A5"],
+    watchdog: "stall",
+  },
+  {
+    order: 3,
+    phase: "replacement",
+    action: "missing_or_unknown",
+    proof: "unknown",
+    missingAxes: ["A5"],
+    watchdog: "runtime",
+  },
+];
+
+const richControlRecovery = (): ReviewCriticControlRecovery => ({
+  limit: CONTROL_RECOVERY_LIMIT,
+  omittedAttempts: 0,
+  attempts: recoveredControlAttempts.map((attempt) => ({ ...attempt, missingAxes: [...attempt.missingAxes] })),
+  replacement: { scheduled: 1, axes: ["A5"] },
+  outcome: "recovered",
+});
+
+test("records bounded control recovery, detects changes only from it and still parses artifacts without it", () => {
+  const { observer } = fixture();
+  const base = {
+    rejection: null,
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures: failures(),
+    controlRecovery: emptyControlRecovery(),
+  };
+  expect(observer.snapshot().criticEvidence).toEqual(base);
+  const withRecovery = { ...base, controlRecovery: richControlRecovery() };
+  observer.setCriticEvidence(withRecovery);
+  expect(observer.snapshot().criticEvidence).toEqual(withRecovery);
+  // A change only in control recovery must not be swallowed by change detection.
+  const changed: ReviewCriticEvidenceSummary = {
+    ...base,
+    controlRecovery: {
+      ...richControlRecovery(),
+      attempts: [
+        ...richControlRecovery().attempts,
+        {
+          order: 4,
+          phase: "replacement",
+          action: "pause",
+          proof: "dispatched",
+          missingAxes: [],
+          watchdog: null,
+        },
+      ],
+      outcome: "rejected",
+    },
+  };
+  observer.setCriticEvidence(changed);
+  expect(observer.snapshot().criticEvidence).toEqual(changed);
+  // The observer keeps its own copy of the bounded records and axes.
+  Object.assign(changed.controlRecovery.attempts[0]!, { proof: secret });
+  changed.controlRecovery.replacement.axes.push("A1");
+  const snapshot = observer.snapshot();
+  expect(JSON.stringify(snapshot)).not.toContain(secret);
+  expect(snapshot.criticEvidence?.controlRecovery.replacement.axes).toEqual(["A5"]);
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).criticEvidence).toBeDefined();
+  // A file written before control recovery existed stays readable.
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, any>;
+  delete legacy.criticEvidence.controlRecovery;
+  const parsedLegacy = parseReviewExecutionDiagnostics(legacy);
+  expect(parsedLegacy.criticEvidence).toBeDefined();
+  expect(parsedLegacy.criticEvidence?.controlRecovery).toBeUndefined();
+});
+
+test("control recovery proof uses trusted SDK identity and stays separate from the first terminal rejection", () => {
+  const controlEvent = (action: string) =>
+    ({
+      type: "tool_execution_start",
+      toolCallId: secret,
+      toolName: "subagent",
+      args: { action, id: secret, ids: [secret], message: secret, prompt: secret },
+    }) as unknown as AgentSessionEvent;
+
+  const blockedEvent = controlEvent("steer");
+  markNonDispatchedToolEvent(blockedEvent);
+  const blockedEvidence = new ReviewCriticEvidence(() => []);
+  blockedEvidence.observeSession(blockedEvent);
+  const blocked = blockedEvidence.summary();
+  expect(blocked.rejection).toBeNull();
+  expect(blocked.controlRecovery).toEqual({
+    limit: CONTROL_RECOVERY_LIMIT,
+    omittedAttempts: 0,
+    attempts: [
+      {
+        order: 1,
+        phase: "launch",
+        action: "steer",
+        proof: "blocked_before_dispatch",
+        missingAxes: [...REVIEW_CRITIC_AXES],
+        watchdog: null,
+      },
+    ],
+    replacement: { scheduled: 0, axes: [] },
+    outcome: "pending",
+  });
+
+  // No SDK identity: the rejection is terminal and proof is unknown, not dispatched.
+  const unknownEvidence = new ReviewCriticEvidence(() => []);
+  expect(() => unknownEvidence.observeSession(controlEvent("pause"))).toThrow(
+    "Review required critic evidence is incomplete or invalid",
+  );
+  const unknown = unknownEvidence.summary();
+  expect(unknown.rejection).toBe("subagent_action");
+  expect(unknown.controlRecovery.attempts[0]!).toMatchObject({
+    action: "pause",
+    proof: "unknown",
+    missingAxes: [...REVIEW_CRITIC_AXES],
+  });
+  expect(unknown.controlRecovery.outcome).toBe("rejected");
+
+  // A bound dispatched identity is distinguishable from an unmarked rejection.
+  const dispatchedEvent = controlEvent("cancel");
+  bindDispatchedToolIdentity(dispatchedEvent, {});
+  const dispatchedEvidence = new ReviewCriticEvidence(() => []);
+  expect(() => dispatchedEvidence.observeSession(dispatchedEvent)).toThrow(
+    "Review required critic evidence is incomplete or invalid",
+  );
+  const dispatched = dispatchedEvidence.summary();
+  expect(dispatched.rejection).toBe("subagent_action");
+  expect(dispatched.controlRecovery.attempts[0]!).toMatchObject({ action: "cancel", proof: "dispatched" });
+  expect(dispatched.controlRecovery.outcome).toBe("rejected");
+});
+
+test("control recovery diagnostics retain only closed fields and never raw control arguments", () => {
+  const rawId = "raw-child-id-DO-NOT-RETAIN";
+  const rawMessage = "raw-steer-message-DO-NOT-RETAIN";
+  const rawPrompt = "raw-assignment-prompt-DO-NOT-RETAIN";
+  const event = {
+    type: "tool_execution_start",
+    toolCallId: rawId,
+    toolName: "subagent",
+    args: { action: "steer", id: rawId, ids: [rawId], message: rawMessage, prompt: rawPrompt },
+  } as unknown as AgentSessionEvent;
+  markNonDispatchedToolEvent(event);
+  const evidence = new ReviewCriticEvidence(() => []);
+  evidence.observeSession(event);
+  const { observer, saved } = fixture();
+  observer.setCriticEvidence(evidence.summary());
+  observer.finish("error");
+  const snapshot = parseReviewExecutionDiagnostics(saved());
+  const serialized = JSON.stringify(snapshot);
+  for (const value of [rawId, rawMessage, rawPrompt, secret]) expect(serialized).not.toContain(value);
+  expect(snapshot.criticEvidence?.controlRecovery).toEqual({
+    limit: CONTROL_RECOVERY_LIMIT,
+    omittedAttempts: 0,
+    attempts: [
+      {
+        order: 1,
+        phase: "launch",
+        action: "steer",
+        proof: "blocked_before_dispatch",
+        missingAxes: [...REVIEW_CRITIC_AXES],
+        watchdog: null,
+      },
+    ],
+    replacement: { scheduled: 0, axes: [] },
+    outcome: "pending",
+  });
+  expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(32_768);
+});
+
+test("strict parser rejects malformed control recovery shapes, ordering, bounds and inconsistent replacement facts", () => {
+  const { observer } = fixture();
+  observer.setCriticEvidence({
+    rejection: null,
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures: failures(),
+    controlRecovery: richControlRecovery(),
+  });
+  const base = JSON.parse(JSON.stringify(observer.snapshot())) as Record<string, any>;
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(base)))).toBeDefined();
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(base))).criticEvidence!.controlRecovery).toEqual(
+    richControlRecovery(),
+  );
+  const bounded = JSON.parse(JSON.stringify(base)) as Record<string, any>;
+  bounded.criticEvidence.controlRecovery.attempts = Array.from({ length: CONTROL_RECOVERY_LIMIT }, (_, index) => ({
+    ...recoveredControlAttempts[0],
+    order: index + 1,
+  }));
+  bounded.criticEvidence.controlRecovery.omittedAttempts = 2;
+  expect(parseReviewExecutionDiagnostics(bounded).criticEvidence!.controlRecovery.attempts).toHaveLength(
+    CONTROL_RECOVERY_LIMIT,
+  );
+  const mutations: Array<(value: Record<string, any>) => void> = [
+    (value) => {
+      value.criticEvidence.controlRecovery = null;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery = {};
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.extra = secret;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.limit = CONTROL_RECOVERY_LIMIT - 1;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.omittedAttempts = -1;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.omittedAttempts = 1.5;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts = {};
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts = Array.from(
+        { length: CONTROL_RECOVERY_LIMIT + 1 },
+        (_, index) => ({
+          ...recoveredControlAttempts[0],
+          order: index + 1,
+        }),
+      );
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].extra = secret;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].order = 0;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[1].order = value.criticEvidence.controlRecovery.attempts[0].order;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].order = 4;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].order = 1.5;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].phase = secret;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].action = secret;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].proof = secret;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].missingAxes = ["A6"];
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].missingAxes = ["A5", "A5"];
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].missingAxes = ["A2", "A1"];
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].missingAxes = "A5";
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.attempts[0].watchdog = secret;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.replacement = null;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.replacement.extra = 1;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.replacement.scheduled = -1;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.replacement.axes = ["A6"];
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.replacement.axes = ["A2", "A1"];
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.replacement = { scheduled: 0, axes: ["A5"] };
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.replacement = { scheduled: 1, axes: [] };
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.outcome = secret;
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.outcome = null;
+    },
+  ];
+  for (const mutate of mutations) {
+    const value = JSON.parse(JSON.stringify(base)) as Record<string, any>;
+    mutate(value);
+    expect(() => parseReviewExecutionDiagnostics(value)).toThrow("Invalid review execution diagnostics");
+  }
 });
 
 test("records watchdog cancellations by reason and still parses artifacts written before the field existed", () => {
@@ -941,4 +1271,264 @@ test("records steering counts and still parses artifacts written before the fiel
     expect(() => parseReviewExecutionDiagnostics({ ...snapshot, steering })).toThrow(
       "Invalid review execution diagnostics",
     );
+});
+
+// #268 first qualification layer: a bounded `progress` diagnostic derived from
+// the real SDK observer callbacks. It keeps closed phases, stable child digests,
+// sequences and coarse retry kinds, never raw events, identifiers or arguments.
+function criticProgress(id: string, fields: Record<string, unknown> = {}) {
+  return {
+    index: 0,
+    agent: "critic",
+    agentSource: "bundled",
+    task: secret,
+    assignment: secret,
+    progress: {
+      index: 0,
+      id,
+      agent: "critic",
+      agentSource: "bundled",
+      status: "running",
+      task: secret,
+      recentTools: [],
+      recentOutput: [],
+      toolCount: 1,
+      tokens: 1,
+      cost: 0,
+      durationMs: 0,
+      ...fields,
+    },
+  };
+}
+
+test("progress diagnostics follow existing callbacks, count required-axis milestones once and leave generation unknown", () => {
+  const { observer, advance, saved, writes } = fixture();
+  observer.setSessionId(sessionId);
+  expect(parseReviewExecutionDiagnostics(observer.snapshot()).progress).toEqual({
+    version: 1,
+    producerSeq: 0,
+    milestoneSeq: 0,
+    phase: "unknown",
+    phaseStartedAtMs: 0,
+    lastMilestoneAtMs: null,
+    requiredAxesCompleted: 0,
+    childLimit: 16,
+    omittedChildren: 0,
+    children: [],
+  });
+  observer.stage("prompt");
+  observer.observeSession({
+    type: "tool_execution_start",
+    toolCallId: secret,
+    toolName: "subagent",
+    args: { action: "await", ids: [secret], timeout_ms: 1_000 },
+    intent: secret,
+  } satisfies AgentSessionEvent);
+  let progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.phase).toBe("awaiting_children");
+  const childId = "0-Session123.0-A1";
+  observer.observeLifecycle({ id: childId, agent: "critic", status: "started", index: 0, description: secret });
+  advance(100);
+  observer.observeProgress(criticProgress(childId, { currentTool: "read", currentToolArgs: secret }));
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.children).toEqual([
+    {
+      idDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      role: "critic",
+      axis: "A1",
+      generation: null,
+      phase: "tool_running",
+      status: "running",
+      retryKind: null,
+      firstObservedAtMs: 0,
+      lastObservedAtMs: 100,
+      terminalAtMs: null,
+    },
+  ]);
+  const digest = progress.children[0]!.idDigest;
+  // Raw child events carry no job generation and must not be joined by index,
+  // role or task text; only identified lifecycle/progress snapshots move state.
+  observer.observeChildEvent({
+    id: childId,
+    index: 0,
+    agent: "critic",
+    task: secret,
+    assignment: secret,
+    event: { type: "tool_execution_start", toolName: "bash", args: { command: secret } },
+  });
+  advance(100);
+  observer.observeProgress(criticProgress(childId, { currentTool: "read", currentToolArgs: secret }));
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.children).toHaveLength(1);
+  expect(progress.children[0]!.idDigest).toBe(digest);
+  expect(progress.children[0]!.phase).toBe("tool_running");
+  expect(progress.milestoneSeq).toBe(0);
+  advance(100);
+  observer.observeProgress(
+    criticProgress(childId, {
+      retryState: {
+        attempt: 1,
+        maxAttempts: 2,
+        kind: "provider_error",
+        delayMs: 1_000,
+        errorMessage: secret,
+        startedAtMs: 0,
+      },
+    }),
+  );
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.children[0]).toMatchObject({
+    phase: "retry_backoff",
+    retryKind: "upstream_error",
+    status: "running",
+    terminalAtMs: null,
+  });
+  expect(progress.milestoneSeq).toBe(0);
+  advance(100);
+  observer.observeProgress(
+    criticProgress(childId, {
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: { markdown: secret } }] },
+    }),
+  );
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  // The gate needs both the accepted progress and the lifecycle completion.
+  expect(progress.requiredAxesCompleted).toBe(0);
+  expect(progress.milestoneSeq).toBe(0);
+  advance(100);
+  observer.observeLifecycle({ id: childId, agent: "critic", status: "completed", index: 0 });
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.requiredAxesCompleted).toBe(1);
+  expect(progress.milestoneSeq).toBe(1);
+  expect(progress.lastMilestoneAtMs).toBe(500);
+  expect(progress.children[0]).toMatchObject({ status: "completed", phase: "terminal" });
+  expect(progress.children[0]!.terminalAtMs).not.toBeNull();
+  // Late duplicate progress and raw traffic do not advance the milestone again.
+  advance(100);
+  observer.observeProgress(
+    criticProgress(childId, {
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: { markdown: secret } }] },
+    }),
+  );
+  observer.observeChildEvent({ id: childId, index: 0, agent: "critic", event: { type: "message_update" } });
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.requiredAxesCompleted).toBe(1);
+  expect(progress.milestoneSeq).toBe(1);
+  observer.finish("completed", true);
+  const snapshot = parseReviewExecutionDiagnostics(saved());
+  expect(snapshot.progress!.phase).toBe("terminal");
+  expect(snapshot.progress!.producerSeq).toBe(writes());
+  expect(snapshot.progress!.children[0]).toMatchObject({
+    idDigest: digest,
+    status: "completed",
+    phase: "terminal",
+    generation: null,
+  });
+  const serialized = JSON.stringify(snapshot.progress);
+  expect(serialized).not.toContain(secret);
+  expect(serialized).not.toContain("currentTool");
+  expect(serialized).not.toContain("retryState");
+  expect(serialized).not.toContain("errorMessage");
+});
+
+test("progress diagnostics bound child state and reject malformed shapes while parsing older artifacts", () => {
+  const { observer, advance } = fixture();
+  for (let i = 0; i < 20; i += 1)
+    observer.observeLifecycle({
+      id: `0-Session123.${i}-A${(i % 5) + 1}`,
+      agent: "critic",
+      status: "started",
+      index: i,
+    });
+  advance(50);
+  const snapshot = parseReviewExecutionDiagnostics(observer.snapshot());
+  expect(snapshot.progress!.childLimit).toBe(16);
+  expect(snapshot.progress!.children).toHaveLength(16);
+  expect(snapshot.progress!.omittedChildren).toBe(4);
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  delete legacy.progress;
+  expect(parseReviewExecutionDiagnostics(legacy).progress).toBeUndefined();
+  const numericGeneration = observer.snapshot();
+  numericGeneration.progress!.children[0]!.generation = 7;
+  expect(parseReviewExecutionDiagnostics(numericGeneration).progress!.children[0]!.generation).toBe(7);
+  const mutations: Array<(value: Record<string, any>) => void> = [
+    (value) => {
+      value.progress = null;
+    },
+    (value) => {
+      value.progress.version = 2;
+    },
+    (value) => {
+      value.progress.phase = secret;
+    },
+    (value) => {
+      value.progress.producerSeq = -1;
+    },
+    (value) => {
+      value.progress.milestoneSeq = -1;
+    },
+    (value) => {
+      value.progress.phaseStartedAtMs = value.elapsedMs + 1;
+    },
+    (value) => {
+      value.progress.lastMilestoneAtMs = 0;
+    },
+    (value) => {
+      value.progress.requiredAxesCompleted = 6;
+    },
+    (value) => {
+      value.progress.childLimit = 15;
+    },
+    (value) => {
+      value.progress.omittedChildren = -1;
+    },
+    (value) => {
+      value.progress.children = Array(17).fill(value.progress.children[0]);
+    },
+    (value) => {
+      value.progress.children[0].idDigest = secret;
+    },
+    (value) => {
+      value.progress.children[0].role = "coordinator";
+    },
+    (value) => {
+      value.progress.children[0].axis = secret;
+    },
+    (value) => {
+      value.progress.children[0].generation = -1;
+    },
+    (value) => {
+      value.progress.children[0].phase = secret;
+    },
+    (value) => {
+      value.progress.children[0].status = secret;
+    },
+    (value) => {
+      value.progress.children[0].retryKind = secret;
+    },
+    (value) => {
+      value.progress.children[0].retryKind = "upstream_error";
+    },
+    (value) => {
+      value.progress.children[0].firstObservedAtMs = value.elapsedMs + 1;
+    },
+    (value) => {
+      value.progress.children[0].lastObservedAtMs = value.elapsedMs + 1;
+    },
+    (value) => {
+      value.progress.children[0].terminalAtMs = 0;
+    },
+    (value) => {
+      value.progress.children[1] = value.progress.children[0];
+    },
+    (value) => {
+      value.progress.extra = secret;
+    },
+  ];
+  for (const mutate of mutations) {
+    const value = observer.snapshot() as unknown as Record<string, any>;
+    mutate(value);
+    expect(() => parseReviewExecutionDiagnostics(value)).toThrow("Invalid review execution diagnostics");
+  }
 });

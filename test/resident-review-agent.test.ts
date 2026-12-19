@@ -32,6 +32,7 @@ import {
   DIRECT_PREPARATION_DRAIN_MARGIN_MS,
   encodeReviewAgentFrame,
   expiredWithoutAnalysisResult,
+  REVIEW_PROGRESS_EXTENSION_MS,
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
@@ -4758,7 +4759,8 @@ test("execution cutoff starts at first admission and duplicate start and reconci
     expect((await peer.next("start_ack")).executionClock).toEqual(first.executionClock);
     peer.send({ version: 1, type: "reconcile", attempts: [id] });
     expect((await peer.next("reconcile_ack")).attempts[0]?.executionClock).toEqual(first.executionClock);
-    clock = 89999;
+    // The soft deadline holds for the bounded one-time decision window.
+    clock = 104999;
     resident.tick();
     expect(execution?.aborted).toBeFalse();
     clock++;
@@ -4835,7 +4837,8 @@ test("a supervised 324-second preparation leaves the entire hour for execution",
       expect(receipt?.state).toBe("running");
       expect(receipt?.executionClock).toEqual(first.executionClock);
     }
-    clock = 3_923_999;
+    // The soft deadline at 3,924,000 holds for the 15-second decision window.
+    clock = 3_938_999;
     resident.tick();
     expect(execution?.aborted).toBeFalse();
     clock++;
@@ -4844,6 +4847,393 @@ test("a supervised 324-second preparation leaves the entire hour for execution",
     expect(launches).toBe(1);
   } finally {
     verified.resolve();
+    finish.resolve();
+  }
+});
+
+const PROGRESS_EXTENSION_CAPABILITY = "review_progress_extension_v1";
+const PROGRESS_DECISION_WINDOW_MS = 15_000;
+function progressDescriptor(authorizationMs = 300_000, timeoutMs = 60_000): ReviewAttemptDescriptor {
+  const base = descriptor();
+  return { ...base, limits: { ...base.limits, timeoutMs, authorizationMs } };
+}
+function qualifyingProgress() {
+  return {
+    verdict: "running" as const,
+    producerSeq: 7,
+    milestoneSeq: 3,
+    milestoneAgeMs: 1_250,
+    reason: "qualifying_progress" as const,
+    phase: "tool_running" as const,
+  };
+}
+
+const progressGrantFields = {
+  nonce: "nonce-1",
+  producerSeq: 7,
+  milestoneSeq: 3,
+  grantId: "grant-1",
+  extensionMs: REVIEW_PROGRESS_EXTENSION_MS,
+} as const;
+function progressGrantMessage(id: {
+  attemptId: string;
+  descriptorDigest: string;
+}): Extract<ReviewAgentMessage, { type: "extension_grant" }> {
+  return {
+    version: 1,
+    type: "extension_grant",
+    ...id,
+    agentIncarnation: "boot-1",
+    ...progressGrantFields,
+  };
+}
+function progressExtensionAck(id: {
+  attemptId: string;
+  descriptorDigest: string;
+}): Extract<ReviewAgentMessage, { type: "extension_ack" }> {
+  return {
+    version: 1,
+    type: "extension_ack",
+    ...id,
+    agentIncarnation: "boot-1",
+    ...progressGrantFields,
+  };
+}
+function progressStatusRequest(
+  id: { attemptId: string; descriptorDigest: string },
+  nonce = progressGrantFields.nonce,
+): Extract<ReviewAgentMessage, { type: "status_request" }> {
+  return { version: 1, type: "status_request", ...id, agentIncarnation: "boot-1", nonce };
+}
+
+test("resident preholds the soft deadline once and applies one extension to the exact soft+30m cap", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  const registered = Promise.withResolvers<void>();
+  let execution: AbortSignal | undefined;
+  let launches = 0;
+  const { resident, peer } = await fixture(
+    async ({ signal, registerProgressCheck }) => {
+      launches++;
+      execution = signal;
+      registerProgressCheck?.(qualifyingProgress);
+      registered.resolve();
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", PROGRESS_EXTENSION_CAPABILITY],
+      supervisorAlive: () => true,
+    },
+  );
+  try {
+    const d = progressDescriptor();
+    const id = await prepared(peer, d);
+    const start = { version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest } as const;
+    peer.send(start);
+    const first = await peer.next("start_ack");
+    await registered.promise;
+    expect(first.executionClock?.durationMs).toBe(60_000);
+
+    clock = 60_000;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    await peer.next("heartbeat");
+    peer.send(progressStatusRequest(id));
+    expect(await peer.next("status_response")).toEqual({
+      version: 1,
+      type: "status_response",
+      ...id,
+      agentIncarnation: "boot-1",
+      nonce: progressGrantFields.nonce,
+      ...qualifyingProgress(),
+    });
+
+    clock = 61_000;
+    peer.send(progressGrantMessage(id));
+    expect(await peer.next("extension_ack")).toEqual(progressExtensionAck(id));
+    // Replayed direct_start still uses the original clock and never launches again.
+    peer.send(start);
+    expect(await peer.next("start_ack")).toMatchObject({ ...id, state: "running" });
+    expect(launches).toBe(1);
+
+    const authorize = async (at: number) => {
+      clock = at;
+      resident.tick();
+      const heartbeat = await peer.next("heartbeat");
+      peer.send({
+        version: 1,
+        type: "authorize",
+        ...id,
+        agentIncarnation: "boot-1",
+        authorizationMs: 300_000,
+        supervisorSequence: heartbeat.supervisorSequence,
+      });
+      peer.send({ version: 1, type: "reconcile", attempts: [id] });
+      await peer.next("reconcile_ack");
+    };
+    for (const at of [240_000, 480_000, 720_000, 960_000, 1_200_000, 1_440_000, 1_680_000]) await authorize(at);
+    clock = 60_000 + REVIEW_PROGRESS_EXTENSION_MS - 1;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    clock = 60_000 + REVIEW_PROGRESS_EXTENSION_MS;
+    resident.tick();
+    expect(execution?.aborted).toBeTrue();
+    expect(launches).toBe(1);
+    expect(resident["journal"].extensionGrant(d.attemptId, id.descriptorDigest)).toMatchObject({
+      grantId: progressGrantFields.grantId,
+      softDeadlineMs: first.executionClock!.deadlineMs,
+      extensionDeadlineMs: first.executionClock!.deadlineMs + REVIEW_PROGRESS_EXTENSION_MS,
+    });
+  } finally {
+    finish.resolve();
+  }
+});
+
+test("expired decision hold and expired authorization reject late grants without extension or extra launch", async () => {
+  for (const variant of ["decision_hold", "authorization"] as const) {
+    let clock = 0;
+    const finish = Promise.withResolvers<void>();
+    const registered = Promise.withResolvers<void>();
+    let execution: AbortSignal | undefined;
+    let launches = 0;
+    const { resident, peer } = await fixture(
+      async ({ signal, registerProgressCheck }) => {
+        launches++;
+        execution = signal;
+        registerProgressCheck?.(qualifyingProgress);
+        registered.resolve();
+        await finish.promise;
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      { now: () => clock, capabilities: ["ready", PROGRESS_EXTENSION_CAPABILITY] },
+    );
+    try {
+      const d = progressDescriptor(variant === "authorization" ? 70_000 : 300_000);
+      const id = await prepared(peer, d);
+      peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+      await peer.next("start_ack");
+      await registered.promise;
+      clock = 60_000;
+      peer.send(progressStatusRequest(id));
+      expect((await peer.next("status_response")).verdict).toBe("running");
+      clock = variant === "authorization" ? 70_000 : 60_000 + PROGRESS_DECISION_WINDOW_MS;
+      peer.send(progressGrantMessage(id));
+      peer.send({ version: 1, type: "reconcile", attempts: [id] });
+      const entry = (await peer.next("reconcile_ack")).attempts[0]!;
+      expect(entry.state).toBe("cancelling");
+      expect(peer.messages.some((message) => message.type === "extension_ack")).toBeFalse();
+      expect(resident["journal"].extensionGrant(d.attemptId, id.descriptorDigest)).toBeNull();
+      expect(execution?.aborted).toBeTrue();
+      expect(launches).toBe(1);
+    } finally {
+      finish.resolve();
+    }
+  }
+});
+
+test("an applied extension never extends the original short authorization lease", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  const registered = Promise.withResolvers<void>();
+  let execution: AbortSignal | undefined;
+  const { resident, peer } = await fixture(
+    async ({ signal, registerProgressCheck }) => {
+      execution = signal;
+      registerProgressCheck?.(qualifyingProgress);
+      registered.resolve();
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { now: () => clock, capabilities: ["ready", PROGRESS_EXTENSION_CAPABILITY] },
+  );
+  try {
+    const d = progressDescriptor(90_000);
+    const id = await prepared(peer, d);
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await peer.next("start_ack");
+    await registered.promise;
+    clock = 60_000;
+    peer.send(progressStatusRequest(id));
+    await peer.next("status_response");
+    clock = 61_000;
+    peer.send(progressGrantMessage(id));
+    expect(await peer.next("extension_ack")).toEqual(progressExtensionAck(id));
+    clock = 89_999;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    clock = 90_000;
+    resident.tick();
+    expect(execution?.aborted).toBeTrue();
+    expect(resident["journal"].extensionGrant(d.attemptId, id.descriptorDigest)?.grantId).toBe(
+      progressGrantFields.grantId,
+    );
+  } finally {
+    finish.resolve();
+  }
+});
+
+test("lost extension ACK replays one exact receipt through reconcile and duplicate grant without relaunch", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  const registered = Promise.withResolvers<void>();
+  let launches = 0;
+  const { resident, peer } = await fixture(
+    async ({ registerProgressCheck }) => {
+      launches++;
+      registerProgressCheck?.(qualifyingProgress);
+      registered.resolve();
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { now: () => clock, capabilities: ["ready", PROGRESS_EXTENSION_CAPABILITY] },
+  );
+  const target = resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+  const send = target.send.bind(resident);
+  let dropped = false;
+  const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+    if (message.type === "extension_ack" && !dropped) {
+      dropped = true;
+      return;
+    }
+    send(socket, message);
+  });
+  try {
+    const d = progressDescriptor();
+    const id = await prepared(peer, d);
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await peer.next("start_ack");
+    await registered.promise;
+    clock = 60_000;
+    peer.send(progressStatusRequest(id));
+    await peer.next("status_response");
+    clock = 61_000;
+    peer.send(progressGrantMessage(id));
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await peer.next("reconcile_ack")).attempts[0]?.extensionGrant).toEqual({
+      ...id,
+      agentIncarnation: "boot-1",
+      ...progressGrantFields,
+    });
+    expect(dropped).toBeTrue();
+    expect(resident["journal"].extensionGrant(d.attemptId, id.descriptorDigest)).not.toBeNull();
+
+    peer.socket.destroy();
+    const reconnected = new Peer(resident.socketPath);
+    await reconnected.next("hello");
+    reconnected.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await reconnected.next("reconcile_ack")).attempts[0]).toMatchObject({
+      ...id,
+      state: "running",
+      extensionGrant: { ...id, agentIncarnation: "boot-1", ...progressGrantFields },
+    });
+    clock = 80_000;
+    reconnected.send(progressGrantMessage(id));
+    expect(await reconnected.next("extension_ack")).toEqual(progressExtensionAck(id));
+    expect(resident["running"].get(d.attemptId)?.deadline).toBe(60_000 + REVIEW_PROGRESS_EXTENSION_MS);
+    expect(launches).toBe(1);
+    expect(resident["journal"].occupied(d.environmentId)).toBe(1);
+  } finally {
+    sendSpy.mockRestore();
+    finish.resolve();
+  }
+});
+
+test("drained attempt reports terminal status and never accepts a retired-authority grant", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  const registered = Promise.withResolvers<void>();
+  let launches = 0;
+  const { resident, peer } = await fixture(
+    async ({ registerProgressCheck }) => {
+      launches++;
+      registerProgressCheck?.(qualifyingProgress);
+      registered.resolve();
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { now: () => clock, capabilities: ["ready", PROGRESS_EXTENSION_CAPABILITY] },
+  );
+  try {
+    const d = progressDescriptor();
+    const id = await prepared(peer, d);
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await peer.next("start_ack");
+    await registered.promise;
+    finish.resolve();
+    await peer.next("result");
+    expect((await peer.next("cancel_ack")).state).toBe("drained");
+    clock = 60_000;
+    peer.send(progressStatusRequest(id));
+    expect(await peer.next("status_response")).toEqual({
+      version: 1,
+      type: "status_response",
+      ...id,
+      agentIncarnation: "boot-1",
+      nonce: progressGrantFields.nonce,
+      verdict: "terminal",
+      producerSeq: 0,
+      milestoneSeq: 0,
+      milestoneAgeMs: null,
+      reason: "terminal_result",
+      phase: "terminal",
+    });
+    peer.send(progressGrantMessage(id));
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await peer.next("reconcile_ack")).attempts[0]?.extensionGrant).toBeUndefined();
+    expect(peer.messages.some((message) => message.type === "extension_ack")).toBeFalse();
+    expect(resident["journal"].extensionGrant(d.attemptId, id.descriptorDigest)).toBeNull();
+    expect(launches).toBe(1);
+    expect(peer.socket.destroyed).toBeFalse();
+  } finally {
+    finish.resolve();
+  }
+});
+
+test("status before progress registration reports unknown/missing and cannot support a grant", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let launches = 0;
+  const { resident, peer } = await fixture(
+    async () => {
+      launches++;
+      entered.resolve();
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { now: () => clock, capabilities: ["ready", PROGRESS_EXTENSION_CAPABILITY] },
+  );
+  try {
+    const d = progressDescriptor();
+    const id = await prepared(peer, d);
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await peer.next("start_ack");
+    await entered.promise;
+    clock = 60_000;
+    peer.send(progressStatusRequest(id));
+    expect(await peer.next("status_response")).toEqual({
+      version: 1,
+      type: "status_response",
+      ...id,
+      agentIncarnation: "boot-1",
+      nonce: progressGrantFields.nonce,
+      verdict: "unknown",
+      producerSeq: 0,
+      milestoneSeq: 0,
+      milestoneAgeMs: null,
+      reason: "missing",
+      phase: "unknown",
+    });
+    clock = 61_000;
+    peer.send(progressGrantMessage(id));
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await peer.next("reconcile_ack")).attempts[0]?.state).toBe("running");
+    expect(peer.messages.some((message) => message.type === "extension_ack")).toBeFalse();
+    expect(resident["journal"].extensionGrant(d.attemptId, id.descriptorDigest)).toBeNull();
+    expect(launches).toBe(1);
+  } finally {
     finish.resolve();
   }
 });
@@ -5082,7 +5472,13 @@ test("expiry after commit or just before executor preserves custody without laun
     for (const expiry of ["preparation", "authorization", "execution"] as const) {
       let clock = 0;
       // Admission ends the drain margin, so the whole authority is left to expire.
-      const expiresAt = expiry === "authorization" ? DIRECT_PREPARATION_DRAIN_MARGIN_MS + 1_000 : 1_000;
+      // Execution expiry includes the bounded soft-deadline decision hold.
+      const expiresAt =
+        expiry === "authorization"
+          ? DIRECT_PREPARATION_DRAIN_MARGIN_MS + 1_000
+          : expiry === "execution"
+            ? 1_000 + 15_000
+            : 1_000;
       let launches = 0;
       const f = await fixture(
         async () => {
@@ -5172,14 +5568,14 @@ test.skipIf(process.platform !== "linux")(
         const start = journal.start.bind(journal);
         const startSpy = spyOn(journal, "start").mockImplementation((...args) => {
           const result = start(...args);
-          if (edge === "commit") clock = 1_000;
+          if (edge === "commit") clock = 1_000 + 15_000;
           return result;
         });
         const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
         const send = target.send.bind(f.resident);
         const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
           send(socket, message);
-          if (edge === "executor" && message.type === "start_ack") clock = 1_000;
+          if (edge === "executor" && message.type === "start_ack") clock = 1_000 + 15_000;
         });
         try {
           f.peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
