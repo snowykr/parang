@@ -2826,12 +2826,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     this.clearExecutionTimer(task);
     if (this.stopped || task.settled || task.executionExpired || task.abort.signal.aborted || !task.executionClock)
       return;
-    const target = task.executionExtension
-      ? task.executionExtension.hardDeadlineAt
-      : task.executionDecision
-        ? task.executionDecision.deadlineAt
-        : this.softDeadlineAt(task);
-    const delay = Math.max(0, target - this.monotonicNow());
+    const delay = Math.max(0, this.executionDeadlineAt(task) - this.monotonicNow());
     const timer = setTimeout(() => {
       if (task.executionTimer !== timer) return;
       delete task.executionTimer;
@@ -2842,19 +2837,24 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     timer.unref?.();
     task.executionTimer = timer;
   }
+  private executionDeadlineAt(task: Attempt): number {
+    if (task.executionExtension)
+      return task.executionExtension.acknowledged
+        ? task.executionExtension.hardDeadlineAt
+        : task.executionExtension.softDeadlineAt + EXECUTION_DECISION_WINDOW_MS;
+    if (task.executionDecision) return task.executionDecision.deadlineAt;
+    return this.softDeadlineAt(task);
+  }
   private executionDeadlineReached(task: Attempt): boolean {
     if (!task.executionClock) return false;
-    const now = this.monotonicNow();
-    if (task.executionExtension) return now >= task.executionExtension.hardDeadlineAt;
-    if (task.executionDecision) return now >= task.executionDecision.deadlineAt;
-    return now >= this.softDeadlineAt(task);
+    return this.monotonicNow() >= this.executionDeadlineAt(task);
   }
   private enforceExecutionDeadline(task: Attempt): boolean {
     if (task.settled || task.executionExpired) return true;
     if (!task.executionClock) return false;
     const now = this.monotonicNow();
     if (task.executionExtension) {
-      if (now >= task.executionExtension.hardDeadlineAt) {
+      if (now >= this.executionDeadlineAt(task)) {
         this.expireExecution(task);
         return true;
       }
@@ -3116,7 +3116,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       const afterAwaitNowMs = this.executionDecisionNowMs(decision, softDeadlineMs);
       if (
         this.monotonicNow() >= decision.deadlineAt ||
-        afterAwaitNowMs > softDeadlineMs + EXECUTION_DECISION_WINDOW_MS
+        afterAwaitNowMs >= softDeadlineMs + EXECUTION_DECISION_WINDOW_MS
       ) {
         this.rejectExecutionDecision(task, decision, "expired_decision_window", baseLog, afterAwaitNowMs);
         return;
@@ -3278,6 +3278,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       this.traceProgressDecision(task, { ...baseLog, granted: false, reason: "grant_record_conflict" });
       return;
     }
+    if (this.monotonicNow() >= decision.deadlineAt) {
+      this.rejectExecutionDecision(
+        task,
+        decision,
+        "expired_decision_window",
+        baseLog,
+        this.executionDecisionNowMs(decision, softDeadlineMs),
+      );
+      return;
+    }
     const hardDeadlineAt = decision.softDeadlineAt + REVIEW_PROGRESS_EXTENSION_MS;
     delete task.executionDecision;
     task.executionExtension = {
@@ -3376,6 +3386,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           grantId: extension.grantId,
           source: "reconcile",
         });
+        this.armExecutionTimer(task);
       }
       return true;
     }
@@ -3409,6 +3420,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       grantId: grant.grantId,
       acknowledgedAtMs: this.monotonicNow(),
     });
+    this.armExecutionTimer(task);
   }
   private recordProgressRejection(
     task: Attempt,

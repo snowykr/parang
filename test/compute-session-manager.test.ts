@@ -10208,6 +10208,275 @@ test("#268 a terminal SSH result during the soft-deadline decision completes nor
   }
 });
 
+test("#419 writer-lock wait across extension decision cutoff must not persist or adopt a late grant without resident ack", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-grant-cutoff-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const repositories = seedControllerAttempt(database, descriptorDigest, false);
+  const initialNow = Date.now();
+  database.sqlite
+    .query("UPDATE repositories SET review_config_id=?,policy_digest=? WHERE id='repo'")
+    .run("c".repeat(64), policyDigest);
+  database.sqlite
+    .query("UPDATE review_jobs SET policy_digest=?,lease_expires_at=? WHERE id='job'")
+    .run(policyDigest, new Date(initialNow + 10 * 60_000).toISOString());
+  database.sqlite.exec(`UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL,
+      configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native')`);
+  const softMs = 3_600_000;
+  const decisionWindowMs = 15_000;
+  const decisionMarginMs = 100;
+  const holdLockMs = 750;
+  let frozenNow = initialNow + 1_000;
+  let live = false;
+  let liveOrigin = 0;
+  const currentNow = (): number => frozenNow + (live ? Math.floor(performance.now() - liveOrigin) : 0);
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = new Map<unknown, SoftDeadlineTimerEntry>();
+  const flush = async (): Promise<void> => {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    await Bun.sleep(2);
+  };
+  const clockSpy = spyOn(Date, "now").mockImplementation(currentNow);
+  const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 15_000) {
+      const handle: { unref: () => unknown; ref: () => unknown } = { unref: () => handle, ref: () => handle };
+      timers.set(handle, { handle, due: currentNow() + milliseconds, callback, args });
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(((handle: unknown) => {
+    if (timers.delete(handle)) return;
+    originalClearTimeout(handle as ReturnType<typeof setTimeout>);
+  }) as typeof clearTimeout);
+  let executionClock: { startedAtMs: number; durationMs: number; deadlineMs: number } | undefined;
+  let admittedSoftDeadlineAt: number | undefined;
+  let expired = 0;
+  let residentLateRejections = 0;
+  let extensionAcks = 0;
+  let lockResult:
+    | {
+        readonly inputNow: number;
+        readonly softDeadlineMs: number;
+        readonly waitedMs: number;
+        readonly afterNow: number;
+      }
+    | undefined;
+  const statusRequests: Extract<ReviewAgentMessage, { type: "status_request" }>[] = [];
+  const extensionGrants: Extract<ReviewAgentMessage, { type: "extension_grant" }>[] = [];
+  const progressEvents: Readonly<Record<string, unknown>>[] = [];
+  const abort = new AbortController();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let sessionFixture: ReturnType<typeof fixture> | undefined;
+  try {
+    const source = await evidence();
+    const f = fixture({
+      hello: { ...hello, clockSampleMs: currentNow() },
+      options: {
+        ...controllerCallbacks(repositories),
+        monotonicNow: currentNow,
+        responseTimeoutMs: 2_000,
+        livenessTimeoutMs: 30_000,
+        reconnectBaseMs: 1,
+        reconnectMaxMs: 2,
+        random: () => 0.5,
+        logAttemptEvent: (event, fields) => {
+          if (event === "compute_attempt_progress_decision") progressEvents.push(fields);
+        },
+        recordExecutionExtension: (input) => {
+          const inputNow = input.now!;
+          const waitStartedAt = performance.now();
+          liveOrigin = performance.now();
+          live = true;
+          const record = repositories.recordReviewExtensionGrant(input);
+          const waitedMs = performance.now() - waitStartedAt;
+          const afterNow = currentNow();
+          frozenNow = afterNow;
+          live = false;
+          lockResult = {
+            inputNow,
+            softDeadlineMs: input.softDeadlineMs,
+            waitedMs,
+            afterNow,
+          };
+          return record;
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((attempt) => ({
+              ...attempt,
+              state: executionClock === undefined ? ("preparing" as const) : ("running" as const),
+              resultDigest: null,
+              ...(executionClock === undefined ? {} : { executionClock }),
+            })),
+          });
+        if (message.type === "direct_prepare")
+          transport.emit({
+            version: 1,
+            type: "direct_ready",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+          });
+        if (message.type === "direct_start") {
+          const startedAtMs = currentNow();
+          executionClock = { startedAtMs, durationMs: softMs, deadlineMs: startedAtMs + softMs };
+          transport.emit({
+            version: 1,
+            type: "start_ack",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            state: "running",
+            executionClock,
+          });
+        }
+        if (message.type === "status_request") statusRequests.push(message);
+        if (message.type === "extension_grant") {
+          extensionGrants.push(message);
+          if (admittedSoftDeadlineAt !== undefined && currentNow() > admittedSoftDeadlineAt + decisionWindowMs) {
+            residentLateRejections += 1;
+            return;
+          }
+          extensionAcks += 1;
+          transport.emit({
+            version: 1,
+            type: "extension_ack",
+            attemptId: message.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            agentIncarnation: message.agentIncarnation,
+            nonce: message.nonce,
+            producerSeq: message.producerSeq,
+            milestoneSeq: message.milestoneSeq,
+            grantId: message.grantId,
+            extensionMs: message.extensionMs,
+          });
+        }
+      },
+    });
+    sessionFixture = f;
+    await f.manager.poll();
+    await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+    const completion = f.manager
+      .execute({
+        ...computeInput(source, abort.signal),
+        executionTimeoutMs: softMs,
+        onExecutionAdmitted: (remaining) => {
+          admittedSoftDeadlineAt ??= currentNow() + remaining;
+        },
+        onExecutionExpired: () => {
+          expired += 1;
+        },
+      })
+      .catch((error: unknown) => error);
+    void completion;
+    await until(
+      () =>
+        executionClock !== undefined &&
+        repositories.computeEnvironments.listReservations("remote")[0]?.state === "RUNNING" &&
+        admittedSoftDeadlineAt !== undefined,
+    );
+    await flush();
+    const soft = admittedSoftDeadlineAt!;
+    const fireDue = async (): Promise<void> => {
+      for (;;) {
+        const next = [...timers.values()]
+          .filter((entry) => entry.due <= currentNow())
+          .sort((left, right) => left.due - right.due)[0];
+        if (next === undefined) break;
+        timers.delete(next.handle);
+        next.callback(...next.args);
+        await flush();
+      }
+    };
+    frozenNow = soft;
+    await flush();
+    await fireDue();
+    await flush();
+    await until(() => statusRequests.length === 1);
+    const lockedScript = `
+const { Database } = await import("bun:sqlite");
+const db = new Database(process.env.DB_PATH);
+db.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;");
+console.log("locked");
+await Bun.sleep(Number(process.env.HOLD_MS));
+db.exec("ROLLBACK");
+db.close();
+`;
+    child = Bun.spawn([process.execPath, "-e", lockedScript], {
+      env: { ...process.env, DB_PATH: path, HOLD_MS: String(holdLockMs) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stdout = child.stdout;
+    if (stdout === undefined || typeof stdout === "number") throw new Error("writer-lock stdout unavailable");
+    const reader = stdout.getReader();
+    const decoder = new TextDecoder();
+    let lockedOutput = "";
+    while (!lockedOutput.includes("\n")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      if (chunk.value !== undefined) lockedOutput += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(lockedOutput).toContain("locked");
+    frozenNow = soft + decisionWindowMs - decisionMarginMs;
+    const request = statusRequests[0]!;
+    f.transports[0]!.emit({
+      version: 1,
+      type: "status_response",
+      attemptId: request.attemptId,
+      descriptorDigest: request.descriptorDigest,
+      agentIncarnation: request.agentIncarnation,
+      nonce: request.nonce,
+      verdict: "running",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 1_000,
+      reason: "qualifying_progress",
+      phase: "awaiting_children",
+    });
+    await until(() => lockResult !== undefined);
+    await until(() => progressEvents.some((event) => "granted" in event));
+    await flush();
+    const settledLock = lockResult!;
+    expect(settledLock.inputNow).toBeLessThanOrEqual(settledLock.softDeadlineMs + decisionWindowMs);
+    expect(settledLock.waitedMs).toBeGreaterThan(decisionMarginMs);
+    expect(settledLock.inputNow + Math.ceil(settledLock.waitedMs)).toBeGreaterThan(
+      settledLock.softDeadlineMs + decisionWindowMs,
+    );
+    expect(settledLock.afterNow).toBeGreaterThan(soft + decisionWindowMs);
+    expect(repositories.getReviewExtensionDecision("job", "attempt")).toEqual({
+      status: "rejected",
+      reason: "expired_decision_window",
+    });
+    expect(repositories.getReviewExtensionGrant("job", "attempt")).toBeNull();
+    expect(extensionGrants).toHaveLength(0);
+    expect(residentLateRejections).toBe(0);
+    expect(extensionAcks).toBe(0);
+    expect(progressEvents.some((event) => event.granted === true)).toBeFalse();
+    expect([...timers.values()].some((entry) => entry.due === soft + 30 * 60_000)).toBeFalse();
+    expect(expired).toBe(1);
+  } finally {
+    abort.abort();
+    if (sessionFixture !== undefined) await sessionFixture.manager.stop().catch(() => {});
+    await flush().catch(() => {});
+    clearTimeoutSpy.mockRestore();
+    setTimeoutSpy.mockRestore();
+    if (child !== undefined && child.exitCode === null) child.kill("SIGKILL");
+    if (child !== undefined) await child.exited.catch(() => {});
+    clockSpy.mockRestore();
+    database.close();
+  }
+}, 15_000);
+
 test("#268 exact regression: SSH extension rejects upstream head drift with unchanged storage and no rerun", async () => {
   const database = new ParangDatabase(":memory:");
   let manager: ComputeSessionManager | undefined;
