@@ -9804,6 +9804,8 @@ async function softDeadlineWait(condition: () => boolean, timeoutMs = 500): Prom
 async function softDeadlineExecution(
   input: {
     readonly executionTimeoutMs?: number;
+    readonly acknowledgeExtension?: boolean;
+    readonly logAttemptEvent?: ComputeSessionManagerOptions["logAttemptEvent"];
     readonly onStatusRequest?: (
       request: SoftDeadlineStatusRequest,
       respond: (verdict: SoftDeadlineVerdict) => void,
@@ -9875,6 +9877,7 @@ async function softDeadlineExecution(
       reconnectBaseMs: 1,
       reconnectMaxMs: 2,
       random: () => 0.5,
+      ...(input.logAttemptEvent === undefined ? {} : { logAttemptEvent: input.logAttemptEvent }),
     },
     onMessage: (message, transport) => {
       if (message.type === "reconcile")
@@ -9931,6 +9934,7 @@ async function softDeadlineExecution(
           extensionMs: grant.extensionMs,
         };
         appliedGrants.set(grant.attemptId, applied);
+        if (input.acknowledgeExtension === false) return;
         transport.emit({
           version: 1,
           type: "extension_ack",
@@ -9992,6 +9996,11 @@ async function softDeadlineExecution(
     if (target < clock) throw new Error("Fake deadline clock cannot move backwards");
     await advance(target - clock, poll);
   };
+  const setClockWithoutFiringTimers = async (target: number): Promise<void> => {
+    if (target < clock) throw new Error("Fake deadline clock cannot move backwards");
+    clock = target;
+    await flush();
+  };
   return {
     ...f,
     abort,
@@ -10001,6 +10010,8 @@ async function softDeadlineExecution(
     flush,
     advance,
     advanceTo,
+    setClockWithoutFiringTimers,
+    pendingTimerDueTimes: () => [...timers.values()].map((entry) => entry.due),
     clock: () => clock,
     softDeadlineAt: () => {
       if (softDeadlineAt === undefined) throw new Error("Execution was not admitted");
@@ -10476,6 +10487,63 @@ db.close();
     database.close();
   }
 }, 15_000);
+
+test.each([
+  "at",
+  "after",
+] as const)("#420 a late extension ACK %s the decision cutoff is rejected before the overdue timer callback", async (when) => {
+  const cutoffOffsetMs = when === "at" ? 0 : 1;
+  const ackEvents: Readonly<Record<string, unknown>>[] = [];
+  const run = await softDeadlineExecution({
+    onStatusRequest: () => {},
+    acknowledgeExtension: false,
+    logAttemptEvent: (event, fields) => {
+      if (event === "compute_attempt_extension_ack") ackEvents.push(fields);
+    },
+  });
+  try {
+    let settled = false;
+    void run.completion.then(() => {
+      settled = true;
+    });
+    const soft = run.softDeadlineAt();
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    expect(run.extensionGrants).toHaveLength(0);
+    run.respond("running");
+    expect(await softDeadlineWait(() => run.extensionGrants.length === 1)).toBeTrue();
+    const grant = run.extensionGrants[0]!;
+    await run.flush();
+    expect(run.expired()).toBe(0);
+    expect(run.pendingTimerDueTimes()).toContain(soft + 15_000);
+    expect(run.pendingTimerDueTimes()).not.toContain(soft + 30 * 60_000);
+    await run.setClockWithoutFiringTimers(soft + 15_000 + cutoffOffsetMs);
+    expect(run.pendingTimerDueTimes()).toContain(soft + 15_000);
+    run.transports[0]!.emit({
+      version: 1,
+      type: "extension_ack",
+      attemptId: grant.attemptId,
+      descriptorDigest: grant.descriptorDigest,
+      agentIncarnation: grant.agentIncarnation,
+      nonce: grant.nonce,
+      producerSeq: grant.producerSeq,
+      milestoneSeq: grant.milestoneSeq,
+      grantId: grant.grantId,
+      extensionMs: grant.extensionMs,
+    });
+    await run.flush();
+    expect(ackEvents).toHaveLength(0);
+    expect(run.expired()).toBe(1);
+    expect(run.pendingTimerDueTimes()).not.toContain(soft + 30 * 60_000);
+    expect(run.pendingTimerDueTimes()).toHaveLength(0);
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(settled).toBeTrue();
+  } finally {
+    await run.dispose();
+  }
+});
 
 test("#268 exact regression: SSH extension rejects upstream head drift with unchanged storage and no rerun", async () => {
   const database = new ParangDatabase(":memory:");

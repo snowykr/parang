@@ -3413,6 +3413,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     )
       return;
     if (grant.acknowledged) return;
+    if (this.executionDeadlineReached(task)) {
+      this.expireExecution(task);
+      return;
+    }
     grant.acknowledged = true;
     this.options.logAttemptEvent?.("compute_attempt_extension_ack", {
       attemptId: task.input.attemptId,
