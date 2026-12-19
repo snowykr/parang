@@ -3423,9 +3423,14 @@ export class RepositoryWork extends RepositoryLifecycle {
    * inside one immediate transaction; the deadline is always soft+30m.
    */
   recordReviewExtensionGrant(input: ReviewExtensionGrantInput): ReviewExtensionGrantRecord | null {
+    const enteredAtMonotonicMs = performance.now();
     return this.database.transaction(() => {
       if (!input || typeof input !== "object" || Array.isArray(input)) return null;
-      const nowMs = input.now ?? Date.now();
+      const suppliedNowMs = input.now;
+      const elapsedSinceEntryMs = (): number =>
+        typeof suppliedNowMs === "number" ? Math.max(0, Math.floor(performance.now() - enteredAtMonotonicMs)) : 0;
+      const nowMs =
+        typeof suppliedNowMs === "number" ? suppliedNowMs + elapsedSinceEntryMs() : (suppliedNowMs ?? Date.now());
       const valid =
         reviewExtensionIdentity(input.jobId) &&
         reviewExtensionIdentity(input.claimToken) &&
@@ -3547,16 +3552,23 @@ export class RepositoryWork extends RepositoryLifecycle {
           return null;
         }
       }
-      if (nowMs < clock.deadline_ms) return null;
-      if (nowMs > clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
-        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "expired_decision_window", nowMs, {
-          descriptorDigest: input.descriptorDigest,
-          agentIncarnation: input.agentIncarnation,
-          nonce: input.nonce,
-        });
+      const decisionNowMs = typeof suppliedNowMs === "number" ? suppliedNowMs + elapsedSinceEntryMs() : nowMs;
+      if (decisionNowMs < clock.deadline_ms) return null;
+      if (decisionNowMs >= clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
+        this.recordReviewExtensionDecisionRejection(
+          input.claimToken,
+          input.jobId,
+          "expired_decision_window",
+          decisionNowMs,
+          {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          },
+        );
         return null;
       }
-      const live = this.classifyReviewExtensionLiveIdentity(input, nowMs);
+      const live = this.classifyReviewExtensionLiveIdentity(input, decisionNowMs);
       if (!live.ok) {
         this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, live.reason, nowMs, {
           descriptorDigest: input.descriptorDigest,
@@ -3606,7 +3618,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.producerSeq,
           input.milestoneSeq,
           input.extensionMs,
-          nowMs,
+          input.now ?? decisionNowMs,
           clock.deadline_ms,
           extensionDeadlineMs,
         ).changes;
