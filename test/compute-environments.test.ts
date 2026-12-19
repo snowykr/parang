@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { canonicalizeJson, canonicalJsonSha256, type JsonValue } from "../src/contracts/canonical.js";
 import {
   createEnvironmentControls,
   EnvironmentBusyControlError,
@@ -2046,20 +2047,20 @@ function localPhaseFixture(app: Awaited<ReturnType<typeof createDashboardApp>>) 
       environment: rendered?.querySelector(".card-state .card-environment")?.textContent,
     };
   };
-  return { repositoryId, reviewConfigId, policyDigest, enqueue, runLocal, view };
+  return { repositoryId, headSha, baseSha, reviewConfigId, policyDigest, enqueue, runLocal, view };
 }
 
 test("#057reg #376 a Local attempt already running when v121 migrates keeps the generic In progress badge while a post-upgrade preparation with the same evidence is Preparing", async () => {
   const app = await createDashboardApp();
   const directory = await mkdtemp(join(tmpdir(), "parang-local-phase-v121-"));
   const path = join(directory, "state.sqlite");
-  const { repositoryId, reviewConfigId, policyDigest, enqueue, runLocal, view } = localPhaseFixture(app);
+  const { repositoryId, headSha, baseSha, reviewConfigId, policyDigest, enqueue, runLocal, view } =
+    localPhaseFixture(app);
+  const legacyId = "legacy-local-job";
+  const legacyToken = "legacy-local-claim";
   try {
     // Authentic v120 schema, built from its own migrations rather than by reversing v121 DDL.
     const sqlite = new Database(path, { create: true, strict: true });
-    let legacy: { readonly id: string };
-    let legacyToken: string;
-    let database: ParangDatabase;
     try {
       sqlite.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
       sqlite.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
@@ -2074,53 +2075,135 @@ test("#057reg #376 a Local attempt already running when v121 migrates keeps the 
       expect(
         sqlite.query("SELECT name FROM sqlite_master WHERE name = 'local_execution_admissions_v1'").get(),
       ).toBeNull();
-      database = new ParangDatabase(path, sqlite);
-    } catch (error) {
-      sqlite.close();
-      throw error;
-    }
-    try {
-      const repositories = new Repositories(database);
-      repositories.upsertRepository({
-        id: repositoryId,
-        provider: "github",
-        externalId: repositoryId,
-        owner: "acme",
-        name: "widget",
-        defaultBranch: "main",
-        enabled: true,
-        githubHost: "github.com",
+      expect(sqlite.query("SELECT max(version) AS version FROM schema_migrations").get()).toEqual({ version: 120 });
+
+      // Frozen v120 data: current stores write later schema columns and extension
+      // tables (CI evaluator proof, future repository policy state) that did not
+      // exist when the legacy worker started this attempt.
+      const now = Date.now();
+      const timestamp = new Date(now).toISOString();
+      const requestEpoch = timestamp;
+      const description = createDescriptionObservationV1({ title: "Migration", body: "widget #1" });
+      const ciFingerprint = canonicalJsonSha256({ headSha, status: "PASSED", running: false });
+      const evidenceEpoch = canonicalJsonSha256({
+        repositoryId,
+        pullRequestNumber: 1,
+        headSha,
+        baseSha,
         reviewConfigId,
         policyDigest,
-        requirePassedCi: false,
+        requestEpoch,
+        ciFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
       });
-      const store = repositories.computeEnvironments;
-      store.confirmLocal(store.get("local")!.revision, { laneLimit: 2 });
-      expect(store.admissionHold().held).toBeFalse();
-      markLocalReady(repositories);
-      legacy = enqueue(repositories, 1);
-      // A v120 worker is already analysing: it has no admission checkpoint to write.
-      legacyToken = runLocal(repositories, legacy.id);
+      sqlite.transaction(() => {
+        sqlite
+          .query(`INSERT INTO repositories (id,provider,external_id,owner,name,default_branch,enabled,review_config_id,policy_digest,github_host,require_passed_ci,created_at,updated_at)
+          VALUES (?, 'github', ?, 'acme', 'widget', 'main', 1, ?, ?, 'github.com', 0, ?, ?)`)
+          .run(repositoryId, repositoryId, reviewConfigId, policyDigest, timestamp, timestamp);
+        sqlite
+          .query(`INSERT INTO review_requests (repository_id,pull_request_number,head_sha,requested_at,source,observed_at,request_epoch,request_authority)
+          VALUES (?,1,?,NULL,'poll',?,?,'assignment')`)
+          .run(repositoryId, headSha, timestamp, requestEpoch);
+        sqlite
+          .query(`INSERT INTO review_description_snapshots (repository_id,pull_request_number,head_sha,base_sha,observed_description_digest,projection_digest,projection_json,observed_at)
+          VALUES (?,1,?,?,?,?,?,?)`)
+          .run(
+            repositoryId,
+            headSha,
+            baseSha,
+            description.observedDescriptionDigest,
+            description.projection.projectionDigest,
+            canonicalizeJson(description.projection as unknown as JsonValue),
+            timestamp,
+          );
+        sqlite
+          .query(`INSERT INTO ci_snapshots (id,repository_id,pull_request_number,head_sha,status,observed_at,running,authorization_fingerprint,review_config_id,policy_digest)
+          VALUES ('legacy-ci',?,1,?,'PASSED',?,0,?,?,?)`)
+          .run(repositoryId, headSha, timestamp, ciFingerprint, reviewConfigId, policyDigest);
+        sqlite
+          .query("UPDATE compute_environments SET lane_limit=2,revision=revision+1,updated_at=? WHERE id='local'")
+          .run(timestamp);
+        sqlite
+          .query(
+            "UPDATE compute_admission_holds SET held=0,revision=revision+1,updated_at=? WHERE reason='local_confirmation'",
+          )
+          .run(timestamp);
+        sqlite
+          .query(`INSERT INTO compute_environment_observations (environment_id,configuration_revision,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at)
+          VALUES ('local',2,'test-local-worker','ready',1,1,1,?,?)`)
+          .run(timestamp, new Date(now + 60_000).toISOString());
+        sqlite
+          .query(`INSERT INTO review_jobs (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,ci_snapshot_id,state,priority,requested_at,started_at,heartbeat_at,lease_expires_at,claim_token,evidence_epoch,request_epoch,ci_fingerprint,policy_digest,observed_description_digest,projection_digest,request_authority)
+          VALUES (?,?,1,?,?,?,'legacy-ci','RUNNING',0,?,?,?,?,?,?,?,?,?,?,?,'assignment')`)
+          .run(
+            legacyId,
+            repositoryId,
+            headSha,
+            baseSha,
+            reviewConfigId,
+            timestamp,
+            timestamp,
+            timestamp,
+            new Date(now + 5 * 60_000).toISOString(),
+            legacyToken,
+            evidenceEpoch,
+            requestEpoch,
+            ciFingerprint,
+            policyDigest,
+            description.observedDescriptionDigest,
+            description.projection.projectionDigest,
+          );
+        sqlite
+          .query(`INSERT INTO review_runs (id,job_id,attempt,state,started_at,evidence_epoch,request_epoch,ci_fingerprint,phase,environment_id)
+          VALUES (?,?,1,'RUNNING',?,?,?,?, 'controller','local')`)
+          .run(legacyToken, legacyId, timestamp, evidenceEpoch, requestEpoch, ciFingerprint);
+        sqlite
+          .query(`INSERT INTO compute_environment_reservations (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_incarnation,descriptor_digest,started_at,reserved_at,updated_at)
+          VALUES (?,?,'local',2,?,'RUNNING','test-local-worker',?,?,?,?)`)
+          .run(
+            legacyToken,
+            legacyId,
+            '{"connection":null,"pinnedHostKey":null,"effectiveExecutionMode":null,"effectiveWslDistribution":null}',
+            "e".repeat(64),
+            timestamp,
+            timestamp,
+            timestamp,
+          );
+        sqlite
+          .query("INSERT INTO local_command_attempts_v1 (claim_token,job_id,state) VALUES (?,?,'OPEN')")
+          .run(legacyToken, legacyId);
+        sqlite
+          .query("INSERT INTO local_result_handoffs_v1 (claim_token,job_id,attempt,state) VALUES (?,?,1,'OPEN')")
+          .run(legacyToken, legacyId);
+        sqlite
+          .query(
+            "INSERT INTO local_command_executions_v1 (id,job_id,claim_token,state) VALUES ('legacy-local-command',?,?,'OPEN')",
+          )
+          .run(legacyId, legacyToken);
+      })();
     } finally {
-      database.close();
+      sqlite.close();
     }
 
     await Bun.sleep(5);
-    // The daemon's own open applies v121 to the live attempt's database.
-    database = new ParangDatabase(path);
+    // The daemon's own open applies v121 and v122 to the live attempt's database.
+    const database = new ParangDatabase(path);
     try {
       expect(database.sqlite.query("SELECT max(version) AS version FROM schema_migrations").get()).toEqual({
         version: SCHEMA_VERSION,
       });
       const repositories = new Repositories(database);
-      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(legacy.id)).toEqual({
+      expect(repositories.computeEnvironments.admissionHold().held).toBeFalse();
+      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(legacyId)).toEqual({
         state: "RUNNING",
         claim_token: legacyToken,
       });
       expect(
         database.sqlite.query("SELECT 1 FROM local_execution_admissions_v1 WHERE claim_token = ?").get(legacyToken),
       ).toBeNull();
-      const legacyView = view(repositories, legacy.id);
+      const legacyView = view(repositories, legacyId);
       // Unknown pre-v121 admission is not proof of preparation: the generic blue badge stays.
       expect(legacyView).toMatchObject({
         kind: "RUNNING",
@@ -2151,7 +2234,7 @@ test("#057reg #376 a Local attempt already running when v121 migrates keeps the 
         badge: "In progress",
         tones: ["tone-info"],
       });
-      expect(view(repositories, legacy.id)).toEqual(legacyView);
+      expect(view(repositories, legacyId)).toEqual(legacyView);
     } finally {
       database.close();
     }

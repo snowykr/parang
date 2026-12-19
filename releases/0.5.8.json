@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "repository": "snowykr/parang",
+  "version": "0.5.8",
+  "date": "2026-12-19",
+  "previous": {
+    "tag": "v0.5.7",
+    "commit": "1469e7151c59e48fd1f450d13eae0587cdf2348a",
+    "source": "a4b9fc2cc399a4f267913ca72559f75c7e2afa2c"
+  },
+  "mainBase": "1469e7151c59e48fd1f450d13eae0587cdf2348a",
+  "source": "608dc56098c7b56cdf2ec73216b29bb6c8ced778",
+  "pullRequests": [
+    {
+      "number": 283,
+      "title": "Reuse the eligibility read in the exact CI refresh bracket (#198)",
+      "commit": "550218358f0acb4905d2943d25f12248227da5bd"
+    },
+    {
+      "number": 417,
+      "title": "Bind CI diagnostics, coordinator recovery and retained publication evidence to exact observations",
+      "commit": "cd8254429e23a411cd84008f9fdb2a2a976ccf5b"
+    },
+    {
+      "number": 418,
+      "title": "Bind execution budget, CI rollup authority and review continuation to exact evidence",
+      "commit": "608dc56098c7b56cdf2ec73216b29bb6c8ced778"
+    }
+  ],
+  "reviewedCommits": [],
+  "issues": {
+    "resolved": [
+      {
+        "number": 268,
+        "title": "Review runtime: check GJC progress before timing out and grant one bounded extension",
+        "kind": "change",
+        "pullRequests": [
+          418
+        ]
+      },
+      {
+        "number": 314,
+        "title": "Require passed CI off: stop gating automatic review on running checks and showing CI wait cards",
+        "kind": "change",
+        "pullRequests": [
+          418
+        ]
+      },
+      {
+        "number": 315,
+        "title": "Re-evaluate waiting PRs promptly when relaxing CI policy without restarting valid reviews",
+        "kind": "change",
+        "pullRequests": [
+          418
+        ]
+      },
+      {
+        "number": 396,
+        "title": "CI: explain a queued check that outlives its successful Actions attempt without bypassing required checks",
+        "kind": "change",
+        "pullRequests": [
+          417,
+          418
+        ]
+      },
+      {
+        "number": 397,
+        "title": "Review runtime: prevent forbidden pre-cohort subagent actions before dispatch and recover only proven non-dispatches",
+        "kind": "fix",
+        "pullRequests": [
+          417,
+          418
+        ]
+      },
+      {
+        "number": 398,
+        "title": "Publication: distinguish superseded pre-POST records from actionable PENDING work after a PR head changes",
+        "kind": "change",
+        "pullRequests": [
+          417,
+          418
+        ]
+      },
+      {
+        "number": 399,
+        "title": "Reconciliation diagnostics: identify the exact PR and observation phase when a head changes during CI discovery",
+        "kind": "change",
+        "pullRequests": [
+          417,
+          418
+        ]
+      },
+      {
+        "number": 402,
+        "title": "CI: use GitHub’s exact-head PR rollup for review decisions and show Failing as Inactive · CI failed",
+        "kind": "change",
+        "pullRequests": [
+          418
+        ]
+      },
+      {
+        "number": 403,
+        "title": "Overview: distinguish queued, pending and executing CI only while GitHub’s PR rollup is unresolved",
+        "kind": "change",
+        "pullRequests": [
+          418
+        ]
+      }
+    ],
+    "related": [
+      {
+        "number": 198,
+        "reason": "PR #283 partially addresses #198 item 7 in the single-PR control CI refresh by reusing the authenticated eligibility view as the bracket opening; #198 itself remains open for its other API-usage items."
+      }
+    ]
+  },
+  "compatibility": "Database schema 121 advances to 124: migration 122 records the CI rollup state, evaluator/policy result and activity on CI snapshots; migration 123 adds the CI policy revision and enforcement-generation fields and the coalesced policy-relaxation wakeup and retry tables; migration 124 adds immutable per-attempt review execution clocks and one extension-decision record per exact admitted claim. Back up the database with its `-wal`/`-shm` files before upgrading. Update the controller and every worker, including SSH residents, together to the same 0.5.8 build; there is no mixed-version operation. The bundled GJC SDK remains 0.23.0. 0.5.8 requires `review_progress_extension_v1` on SSH residents; an older resident is rejected as `agent_incompatible` and cannot take reviews. Upgrade SSH residents manually; `parang update` does not switch them. Never run 0.5.7 against schema 124 or roots used by 0.5.8. For user units, only the matching `parang update --rollback` snapshot is supported; it restores the matched 0.5.7 runtime and database backup taken by that update, replaces subsequent jobs and settings, and cancels reviews of heads published since. Restore SSH runtimes and roots separately with the matching build. System units have no supported post-migration rollback: recover forward with a compatible build or a separate offline recovery plan with both roles stopped. Never delete migration rows, extension decisions, grants or receipts to force an older build. Refresh previously open dashboards after the upgrade."
+}

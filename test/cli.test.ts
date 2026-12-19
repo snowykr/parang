@@ -28,7 +28,7 @@ import {
 } from "../src/control/protocol.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway, PullRequestCheck } from "../src/github-user/gh-gateway.js";
-import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
+import { getPullRequestGraphQlChecks, getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { createControlHandler } from "../src/http/control.js";
@@ -36,7 +36,7 @@ import { createDashboardHandler, type DashboardControl } from "../src/http/dashb
 import { parseComputeEnvironmentMutation } from "../src/http/dashboard-environments.js";
 import { StructuredLogger } from "../src/observability/logger.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
+import { ciAuthorizationFingerprint, evaluateCi } from "../src/runtime/production-command.js";
 import { ComputeEnvironmentStore } from "../src/storage/compute-environments.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -49,6 +49,7 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 import { testTls } from "./fixtures/tls.js";
@@ -256,6 +257,170 @@ test("checkout BLOCKED is a public review filter without becoming cancellation",
   expect(calls).toEqual([{ operation: "review.list", input: { state: "BLOCKED" } }]);
 });
 
+test("review show, list and status expose read-only pre-POST publication classification in both output modes", async () => {
+  type Job = {
+    readonly id: string;
+    readonly state: string;
+    readonly publicationState?: string;
+    readonly publication: {
+      readonly id: string;
+      readonly state: string;
+      readonly target: string | null;
+      readonly verdict: string;
+      readonly prePostDisposition?: "LIVE" | "SUPERSEDED_PRE_POST" | "UNKNOWN";
+    };
+  };
+  const jobs: readonly Job[] = [
+    {
+      id: "job-live",
+      state: "RUNNING",
+      publicationState: "PENDING",
+      publication: {
+        id: "action-live",
+        state: "PENDING",
+        target: null,
+        verdict: "APPROVED",
+        prePostDisposition: "LIVE",
+      },
+    },
+    {
+      id: "job-old",
+      state: "CANCELLED",
+      publication: {
+        id: "action-old",
+        state: "PENDING",
+        target: null,
+        verdict: "APPROVED",
+        prePostDisposition: "SUPERSEDED_PRE_POST",
+      },
+    },
+    {
+      id: "job-unknown",
+      state: "CANCELLED",
+      publicationState: "PENDING",
+      publication: {
+        id: "action-unknown",
+        state: "PENDING",
+        target: null,
+        verdict: "APPROVED",
+        prePostDisposition: "UNKNOWN",
+      },
+    },
+    {
+      id: "job-unclassified",
+      state: "CANCELLED",
+      publicationState: "PENDING",
+      publication: {
+        id: "action-unclassified",
+        state: "PENDING",
+        target: null,
+        verdict: "APPROVED",
+      },
+    },
+    {
+      id: "job-confirmed",
+      state: "COMPLETED",
+      publicationState: "COMPLETED",
+      publication: {
+        id: "action-confirmed",
+        state: "CONFIRMED",
+        target: "formal_review",
+        verdict: "APPROVED",
+      },
+    },
+  ];
+  const status = {
+    repositoryId: "repo",
+    repository: "acme/widget",
+    pullRequestNumber: 7,
+    pullRequestUrl: "https://github.com/acme/widget/pull/7",
+    registration: "registered",
+    freshness: "local_observation_not_live",
+    remoteAccess: "not_checked",
+    disposition: "active",
+    observedHead: {
+      sha: "b".repeat(40),
+      observedAt: "2026-10-12T14:00:00.000Z",
+      source: "request_observation",
+    },
+    currentJob: jobs[0]!,
+    latestJob: jobs[3]!,
+    history: { limit: 20, offset: 0, jobs, hasMore: false },
+  };
+  const { control, calls } = fakeControl((operation, input) => {
+    if (operation === "review.show") return jobs.find((job) => job.id === input.jobId);
+    if (operation === "review.list") return jobs;
+    if (operation === "review.status") return status;
+    return null;
+  });
+  const run = async (argv: readonly string[]) => {
+    const output = fakeIo();
+    expect(await runCli(argv, { control, io: output.io })).toBe(0);
+    expect(output.stderr).toEqual([]);
+    return output.stdout[0]!;
+  };
+
+  expect(await run(["review", "list"])).toBe(`${JSON.stringify(jobs, null, 2)}\n`);
+  const listed = JSON.parse(await run(["review", "list", "--json"])) as { ok: true; data: typeof jobs };
+  expect(listed).toEqual({ ok: true, data: jobs });
+  expect(listed.data.map((job) => job.publication.prePostDisposition ?? null)).toEqual([
+    "LIVE",
+    "SUPERSEDED_PRE_POST",
+    "UNKNOWN",
+    null,
+    null,
+  ]);
+  expect(listed.data[1]).not.toHaveProperty("publicationState");
+  expect(listed.data[1]!.publication.state).toBe("PENDING");
+  expect(listed.data[0]!.publicationState).toBe("PENDING");
+  expect(listed.data[2]!.publicationState).toBe("PENDING");
+  // An unclassifiable PENDING pair stays PENDING with no disposition label.
+  expect(listed.data[3]!.publicationState).toBe("PENDING");
+  expect(listed.data[3]!.publication.state).toBe("PENDING");
+  expect(listed.data[3]!.publication).not.toHaveProperty("prePostDisposition");
+  expect(listed.data[4]!.publicationState).toBe("COMPLETED");
+  expect(listed.data[4]!.publication).not.toHaveProperty("prePostDisposition");
+
+  for (const job of jobs) {
+    expect(await run(["review", "show", job.id])).toBe(`${JSON.stringify(job, null, 2)}\n`);
+    const shown = JSON.parse(await run(["review", "show", job.id, "--json"])) as { ok: true; data: typeof job };
+    expect(shown).toEqual({ ok: true, data: job });
+  }
+
+  const statusUrl = "https://github.com/acme/widget/pull/7";
+  expect(await run(["review", "status", statusUrl])).toBe(`${JSON.stringify(status, null, 2)}\n`);
+  const statusJson = JSON.parse(await run(["review", "status", statusUrl, "--json"])) as {
+    ok: true;
+    data: typeof status;
+  };
+  expect(statusJson).toEqual({ ok: true, data: status });
+  expect(statusJson.data.currentJob.publication.prePostDisposition).toBe("LIVE");
+  expect(statusJson.data.latestJob.publicationState).toBe("PENDING");
+  expect(statusJson.data.latestJob.publication).not.toHaveProperty("prePostDisposition");
+  expect(statusJson.data.history.jobs.map((job) => job.publication.prePostDisposition ?? null)).toEqual([
+    "LIVE",
+    "SUPERSEDED_PRE_POST",
+    "UNKNOWN",
+    null,
+    null,
+  ]);
+  expect(calls.at(-1)).toEqual({ operation: "review.status", input: { url: statusUrl } });
+
+  for (const argv of [
+    ["review", "list", "--help"],
+    ["review", "show", "--help"],
+    ["review", "status", "--help"],
+  ]) {
+    const help = await run(argv);
+    expect(help).toContain("prePostDisposition");
+    expect(help).toContain("SUPERSEDED_PRE_POST");
+    expect(help).toContain("publicationState");
+    expect(help).toContain("omits prePostDisposition");
+    expect(help).toContain("not evidence of actionable work");
+    expect(help).toContain("cleared");
+  }
+});
+
 test("review status help documents blocked disposition without accessing the daemon", async () => {
   const output = fakeIo();
   const { control, calls } = fakeControl();
@@ -264,6 +429,7 @@ test("review status help documents blocked disposition without accessing the dae
     "Distinguishes never_seen, registered_no_review, stale_head, ambiguous_head, active, queued, completed, failed, stopped and blocked.",
   );
   expect(output.stdout.at(-1)).toContain("never fetches GitHub, registers repositories or admits reviews");
+  expect(output.stdout.at(-1)).toContain("--inspect-ci");
   expect(calls).toEqual([]);
   expect(output.stderr).toEqual([]);
 });
@@ -381,6 +547,26 @@ test("every operational command routes exact protocol operation and payload", as
       argv: ["review", "request", "https://github.com/acme/widget/pull/23", "--json"],
       operation: "review.request",
       input: { url: "https://github.com/acme/widget/pull/23" },
+    },
+    {
+      argv: ["review", "status", "https://github.com/acme/widget/pull/23", "--json"],
+      operation: "review.status",
+      input: { url: "https://github.com/acme/widget/pull/23" },
+    },
+    {
+      argv: [
+        "review",
+        "status",
+        "https://github.com/acme/widget/pull/23",
+        "--inspect-ci",
+        "--limit",
+        "5",
+        "--offset",
+        "2",
+        "--json",
+      ],
+      operation: "review.status",
+      input: { url: "https://github.com/acme/widget/pull/23", limit: 5, offset: 2, inspectCi: true },
     },
     {
       argv: ["review", "list", "--repo", "widget", "--state", "RUNNING", "--json"],
@@ -614,6 +800,10 @@ test("syntax and value validation finish before control access", async () => {
     ["review", "cancel", "job", "--queued-at", "not-a-time", "--after-attempt", "0"],
     ["review", "cancel", "job", "--queued-at", "2026-10-12T14:00:00Z"],
     ["review", "request", "not-a-url"],
+    ["review", "status", "--inspect-ci"],
+    ["review", "status", "https://github.com/acme/widget/pull/1", "--inspect-ci=true"],
+    ["review", "status", "https://github.com/acme/widget/pull/1", "--inspect-ci", "false"],
+    ["review", "status", "https://github.com/acme/widget/pull/1", "--inspect-ci", "--inspect-ci"],
     ["review", "priority", "job"],
     ["review", "priority", "job", "urgent"],
     ["review", "priority", "job", "101"],
@@ -2581,9 +2771,9 @@ test("repository policy patches merge with the authoritative row after interleav
 });
 
 test("operator retry admits manual work when assignment generation and identical current-bound PASS advance", async () => {
-  const checks: readonly PullRequestCheck[] = [
+  const checks = ciRollupChecks("SUCCESS", [
     { name: "Unit tests", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
-  ];
+  ]);
   let release!: () => void;
   let reached!: () => void;
   const held = new Promise<void>((resolve) => {
@@ -2609,7 +2799,7 @@ test("operator retry admits manual work when assignment generation and identical
         undefined,
         false,
         ciFingerprint,
-        fixture.storedRepository,
+        { ...fixture.storedRepository, ...ciProof("SUCCESS", "SATISFIED") },
       );
     const initialSnapshotId = recordPassedSnapshot();
     expect(fixture.repositories.captureCiObservationCursor(fixture.repository.id, 7)).toBe(initialSnapshotId);
@@ -2683,9 +2873,9 @@ test("operator retry admits manual work when assignment generation and identical
 });
 
 test("operator retry cannot overwrite newer CI or description evidence while its coherent PASS is buffered", async () => {
-  const checks: readonly PullRequestCheck[] = [
+  const checks = ciRollupChecks("SUCCESS", [
     { name: "Unit tests", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
-  ];
+  ]);
   let release!: () => void;
   let reached!: () => void;
   const held = new Promise<void>((resolve) => {
@@ -2724,7 +2914,7 @@ test("operator retry cannot overwrite newer CI or description evidence while its
       undefined,
       false,
       ciFingerprint,
-      fixture.storedRepository,
+      { ...fixture.storedRepository, ...ciProof("SUCCESS", "SATISFIED") },
     );
     const requestEpoch = "2026-12-01T00:00:00.000Z";
     fixture.repositories.upsertReviewRequest({
@@ -2800,10 +2990,10 @@ test("operator retry cannot overwrite newer CI or description evidence while its
 });
 
 test("operator retry persists running CI independently of manual admission and publication authority", async () => {
-  const checks: readonly PullRequestCheck[] = [
+  const checks = ciRollupChecks("FAILURE", [
     { name: "Unit tests", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false },
     { name: "Integration tests", state: "IN_PROGRESS", bucket: "pending", link: null, workflow: null, running: true },
-  ];
+  ]);
   const fixture = productionCliRequestFixture(checks);
   try {
     const description = createDescriptionObservationV1({
@@ -2905,10 +3095,12 @@ test("operator retry retains needs-human check evidence without treating the mar
     readonly check: PullRequestCheck;
     readonly status: "PENDING" | "FAILED";
     readonly running: number;
+    readonly rollupState: "PENDING" | "FAILURE";
   }[] = [
     {
       status: "PENDING",
       running: 1,
+      rollupState: "PENDING",
       check: {
         name: "External approval",
         state: "IN_PROGRESS",
@@ -2922,6 +3114,7 @@ test("operator retry retains needs-human check evidence without treating the mar
     {
       status: "FAILED",
       running: 0,
+      rollupState: "FAILURE",
       check: {
         name: "External approval",
         state: "FAILURE",
@@ -2934,7 +3127,8 @@ test("operator retry retains needs-human check evidence without treating the mar
     },
   ];
   for (const scenario of scenarios) {
-    const fixture = productionCliRequestFixture([scenario.check]);
+    const checks = ciRollupChecks(scenario.rollupState, [scenario.check]);
+    const fixture = productionCliRequestFixture(checks);
     try {
       expect(await retryFailedManualReview(fixture)).toBe("requeued");
       const snapshot = fixture.database.sqlite
@@ -2945,9 +3139,12 @@ test("operator retry retains needs-human check evidence without treating the mar
       expect(snapshot).toEqual({
         status: scenario.status,
         running: scenario.running,
-        authorization_fingerprint: ciAuthorizationFingerprint(fixture.repository, fixture.headSha, fixture.baseSha, [
-          scenario.check,
-        ]),
+        authorization_fingerprint: ciAuthorizationFingerprint(
+          fixture.repository,
+          fixture.headSha,
+          fixture.baseSha,
+          checks,
+        ),
       });
     } finally {
       fixture.database.close();
@@ -2973,7 +3170,7 @@ test("manual admission is not held for required CI, and needs-human names or fla
       workflow: null,
       running: false,
     };
-    const fixture = productionCliRequestFixture([passed, failed], true);
+    const fixture = productionCliRequestFixture(ciRollupChecks("FAILURE", [passed, failed]), true);
     try {
       // The operator's explicit request is admitted under manual authority; the observed CI stays FAILED.
       expect(await retryFailedManualReview(fixture)).toBe("requeued");
@@ -2987,7 +3184,7 @@ test("manual admission is not held for required CI, and needs-human names or fla
       fixture.database.close();
     }
   }
-  const fixture = productionCliRequestFixture([passed], true);
+  const fixture = productionCliRequestFixture(ciRollupChecks("SUCCESS", [passed]), true);
   try {
     expect(await retryFailedManualReview(fixture)).toBe("requeued");
   } finally {
@@ -3031,6 +3228,7 @@ test("REST needs-human annotation does not turn a failed GitHub Actions check in
                         id: "commit-node",
                         oid: headSha,
                         statusCheckRollup: {
+                          state: "FAILURE",
                           contexts: {
                             pageInfo: { hasNextPage: false, endCursor: null },
                             nodes: ["Tests", "Lint"].map((name, index) => ({
@@ -4428,6 +4626,618 @@ test("#329 review dismiss refuses a malformed merged generation before the adapt
   } finally {
     database.close();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#396 review status --inspect-ci is explicit and keeps local and authenticated endpoint output identical", async () => {
+  const url = "https://github.com/acme/widget/pull/7";
+  const headSha = "a".repeat(40);
+  const baseSha = "b".repeat(40);
+  const observedAt = "2026-12-18T00:00:00.000Z";
+  type CiInspectionFixture =
+    | {
+        readonly status: "confirmed";
+        readonly reason: "queued_check_in_successful_actions_attempt";
+        readonly check: Readonly<{ readonly name: string; readonly link: string | null }>;
+        readonly workflowRunLink: string | null;
+        readonly observedAt: string;
+        readonly message: string;
+      }
+    | {
+        readonly status: "unknown";
+        readonly reason: null;
+        readonly check: null;
+        readonly workflowRunLink: null;
+        readonly observedAt: string;
+        readonly message: null;
+      };
+  const confirmed: CiInspectionFixture = {
+    status: "confirmed",
+    reason: "queued_check_in_successful_actions_attempt",
+    check: {
+      name: "Affected path validation / test:packages/coding-agent/test/sdk-downgrade-rollback.test.ts",
+      link: "https://github.com/acme/widget/runs/153608939094",
+    },
+    workflowRunLink: "https://github.com/acme/widget/actions/runs/49836882299",
+    observedAt: "2026-12-18T01:02:03.000Z",
+    message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+  };
+  const unknown: CiInspectionFixture = {
+    status: "unknown",
+    reason: null,
+    check: null,
+    workflowRunLink: null,
+    observedAt: "2026-12-18T01:02:03.000Z",
+    message: null,
+  };
+  const job = {
+    id: "job-7",
+    repositoryId: "acme/widget",
+    pullRequestNumber: 7,
+    pullRequestUrl: url,
+    headSha,
+    baseSha,
+    state: "QUEUED",
+    priority: 0,
+    requestedAt: observedAt,
+    cancellable: false,
+    cancellation: null,
+  };
+  const reader: ControlReviewReader = {
+    repository: (host, owner, name) =>
+      host === "github.com" && owner.toLowerCase() === "acme" && name.toLowerCase() === "widget"
+        ? { id: "acme/widget", owner: "acme", name: "widget" }
+        : null,
+    observedHead: () => ({ sha: headSha, observedAt, source: "ci_observation" as const }),
+    list: (filter) =>
+      [job]
+        .filter(
+          (value) =>
+            (filter.repositoryId === undefined || value.repositoryId === filter.repositoryId) &&
+            (filter.state === undefined || value.state === filter.state) &&
+            (filter.pullRequestNumber === undefined || value.pullRequestNumber === filter.pullRequestNumber) &&
+            (filter.headSha === undefined || value.headSha.toLowerCase() === filter.headSha.toLowerCase()),
+        )
+        .slice(filter.offset ?? 0, (filter.offset ?? 0) + (filter.limit ?? 200)),
+    get: (jobId) => (jobId === job.id ? job : undefined),
+    attempts: () => [],
+  };
+  const forbidden = () => {
+    throw new Error("Review status is read only");
+  };
+  const requests: unknown[] = [];
+  let inspection: CiInspectionFixture = confirmed;
+  const host = createControlService(
+    new Proxy({} as DashboardControl, { get: forbidden }),
+    { list: async () => [], add: forbidden, remove: () => false, status: forbidden } as unknown as RepositoryCliApi,
+    reader,
+    async (request: unknown) => {
+      requests.push(request);
+      return inspection;
+    },
+  );
+  const token = "control-token-for-inspect-ci-parity";
+  const endpoint = "https://parang.test";
+  const handler = createControlHandler({ token, service: host });
+  const remote = createControlClient({
+    endpoint,
+    token,
+    fetch: async (input, init) => handler(new Request(input, init)),
+  });
+  const run = async (argv: readonly string[]) => {
+    const output = fakeIo();
+    const code = await runCli(argv, {
+      io: output.io,
+      createControl: (value) => {
+        if (value === undefined) return host;
+        expect(value).toBe(endpoint);
+        return remote;
+      },
+    });
+    return { code, output };
+  };
+  const data = (result: Awaited<ReturnType<typeof run>>) => {
+    expect(result.output.stderr).toEqual([]);
+    expect(result.code).toBe(0);
+    return (JSON.parse(result.output.stdout[0]!) as { ok: true; data: Record<string, unknown> }).data;
+  };
+
+  // Ordinary status keeps its shape and makes no inspection call on either path.
+  const localDefault = data(await run(["review", "status", url, "--json"]));
+  const remoteDefault = data(await run(["review", "status", url, "--endpoint", endpoint, "--json"]));
+  expect(remoteDefault).toEqual(localDefault);
+  expect(localDefault).not.toHaveProperty("ciInspection");
+  expect(requests).toEqual([]);
+
+  // The explicit flag forwards inspectCi:true and returns the same bounded projection locally and remotely.
+  const local = data(await run(["review", "status", url, "--inspect-ci", "--json"]));
+  expect(local).toMatchObject({ ciInspection: confirmed });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({
+    repository: { id: "acme/widget", host: "github.com", owner: "acme", name: "widget" },
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    observedAt,
+  });
+  const remoteData = data(await run(["review", "status", url, "--inspect-ci", "--endpoint", endpoint, "--json"]));
+  expect(remoteData).toEqual(local);
+  expect(requests).toHaveLength(2);
+
+  // Human output is the same inspection projection without the JSON envelope.
+  const humanLocal = await run(["review", "status", url, "--inspect-ci"]);
+  expect(humanLocal.code).toBe(0);
+  expect(humanLocal.output.stderr).toEqual([]);
+  expect(JSON.parse(humanLocal.output.stdout[0]!)).toEqual(local);
+  const humanRemote = await run(["review", "status", url, "--inspect-ci", "--endpoint", endpoint]);
+  expect(JSON.parse(humanRemote.output.stdout[0]!)).toEqual(local);
+
+  // Unknown inspection data is serialized identically on both paths.
+  inspection = unknown;
+  const unknownLocal = data(await run(["review", "status", url, "--inspect-ci", "--json"]));
+  expect(unknownLocal).toMatchObject({ ciInspection: unknown });
+  const unknownRemote = data(await run(["review", "status", url, "--inspect-ci", "--endpoint", endpoint, "--json"]));
+  expect(unknownRemote).toEqual(unknownLocal);
+
+  // The daemon validates inspectCi again behind the authenticated endpoint.
+  await expect(remote.execute("review.status", { url, inspectCi: "yes" })).rejects.toMatchObject({ code: "USAGE" });
+  await expect(remote.execute("review.status", { url, inspectCi: true, extra: true })).rejects.toMatchObject({
+    code: "USAGE",
+  });
+});
+
+type SyntheticInspectionFailure =
+  | { readonly kind: "rest"; readonly path: string; readonly status: number }
+  | { readonly kind: "graphql"; readonly after: string };
+
+function syntheticInspectionGateway(input: {
+  readonly owner?: string;
+  readonly name?: string;
+  readonly head: string;
+  readonly base: string;
+}) {
+  const owner = input.owner ?? "acme";
+  const name = input.name ?? "widget";
+  const slug = `${owner}/${name}`;
+  const root = `repos/${slug}`;
+  const runLink = `https://github.com/${slug}/actions/runs/23`;
+  const checkName = "test (linux)";
+  const completed = { status: "completed", conclusion: "success" } as const;
+  const app = { id: 99, slug: "github-actions" };
+  const head = input.head;
+  const base = input.base;
+  let attempt = 2;
+  let rerunAfter: string | undefined;
+  let failure: SyntheticInspectionFailure | undefined;
+  let onRead: ((path: string) => void) | undefined;
+  const runCalls: string[][] = [];
+  const pullRequestCalls: Array<{ readonly owner: string; readonly repo: string; readonly number: number }> = [];
+  let authCalls = 0;
+  const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+  const runRecord = () => ({
+    id: 23,
+    head_sha: head,
+    check_suite_id: 19,
+    run_attempt: attempt,
+    repository: { full_name: slug },
+    ...completed,
+  });
+  const checkRecord = (id: number, job: number) => ({
+    id,
+    name: checkName,
+    head_sha: head,
+    check_suite: { id: 19 },
+    app,
+    details_url: `${runLink}/job/${job}`,
+    ...(id === 11 ? { status: "queued", conclusion: null } : completed),
+  });
+  const jobRecord = (id: number, checkId: number) => ({
+    id,
+    head_sha: head,
+    run_id: 23,
+    run_attempt: attempt,
+    check_run_url: `https://api.github.com/${root}/check-runs/${checkId}`,
+    ...(id === 31 ? { status: "queued", conclusion: null } : completed),
+  });
+  const context = (id: number, job: number, status: string, conclusion: string | null) => ({
+    __typename: "CheckRun",
+    databaseId: id,
+    name: checkName,
+    status,
+    conclusion,
+    completedAt: conclusion === "SUCCESS" ? "2026-12-18T00:56:44Z" : null,
+    detailsUrl: `${runLink}/job/${job}`,
+    checkSuite: { workflowRun: { workflow: { name: "CI" } } },
+  });
+  const firstPage = {
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid: head,
+          baseRefOid: base,
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  id: "commit-id",
+                  oid: head,
+                  checkSuites: {
+                    nodes: [{ status: "completed", conclusion: "success", checkRuns: { totalCount: 2 } }],
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                  },
+                  statusCheckRollup: {
+                    state: "PENDING",
+                    contexts: {
+                      nodes: [context(11, 31, "QUEUED", null)],
+                      pageInfo: { hasNextPage: true, endCursor: "next" },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+  const secondPage = {
+    data: {
+      node: {
+        oid: head,
+        statusCheckRollup: {
+          state: "PENDING",
+          contexts: {
+            nodes: [context(12, 32, "COMPLETED", "SUCCESS")],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          },
+        },
+      },
+    },
+  };
+  const restRecord = (path: string): unknown => {
+    if (path === "check-runs/11") return checkRecord(11, 31);
+    if (path === "check-runs/12") return checkRecord(12, 32);
+    if (path === "check-suites/19") return { id: 19, head_sha: head, app, ...completed };
+    if (path === "actions/runs/23") return runRecord();
+    if (path === `actions/runs/23/attempts/${attempt}`) return runRecord();
+    if (path === "actions/jobs/31") return jobRecord(31, 11);
+    if (path === "actions/jobs/32") return jobRecord(32, 12);
+    throw new Error(`unexpected inspection path: ${path}`);
+  };
+  const gateway = {
+    run: async (args: readonly string[]) => {
+      runCalls.push([...args]);
+      if (args[0] === "pr" && args[1] === "view") {
+        return result({
+          number: Number(args[2]),
+          author: { login: "author" },
+          reviewRequests: [],
+          headRefOid: head,
+          baseRefOid: base,
+          baseRefName: "main",
+          title: "Queued check inspection",
+          body: "Synthetic GitHub response fixture",
+          state: "OPEN",
+          isDraft: false,
+          mergeable: "MERGEABLE",
+        });
+      }
+      if (args[0] === "api" && args[1] === "graphql") {
+        const after = args.find((arg) => arg.startsWith("after="))?.slice("after=".length);
+        if (failure?.kind === "graphql" && failure.after === after)
+          return result({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] });
+        if (after === "next") return result(secondPage);
+        if (after !== undefined) throw new Error(`unexpected GraphQL cursor ${after}`);
+        return result(firstPage);
+      }
+      if (args[0] === "api" && typeof args[1] === "string" && args[1].startsWith(`${root}/`)) {
+        const path = args[1].slice(root.length + 1);
+        if (args.slice(2).join(" ") !== "--method GET") throw new Error("inspection must only GET");
+        if (failure?.kind === "rest" && failure.path === path)
+          return { exitCode: 1, stdout: "", stderr: `gh: HTTP ${failure.status}` };
+        onRead?.(path);
+        const record = restRecord(path);
+        if (rerunAfter === path) {
+          rerunAfter = undefined;
+          attempt = 3;
+        }
+        return result(record);
+      }
+      throw new Error(`unexpected gh command: ${args.join(" ")}`);
+    },
+    getPullRequest: async (pr: { readonly owner: string; readonly repo: string; readonly number: number }) => {
+      pullRequestCalls.push({ ...pr });
+      return {
+        number: pr.number,
+        authorLogin: "author",
+        requestedReviewers: [],
+        headRefOid: head,
+        baseRefOid: base,
+        baseRefName: "main",
+        title: "Queued check inspection",
+        body: "Synthetic GitHub response fixture",
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+      };
+    },
+    verifyUser: async () => {
+      authCalls += 1;
+      throw new Error("Inspection must not authenticate");
+    },
+  } as unknown as GhGateway;
+  return {
+    gateway,
+    runCalls,
+    pullRequestCalls,
+    root,
+    runLink,
+    checkName,
+    get authCalls() {
+      return authCalls;
+    },
+    get attempt() {
+      return attempt;
+    },
+    resetCalls() {
+      runCalls.length = 0;
+      pullRequestCalls.length = 0;
+      authCalls = 0;
+    },
+    resetScenario() {
+      attempt = 2;
+      rerunAfter = undefined;
+      failure = undefined;
+      onRead = undefined;
+    },
+    setAttempt(value: number) {
+      attempt = value;
+    },
+    setRerunAfter(path: string | undefined) {
+      rerunAfter = path;
+    },
+    setFailure(value: SyntheticInspectionFailure | undefined) {
+      failure = value;
+    },
+    setOnRead(value: ((path: string) => void) | undefined) {
+      onRead = value;
+    },
+  };
+}
+
+test("#396 production inspection adapter covers pagination, rerun, errors and recovery in both CLI modes", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured: RepositoryConfig = {
+      ...repository,
+      requirePassedCi: false,
+      requiredCiChecks: ["test (linux)"],
+    };
+    seedRepositories(repositories, [configured]);
+    const stored = repositories.getEnabledRepository(configured.id)!;
+    const head = "a".repeat(40);
+    const base = "b".repeat(40);
+    const description = createDescriptionObservationV1({
+      title: "Queued check inspection",
+      body: "Synthetic GitHub inspection fixture",
+    });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      baseSha: base,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const job = repositories.recordCiAndEnqueue(configured.id, 7, head, "PENDING", undefined, {
+      baseSha: base,
+      reviewConfigId: stored.reviewConfigId!,
+      policyDigest: stored.policyDigest!,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!job) throw new Error("Expected inspection fixture review job");
+    const synthetic = syntheticInspectionGateway({ head, base });
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {} },
+      repositories,
+      gateway: synthetic.gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const forbidden = () => {
+      throw new Error("Review status is read only");
+    };
+    const host = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      api,
+      createControlReviewReader(database),
+    );
+    const token = "control-token-for-real-inspection-parity";
+    const endpoint = "https://parang.test";
+    const handler = createControlHandler({ token, service: host });
+    const remote = createControlClient({
+      endpoint,
+      token,
+      fetch: async (input, init) => handler(new Request(input, init)),
+    });
+    const invoke = async (mode: "local" | "remote", argv: readonly string[]) => {
+      const output = fakeIo();
+      const code = await runCli(mode === "remote" ? ["--endpoint", endpoint, ...argv] : argv, {
+        io: output.io,
+        createControl: (value) => {
+          if (mode === "local") {
+            expect(value).toBeUndefined();
+            return host;
+          }
+          expect(value).toBe(endpoint);
+          return remote;
+        },
+      });
+      expect(output.stderr).toEqual([]);
+      expect(code).toBe(0);
+      return (JSON.parse(output.stdout[0]!) as { ok: true; data: Record<string, unknown> }).data;
+    };
+    const url = "https://github.com/acme/widget/pull/7";
+    const persistentState = () => ({
+      changes: database.sqlite.query("SELECT total_changes() AS count").get(),
+      jobs: database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all(),
+      snapshots: database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all(),
+      runs: database.sqlite.query("SELECT * FROM review_runs ORDER BY rowid").all(),
+      requests: database.sqlite.query("SELECT * FROM review_requests ORDER BY rowid").all(),
+    });
+    const pr = { owner: "acme", repo: "widget", number: 7 };
+    const observeChecks = async () => {
+      const checks = await getPullRequestGraphQlChecks(synthetic.gateway.run, pr, head);
+      return {
+        checks,
+        rollupState: checks.rollupState,
+        running: checks.map(({ name, state, running }) => ({ name, state, running })),
+        status: evaluateCi(stored, head, base, checks).status,
+        fingerprint: ciAuthorizationFingerprint(stored, head, base, checks),
+      };
+    };
+    synthetic.resetScenario();
+    const checksBefore = await observeChecks();
+    expect(checksBefore.running).toEqual([
+      { name: synthetic.checkName, state: "QUEUED", running: true },
+      { name: synthetic.checkName, state: "SUCCESS", running: false },
+    ]);
+    expect(checksBefore.status).toBe("PENDING");
+    synthetic.resetCalls();
+    const stateBefore = persistentState();
+    const restPaths = () =>
+      synthetic.runCalls
+        .filter((args) => typeof args[1] === "string" && args[1].startsWith(`${synthetic.root}/`))
+        .map((args) => args[1]!.slice(synthetic.root.length + 1));
+    const graphqlCursors = () =>
+      synthetic.runCalls
+        .filter((args) => args[0] === "api" && args[1] === "graphql")
+        .map((args) => args.find((arg) => arg.startsWith("after=")) ?? "initial");
+    const expectReadOnlyCalls = () => {
+      for (const args of synthetic.runCalls) {
+        if (args[0] === "api" && args[1] === "graphql") {
+          expect(args.some((arg) => arg.startsWith("query="))).toBeTrue();
+          expect(args.join(" ").toLowerCase()).not.toContain("mutation");
+        } else {
+          expect(args[0]).toBe("api");
+          expect(args[1]?.startsWith(`${synthetic.root}/`)).toBeTrue();
+          expect(args.slice(2)).toEqual(["--method", "GET"]);
+        }
+      }
+      expect(synthetic.authCalls).toBe(0);
+    };
+    const ordinaryLocal = await invoke("local", ["review", "status", url, "--json"]);
+    const ordinaryRemote = await invoke("remote", ["review", "status", url, "--json"]);
+    expect(ordinaryRemote).toEqual(ordinaryLocal);
+    expect(ordinaryLocal).not.toHaveProperty("ciInspection");
+    expect(ordinaryLocal).toMatchObject({ disposition: "queued", currentJob: { id: job.id, baseSha: base } });
+    expect(synthetic.runCalls).toEqual([]);
+    expect(synthetic.pullRequestCalls).toEqual([]);
+    expect(synthetic.authCalls).toBe(0);
+    const observedAt = (ordinaryLocal as { observedHead: { observedAt: string } }).observedHead.observedAt;
+    const confirmed = {
+      status: "confirmed",
+      reason: "queued_check_in_successful_actions_attempt",
+      check: { name: synthetic.checkName, link: `${synthetic.runLink}/job/31` },
+      workflowRunLink: synthetic.runLink,
+      observedAt,
+      message: "GitHub still reports a queued check for a completed workflow. Required CI is still pending.",
+    };
+    const unknown = {
+      status: "unknown",
+      reason: null,
+      check: null,
+      workflowRunLink: null,
+      observedAt,
+      message: null,
+    };
+    const expectConfirmedCalls = (attemptNumber = 2) => {
+      expect(restPaths()).toEqual([
+        "check-runs/11",
+        "check-suites/19",
+        "actions/runs/23",
+        `actions/runs/23/attempts/${attemptNumber}`,
+        "check-runs/12",
+        "actions/jobs/32",
+        "actions/jobs/31",
+        "actions/runs/23",
+      ]);
+      expect(graphqlCursors()).toEqual(["initial", "after=next", "initial", "after=next"]);
+      expect(synthetic.pullRequestCalls).toHaveLength(2);
+      expect(synthetic.pullRequestCalls[0]).toEqual(pr);
+      expectReadOnlyCalls();
+    };
+    const inspectionOf = (result: Record<string, unknown>) =>
+      (result as { readonly ciInspection?: unknown }).ciInspection;
+    let localConfirmed: Record<string, unknown> | undefined;
+    for (const mode of ["local", "remote"] as const) {
+      synthetic.resetScenario();
+      synthetic.resetCalls();
+      const confirmedResult = await invoke(mode, ["review", "status", url, "--inspect-ci", "--json"]);
+      expect(confirmedResult).toMatchObject({ disposition: "queued" });
+      expect(inspectionOf(confirmedResult)).toEqual(confirmed);
+      expectConfirmedCalls();
+      expect(persistentState()).toEqual(stateBefore);
+      if (mode === "local") localConfirmed = confirmedResult;
+      else {
+        if (localConfirmed === undefined) throw new Error("Expected local confirmation result");
+        expect(confirmedResult).toEqual(localConfirmed);
+      }
+      for (const triggerPath of ["actions/jobs/31", "actions/jobs/32"] as const) {
+        synthetic.resetScenario();
+        synthetic.setRerunAfter(triggerPath);
+        synthetic.resetCalls();
+        const rerun = await invoke(mode, ["review", "status", url, "--inspect-ci", "--json"]);
+        expect(inspectionOf(rerun)).toEqual(unknown);
+        expect(synthetic.attempt).toBe(3);
+        expectReadOnlyCalls();
+        expect(persistentState()).toEqual(stateBefore);
+        synthetic.resetCalls();
+        const recovered = await invoke(mode, ["review", "status", url, "--inspect-ci", "--json"]);
+        expect(inspectionOf(recovered)).toEqual(confirmed);
+        expectConfirmedCalls(3);
+      }
+      const failures: readonly { readonly failure: SyntheticInspectionFailure }[] = [
+        { failure: { kind: "rest", path: "actions/jobs/32", status: 404 } },
+        { failure: { kind: "rest", path: "check-suites/19", status: 429 } },
+        { failure: { kind: "rest", path: "actions/runs/23", status: 502 } },
+        { failure: { kind: "graphql", after: "next" } },
+      ];
+      for (const { failure } of failures) {
+        synthetic.resetScenario();
+        synthetic.setFailure(failure);
+        synthetic.resetCalls();
+        const failed = await invoke(mode, ["review", "status", url, "--inspect-ci", "--json"]);
+        expect(inspectionOf(failed)).toEqual(unknown);
+        expectReadOnlyCalls();
+        expect(persistentState()).toEqual(stateBefore);
+        if (failure.kind === "rest") expect(restPaths().at(-1)).toBe(failure.path);
+        else expect(graphqlCursors()).toEqual(["initial", "after=next"]);
+        synthetic.setFailure(undefined);
+        synthetic.resetCalls();
+        const recovered = await invoke(mode, ["review", "status", url, "--inspect-ci", "--json"]);
+        expect(inspectionOf(recovered)).toEqual(confirmed);
+        expectConfirmedCalls();
+      }
+    }
+    synthetic.resetScenario();
+    synthetic.resetCalls();
+    const ordinaryAfter = await invoke("local", ["review", "status", url, "--json"]);
+    const ordinaryAfterRemote = await invoke("remote", ["review", "status", url, "--json"]);
+    expect(ordinaryAfterRemote).toEqual(ordinaryAfter);
+    expect(ordinaryAfter).toEqual(ordinaryLocal);
+    expect(synthetic.runCalls).toEqual([]);
+    expect(synthetic.pullRequestCalls).toEqual([]);
+    expect(synthetic.authCalls).toBe(0);
+    const checksAfter = await observeChecks();
+    expect(checksAfter).toEqual(checksBefore);
+    synthetic.resetCalls();
+    expect(persistentState()).toEqual(stateBefore);
+  } finally {
+    database.close();
   }
 });
 

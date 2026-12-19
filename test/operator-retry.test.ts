@@ -11,6 +11,7 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { activeReviewJobs, seedRepositories } from "./fixtures/repositories.js";
 
@@ -72,7 +73,7 @@ async function fixture(
         raceCi = false;
         racedSnapshot = repositories.recordCiSnapshot(repository.id, 7, head, "FAILED");
       }
-      return [];
+      return ciRollupChecks(null, []);
     },
   } as unknown as GhGateway;
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });

@@ -7,6 +7,8 @@ import {
   type ReviewBrokerEndpoint,
   type ReviewProviderView,
 } from "./gjc-review-provider-view.js";
+import type { ReviewProgressStatus } from "./review-agent-protocol.js";
+import { createReviewProgressHost, type ReviewProgressHost } from "./review-progress-host.js";
 
 function contains(root: string, path: string): boolean {
   const suffix = relative(root, path);
@@ -32,6 +34,8 @@ export async function buildGjcReviewSandbox(input: {
   readonly startOutsideCheckout?: boolean;
   /** Required: a sandboxed child must never receive raw credentials. */
   readonly acquireAuthBroker: () => Promise<ReviewBrokerEndpoint>;
+  /** Receives the host-side rolling check bound to this attempt's isolated producer path. */
+  readonly onProgressCheckReady?: (check: () => ReviewProgressStatus) => void;
 }): Promise<{
   command: string;
   args: string[];
@@ -39,6 +43,8 @@ export async function buildGjcReviewSandbox(input: {
   provider: ReviewProviderView;
   /** Canonical checkout path as mounted inside the sandbox. */
   checkout: string;
+  /** Rolling host checker when `onProgressCheckReady` was supplied with an execution path. */
+  progress?: ReviewProgressHost;
 }> {
   if (process.platform !== "linux") throw new Error("Review sandbox requires Linux bubblewrap");
   const cwd = await canonical(input.cwd);
@@ -242,7 +248,21 @@ export async function buildGjcReviewSandbox(input: {
     }
     const environment = { TMPDIR: "/tmp", XDG_RUNTIME_DIR: REVIEW_PROCESS_START_DIRECTORY };
     args.push("--chdir", input.startOutsideCheckout ? REVIEW_PROCESS_START_DIRECTORY : cwd);
-    return { command: "/usr/bin/bwrap", args, environment, provider, checkout: cwd };
+    const progress =
+      input.executionPath === undefined || input.onProgressCheckReady === undefined
+        ? undefined
+        : createReviewProgressHost({
+            executionPath: input.executionPath,
+            onProgressCheckReady: input.onProgressCheckReady,
+          });
+    return {
+      command: "/usr/bin/bwrap",
+      args,
+      environment,
+      provider,
+      checkout: cwd,
+      ...(progress === undefined ? {} : { progress }),
+    };
   } catch (error) {
     await provider.cleanup();
     throw error;

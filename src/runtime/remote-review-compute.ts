@@ -9,7 +9,8 @@ import {
   type RetainedRepositoryEvidence,
   retainRepositoryEvidence,
 } from "./repository-object-cache.js";
-import type { ReviewAgentResult, ReviewResultRejection } from "./review-agent-protocol.js";
+import type { ReviewAgentResult, ReviewProgressStatus, ReviewResultRejection } from "./review-agent-protocol.js";
+import type { LocalExtensionDecision } from "./review-execution-budget.js";
 import { isReviewObjectDrainUnresolved, reviewObjectGitCommand } from "./review-object-transfer.js";
 import { observeSourcePhase, type SourceObservation } from "./source-observations.js";
 
@@ -42,8 +43,27 @@ export interface RemoteReviewComputeInput {
   readonly onPreparationStage?: (stage: "descriptor") => void;
   /** Remaining monotonic budgets at handoff, never Unix timestamps. */
   readonly onPreparationDispatched?: (remainingMs: number) => void;
+  /** Admission starts the controller-owned execution clock (SSH lifetime is owned by the manager). */
   readonly onExecutionAdmitted?: (remainingMs: number) => void;
+  /** Final timeout disposition only: never fires at the soft deadline when an extension was granted. */
   readonly onExecutionExpired?: () => void;
+  /**
+   * Bounded authenticated recheck of the upstream PR identity for one execution
+   * extension decision. It returns `"granted"` only when the current upstream
+   * identity still authorizes this exact attempt; it never persists a decision.
+   * The manager re-fences attachment, claim, Stop and terminal state after it
+   * resolves and records the grant or rejection itself.
+   */
+  readonly authorizeExtension?: (input: {
+    readonly attemptId: string;
+    readonly descriptorDigest: string;
+    readonly agentIncarnation: string;
+    readonly nonce: string;
+    readonly softDeadlineMs: number;
+    readonly decisionNowMs: number;
+    readonly progress: ReviewProgressStatus;
+    readonly signal: AbortSignal;
+  }) => Promise<LocalExtensionDecision>;
 }
 
 /** Digest covers the canonical protocol result payload, not merely the analysis synthesis. */

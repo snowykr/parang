@@ -39,6 +39,7 @@ import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js
 import { makeDescriptionSnapshotKey, Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import {
   CHECKOUT_POLICY_DIGEST,
+  makeAutoSelfReviewEpoch,
   type PublicationIntentV2Identity,
   publicationActionKeyV2,
   publicationBodyDigestV2,
@@ -72,6 +73,11 @@ const identity = {
   observedDescriptionDigest: description.observedDescriptionDigest,
   projectionDigest: description.projection.projectionDigest,
 };
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "parang-worker-"));
   const path = join(directory, "shared.sqlite");
@@ -87,7 +93,19 @@ function occupiedLanes(repositories: Repositories): number {
   return repositories.computeEnvironments.listReservations().filter((row) => row.state !== "RELEASED").length;
 }
 function enqueue(repositories: Repositories, number = 7): ReviewJob {
-  const job = repositories.recordCiAndEnqueue(repository.id, number, "a".repeat(40), "PASSED", undefined, identity);
+  const job = repositories.recordCiAndEnqueue(
+    repository.id,
+    number,
+    "a".repeat(40),
+    "PASSED",
+    undefined,
+    identity,
+    false,
+    false,
+    0,
+    undefined,
+    { reviewConfigId: identity.reviewConfigId, policyDigest: identity.policyDigest, ...passingCiProof },
+  );
   if (!job) throw new Error("expected queued job");
   return job;
 }
@@ -2005,6 +2023,7 @@ async function pollCiOnce(repositories: Repositories, live: LiveCi): Promise<voi
     headSha: polledHead,
     status: live.status,
     running: false,
+    ...(live.status === "PASSED" ? passingCiProof : {}),
     reviewRequestAt,
     ciFingerprint: live.ciFingerprint,
     baseSha,
@@ -3238,11 +3257,23 @@ test("remote checkout policy block settles through worker and restart with exact
       projectionDigest: description.projection.projectionDigest,
       projection: description.projection,
     });
-    const queued = f.control.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-      ...identity,
-      baseSha,
-      requestEpoch,
-    })!;
+    const queued = f.control.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        ...identity,
+        baseSha,
+        requestEpoch,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      { reviewConfigId: identity.reviewConfigId, policyDigest: identity.policyDigest, ...passingCiProof },
+    )!;
     let claimToken = "";
     expect(
       await runOneReview(f.worker, async (job) => {
@@ -4586,3 +4617,292 @@ test("startup reconciliation failure cannot claim work, and shutdown drains star
     rmSync(f.directory, { recursive: true, force: true });
   }
 });
+
+// #314: with Require passed CI off, CI evidence is independent of review admission,
+// claim authority and display. Running or absent optional checks never gate work.
+const optionalRepositorySettings = { ...repositorySettings, requirePassedCi: false };
+const optionalRepository = {
+  ...repository,
+  requirePassedCi: false,
+  autoSelfReview: true,
+  reviewConfigId: policyReviewConfigId(optionalRepositorySettings, "github.com"),
+};
+const optionalIdentity = {
+  baseSha: identity.baseSha,
+  reviewConfigId: optionalRepository.reviewConfigId,
+  policyDigest: optionalRepository.policyDigest,
+  observedDescriptionDigest: identity.observedDescriptionDigest,
+  projectionDigest: identity.projectionDigest,
+};
+function optionalFixture() {
+  const f = fixture();
+  f.control.upsertRepository(optionalRepository);
+  return f;
+}
+function optionalAdmission(authority: "assignment" | "auto_self", pullRequestNumber: number, headSha: string) {
+  const autoSelfReviewUserId = "101";
+  const autoSelfReviewHost = "github.com";
+  const requestEpoch =
+    authority === "auto_self"
+      ? makeAutoSelfReviewEpoch({
+          host: autoSelfReviewHost,
+          userId: autoSelfReviewUserId,
+          repositoryId: optionalRepository.id,
+          pullRequestNumber,
+          headSha,
+        })
+      : "2026-12-01T00:00:00.000Z";
+  const request =
+    authority === "auto_self"
+      ? {
+          repositoryId: optionalRepository.id,
+          pullRequestNumber,
+          headSha,
+          requestAuthority: "auto_self" as const,
+          autoSelfReviewUserId,
+          autoSelfReviewHost,
+          requestEpoch,
+          source: "poll" as const,
+        }
+      : {
+          repositoryId: optionalRepository.id,
+          pullRequestNumber,
+          headSha,
+          requestAuthority: "assignment" as const,
+          requestedAt: requestEpoch,
+          source: "poll" as const,
+        };
+  const admissionIdentity = {
+    ...optionalIdentity,
+    requestEpoch,
+    ...(authority === "auto_self" ? { autoSelfReviewUserId, autoSelfReviewHost } : {}),
+  };
+  return { request, admissionIdentity };
+}
+function queueOptionalJob(
+  repositories: Repositories,
+  authority: "assignment" | "auto_self",
+  pullRequestNumber: number,
+  headSha: string,
+) {
+  const admission = optionalAdmission(authority, pullRequestNumber, headSha);
+  repositories.upsertReviewRequest(admission.request);
+  const job = repositories.recordCiAndEnqueue(
+    optionalRepository.id,
+    pullRequestNumber,
+    headSha,
+    "PASSED",
+    undefined,
+    admission.admissionIdentity,
+    false,
+    false,
+    0,
+    undefined,
+    undefined,
+    authority,
+  );
+  if (!job) throw new Error("expected optional queued job");
+  return { ...admission, job };
+}
+
+for (const authority of ["assignment", "auto_self"] as const)
+  for (const status of ["PENDING", "FAILED"] as const)
+    test(`#314 CI-off creates a queued ${authority} job while optional ${status} CI is running`, () => {
+      const f = optionalFixture();
+      try {
+        const pullRequestNumber = 5410;
+        const headSha = "b".repeat(40);
+        const { request, admissionIdentity } = optionalAdmission(authority, pullRequestNumber, headSha);
+        f.control.upsertReviewRequest(request);
+        const job = f.control.recordCiAndEnqueue(
+          optionalRepository.id,
+          pullRequestNumber,
+          headSha,
+          status,
+          undefined,
+          admissionIdentity,
+          true,
+          false,
+          0,
+          undefined,
+          undefined,
+          authority,
+        );
+        expect(job).toMatchObject({ state: "QUEUED", headSha, requestAuthority: authority });
+        expect(
+          f.controlDb.sqlite
+            .query("SELECT state FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?")
+            .all(optionalRepository.id, pullRequestNumber),
+        ).toEqual([{ state: "QUEUED" }]);
+      } finally {
+        f.controlDb.close();
+        f.workerDb.close();
+        rmSync(f.directory, { recursive: true, force: true });
+      }
+    });
+
+test("#314 CI-off processCiObservation creates a queued assignment job for running optional CI", () => {
+  const f = optionalFixture();
+  try {
+    const pullRequestNumber = 5415;
+    const headSha = "1".repeat(40);
+    const { request } = optionalAdmission("assignment", pullRequestNumber, headSha);
+    f.control.upsertReviewRequest(request);
+    const outcome = processCiObservation(f.control, {
+      repositoryId: optionalRepository.id,
+      pullRequestNumber,
+      headSha,
+      status: "PENDING",
+      running: true,
+      reviewRequestAt: "2026-12-01T00:00:00.000Z",
+      ciFingerprint: "9".repeat(64),
+      baseSha: optionalIdentity.baseSha,
+      reviewConfigId: optionalRepository.reviewConfigId,
+      policyDigest: optionalRepository.policyDigest,
+      snapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: optionalRepository.id,
+        pullRequestNumber,
+        headSha,
+        baseSha: optionalIdentity.baseSha,
+        observedDescriptionDigest: optionalIdentity.observedDescriptionDigest,
+      }),
+      observedDescriptionDigest: optionalIdentity.observedDescriptionDigest,
+      projectionDigest: optionalIdentity.projectionDigest,
+      intentProjection: description.projection,
+      requestAuthority: "assignment",
+    });
+    expect(outcome.job).toMatchObject({ state: "QUEUED", headSha, requestAuthority: "assignment" });
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT status, running FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ?")
+        .all(optionalRepository.id, pullRequestNumber),
+    ).toEqual([{ status: "PENDING", running: 1 }]);
+  } finally {
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+for (const authority of ["assignment", "auto_self"] as const)
+  test(`#314 CI-off creates a queued ${authority} job without any CI row`, () => {
+    const f = optionalFixture();
+    try {
+      const pullRequestNumber = 5411;
+      const headSha = "c".repeat(40);
+      const { request, admissionIdentity } = optionalAdmission(authority, pullRequestNumber, headSha);
+      f.control.upsertReviewRequest(request);
+      expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+      const job = f.control.enqueueReviewForPassedHead(
+        optionalRepository.id,
+        pullRequestNumber,
+        headSha,
+        admissionIdentity,
+        undefined,
+        false,
+        0,
+        authority,
+      );
+      expect(job).toMatchObject({ state: "QUEUED", headSha, requestAuthority: authority });
+      expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    } finally {
+      f.controlDb.close();
+      f.workerDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  });
+
+test("#314 CI-off still requires exact request evidence for a missing-CI assignment", () => {
+  const f = optionalFixture();
+  try {
+    const pullRequestNumber = 5412;
+    const headSha = "d".repeat(40);
+    const { admissionIdentity } = optionalAdmission("assignment", pullRequestNumber, headSha);
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    expect(
+      f.control.enqueueReviewForPassedHead(
+        optionalRepository.id,
+        pullRequestNumber,
+        headSha,
+        admissionIdentity,
+        undefined,
+        false,
+        0,
+        "assignment",
+      ),
+    ).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+  } finally {
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+for (const authority of ["assignment", "auto_self"] as const)
+  test(`#314 CI-off claims a queued ${authority} job after a newer running optional CI observation`, () => {
+    const f = optionalFixture();
+    try {
+      const pullRequestNumber = 5413;
+      const headSha = "e".repeat(40);
+      const { job, admissionIdentity } = queueOptionalJob(f.control, authority, pullRequestNumber, headSha);
+      f.control.recordCiAndEnqueue(
+        optionalRepository.id,
+        pullRequestNumber,
+        headSha,
+        "FAILED",
+        undefined,
+        admissionIdentity,
+        true,
+        false,
+        0,
+        undefined,
+        undefined,
+        authority,
+      );
+      expect(
+        f.controlDb.sqlite
+          .query(
+            "SELECT status, running FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+          )
+          .get(optionalRepository.id, pullRequestNumber),
+      ).toEqual({ status: "FAILED", running: 1 });
+      expect(
+        f.controlDb.sqlite
+          .query("SELECT id, state FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?")
+          .all(optionalRepository.id, pullRequestNumber),
+      ).toEqual([{ id: job.id, state: "QUEUED" }]);
+      const claimed = f.control.claimNextReviewJob();
+      expect(claimed).toMatchObject({ id: job.id, state: "RUNNING", requestAuthority: authority });
+      if (!claimed?.claimToken) throw new Error("expected optional running-CI claim");
+      expect(claimed.claimToken).toEqual(expect.any(String));
+    } finally {
+      f.controlDb.close();
+      f.workerDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  });
+
+for (const authority of ["assignment", "auto_self"] as const)
+  test(`#314 CI-off claims a queued ${authority} job when no CI row remains`, () => {
+    const f = optionalFixture();
+    try {
+      const pullRequestNumber = 5414;
+      const headSha = "f".repeat(40);
+      const { job } = queueOptionalJob(f.control, authority, pullRequestNumber, headSha);
+      f.controlDb.sqlite.query("UPDATE review_jobs SET ci_snapshot_id = NULL WHERE id = ?").run(job.id);
+      f.controlDb.sqlite
+        .query("DELETE FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ?")
+        .run(optionalRepository.id, pullRequestNumber);
+      expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+      const claimed = f.control.claimNextReviewJob();
+      expect(claimed).toMatchObject({ id: job.id, state: "RUNNING", requestAuthority: authority });
+      if (!claimed?.claimToken) throw new Error("expected missing-CI optional claim");
+      expect(claimed.claimToken).toEqual(expect.any(String));
+      expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    } finally {
+      f.controlDb.close();
+      f.workerDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  });

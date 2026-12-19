@@ -22,13 +22,16 @@ import { processCiObservation } from "../src/workers/ci-gate.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const headSha = "a".repeat(40);
+const headBSha = "e".repeat(40);
 const baseSha = "b".repeat(40);
 const policyDigest = "c".repeat(64);
 const reviewConfigId = "d".repeat(64);
 const requestEpoch = "2026-08-29T00:00:00.000Z";
-const publicationReview = (target: "formal_review" | "pr_comment" = "formal_review") => ({
+const headBRequestEpoch = "2026-08-29T01:00:00.000Z";
+const returnedHeadRequestEpoch = "2026-08-29T02:00:00.000Z";
+const publicationReview = (target: "formal_review" | "pr_comment" = "formal_review", reviewHeadSha = headSha) => ({
   reviewId: 555,
-  reviewHeadSha: headSha,
+  reviewHeadSha,
   reviewState: target === "pr_comment" ? ("COMMENTED" as const) : ("APPROVED" as const),
   submittedAt: requestEpoch,
 });
@@ -47,17 +50,27 @@ const repository = {
 };
 const description = createDescriptionObservationV1({ title: "Publication state", body: "Exact publication authority" });
 const ciFingerprint = sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status: "PASSED", running: false }));
+const headBCiFingerprint = sha256Hex(
+  canonicalizeJson({ headSha: headBSha.toLowerCase(), status: "PASSED", running: false }),
+);
 const changedCiFingerprint = sha256Hex("changed CI authorization");
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
+const passingCiPolicy = { reviewConfigId, policyDigest, ...passingCiProof };
 
 function nativePublicationFor(
   job: NonNullable<ReturnType<Repositories["claimNextReviewJob"]>>,
   descriptionSnapshotKey: string,
+  publicationHeadSha = headSha,
 ) {
   const identity = {
     channel: "review" as const,
     repositoryId: repository.id,
     pullRequestNumber: 7,
-    headSha,
+    headSha: publicationHeadSha,
     baseSha,
     verdict: "APPROVED" as const,
     evidenceEpoch: job.evidenceEpoch!,
@@ -95,6 +108,58 @@ function nativePublication(repositories: Repositories) {
   return nativePublicationFor(job, descriptionSnapshotKey);
 }
 
+function observeReviewHead(repositories: Repositories, headShaValue: string, epoch: string) {
+  repositories.upsertReviewRequest({
+    requestAuthority: "assignment",
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha: headShaValue,
+    source: "poll",
+    requestedAt: epoch,
+    requestEpoch: epoch,
+  });
+}
+
+function ensureHeadDescriptionSnapshot(repositories: Repositories, headShaValue: string) {
+  const descriptionSnapshotKey = makeDescriptionSnapshotKey({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha: headShaValue,
+    baseSha,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+  });
+  repositories.insertOrGetReviewDescriptionSnapshot({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha: headShaValue,
+    baseSha,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    projection: description.projection,
+  });
+  return descriptionSnapshotKey;
+}
+
+function claimPassedHead(repositories: Repositories, headShaValue: string, epoch: string, fingerprint: string) {
+  const descriptionSnapshotKey = ensureHeadDescriptionSnapshot(repositories, headShaValue);
+  const queued = repositories.recordCiAndEnqueue(repository.id, 7, headShaValue, "PASSED", undefined, {
+    ...passingCiProof,
+    baseSha,
+    reviewConfigId,
+    policyDigest,
+    requestEpoch: epoch,
+    ciFingerprint: fingerprint,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+  });
+  if (!queued) throw new Error("expected passed-head publication admission");
+  markLocalReady(repositories);
+  const job = repositories.claimNextReviewJob();
+  if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint)
+    throw new Error("expected passed-head publication claim");
+  return { queued, job, descriptionSnapshotKey };
+}
+
 function advanceNativeEpoch(
   repositories: Repositories,
   running?: { readonly jobId: string; readonly jobClaimToken: string },
@@ -119,16 +184,28 @@ function advanceNativeEpoch(
     requestedAt: nextRequest,
     requestEpoch: nextRequest,
   });
-  repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-    baseSha,
-    reviewConfigId,
-    policyDigest,
-    requestEpoch: nextRequest,
-    // A newer request and different CI authority, same head and description.
-    ciFingerprint: changedCiFingerprint,
-    observedDescriptionDigest: description.observedDescriptionDigest,
-    projectionDigest: description.projection.projectionDigest,
-  });
+  repositories.recordCiAndEnqueue(
+    repository.id,
+    7,
+    headSha,
+    "PASSED",
+    undefined,
+    {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      requestEpoch: nextRequest,
+      // A newer request and different CI authority, same head and description.
+      ciFingerprint: changedCiFingerprint,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    },
+    false,
+    false,
+    0,
+    undefined,
+    passingCiPolicy,
+  );
   markLocalReady(repositories);
   const next = repositories.claimNextReviewJob();
   if (!next?.claimToken || !next.evidenceEpoch) throw new Error("expected new epoch claim");
@@ -136,17 +213,29 @@ function advanceNativeEpoch(
 }
 
 function rediscoverChangedCi(repositories: Repositories, epoch = requestEpoch) {
-  return repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-    baseSha,
-    reviewConfigId,
-    policyDigest,
-    requestEpoch: epoch,
-    // Changed CI authority alone must not conceal a predecessor owned by the
-    // same request epoch.
-    ciFingerprint: changedCiFingerprint,
-    observedDescriptionDigest: description.observedDescriptionDigest,
-    projectionDigest: description.projection.projectionDigest,
-  });
+  return repositories.recordCiAndEnqueue(
+    repository.id,
+    7,
+    headSha,
+    "PASSED",
+    undefined,
+    {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      requestEpoch: epoch,
+      // Changed CI authority alone must not conceal a predecessor owned by the
+      // same request epoch.
+      ciFingerprint: changedCiFingerprint,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    },
+    false,
+    false,
+    0,
+    undefined,
+    passingCiPolicy,
+  );
 }
 
 /**
@@ -280,15 +369,27 @@ test("a native post fence wins before epoch invalidation and remains reconciliat
         target: "formal_review",
       }),
     ).toBeTrue();
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-      baseSha,
-      reviewConfigId,
-      policyDigest,
-      requestEpoch: "2026-08-30T00:00:00.000Z",
-      ciFingerprint,
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-    });
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        baseSha,
+        reviewConfigId,
+        policyDigest,
+        requestEpoch: "2026-08-30T00:00:00.000Z",
+        ciFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(repositories.retireSupersededNativePublicationsV2(owner)).toBe(0);
     expect(database.sqlite.query("SELECT evidence_epoch FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual({
       evidence_epoch: owner.jobEpoch,
@@ -486,15 +587,27 @@ for (const reconcile of [false, true]) {
       expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ submittedAt: review.submittedAt }]);
       expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ requestEpoch: requestEpoch }]);
       expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: newerRequest }]);
-      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-        baseSha,
-        reviewConfigId,
-        policyDigest,
-        requestEpoch: newerRequest,
-        ciFingerprint,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-      });
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        {
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestEpoch: newerRequest,
+          ciFingerprint,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      );
       const successor = repositories.claimNextReviewJob();
       expect(successor?.requestEpoch).toBe(newerRequest);
     } finally {
@@ -568,15 +681,27 @@ for (const reconcile of [false, true]) {
         projection: edited.projection,
       });
       expect(
-        repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-          baseSha,
-          reviewConfigId,
-          policyDigest,
-          requestEpoch: newerRequest,
-          ciFingerprint,
-          observedDescriptionDigest: edited.observedDescriptionDigest,
-          projectionDigest: edited.projection.projectionDigest,
-        }),
+        repositories.recordCiAndEnqueue(
+          repository.id,
+          7,
+          headSha,
+          "PASSED",
+          undefined,
+          {
+            baseSha,
+            reviewConfigId,
+            policyDigest,
+            requestEpoch: newerRequest,
+            ciFingerprint,
+            observedDescriptionDigest: edited.observedDescriptionDigest,
+            projectionDigest: edited.projection.projectionDigest,
+          },
+          false,
+          false,
+          0,
+          undefined,
+          passingCiPolicy,
+        ),
       ).toBeNull();
       expect(repositories.claimNextReviewJob()).toBeNull();
     } finally {
@@ -606,15 +731,27 @@ for (const priorCi of ["PENDING", "FAILED"] as const) {
         requestedAt: newerRequest,
       });
       const rediscover = (fingerprint: string) =>
-        repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-          baseSha,
-          reviewConfigId,
-          policyDigest,
-          requestEpoch: newerRequest,
-          ciFingerprint: fingerprint,
-          observedDescriptionDigest: description.observedDescriptionDigest,
-          projectionDigest: description.projection.projectionDigest,
-        });
+        repositories.recordCiAndEnqueue(
+          repository.id,
+          7,
+          headSha,
+          "PASSED",
+          undefined,
+          {
+            baseSha,
+            reviewConfigId,
+            policyDigest,
+            requestEpoch: newerRequest,
+            ciFingerprint: fingerprint,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+          },
+          false,
+          false,
+          0,
+          undefined,
+          passingCiPolicy,
+        );
       // A genuinely different CI authorization keeps the claimed attempt too:
       // it is the analysis of this head, and its row stays as claimed.
       for (const fingerprint of [ciFingerprint, ciFingerprint, changedCiFingerprint]) {
@@ -658,15 +795,27 @@ for (const priorCi of ["PENDING", "FAILED"] as const)
         // naming that identity, or the exact-owner checks refuse to publish.
         for (let attempt = 0; attempt < 2; attempt += 1)
           expect(
-            repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-              baseSha,
-              reviewConfigId,
-              policyDigest,
-              requestEpoch: liveRequest,
-              ciFingerprint,
-              observedDescriptionDigest: description.observedDescriptionDigest,
-              projectionDigest: description.projection.projectionDigest,
-            }),
+            repositories.recordCiAndEnqueue(
+              repository.id,
+              7,
+              headSha,
+              "PASSED",
+              undefined,
+              {
+                baseSha,
+                reviewConfigId,
+                policyDigest,
+                requestEpoch: liveRequest,
+                ciFingerprint,
+                observedDescriptionDigest: description.observedDescriptionDigest,
+                projectionDigest: description.projection.projectionDigest,
+              },
+              false,
+              false,
+              0,
+              undefined,
+              passingCiPolicy,
+            ),
           ).toMatchObject({
             id: job.id,
             state: "RUNNING",
@@ -771,7 +920,19 @@ test("same-head pre-fence request waits for ambiguous publication settlement bef
     // Repeated automatic CI rediscovery of the newer request must leave the
     // unresolved publication's owner row and epoch untouched.
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const replay = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, replayIdentity);
+      const replay = repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        replayIdentity,
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      );
       expect(replay).toMatchObject({
         id: owner.jobId,
         state: "CANCELLED",
@@ -805,7 +966,19 @@ test("same-head pre-fence request waits for ambiguous publication settlement bef
     expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
       state: "ABSENT",
     });
-    const admitted = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, replayIdentity);
+    const admitted = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      replayIdentity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(admitted).toMatchObject({ id: owner.jobId, state: "QUEUED", requestEpoch: newerRequest });
     expect(admitted?.evidenceEpoch).not.toBe(owner.jobEpoch);
     markLocalReady(repositories);
@@ -880,7 +1053,19 @@ test("confirmed COMMENT cannot be replayed by a stale pre-fence same-head reques
     // Repeated automatic CI rediscovery of the stale pre-fence request must
     // not requeue the confirmed COMMENT or manufacture a successor run.
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const replay = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, replayIdentity);
+      const replay = repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        replayIdentity,
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      );
       expect(replay).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(original);
       expect(repositories.claimNextReviewJob()).toBeNull();
@@ -903,10 +1088,22 @@ test("confirmed COMMENT cannot be replayed by a stale pre-fence same-head reques
       requestedAt: laterRequest,
       requestEpoch: laterRequest,
     });
-    const admitted = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-      ...replayIdentity,
-      requestEpoch: laterRequest,
-    });
+    const admitted = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        ...replayIdentity,
+        requestEpoch: laterRequest,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(admitted).toMatchObject({ id: owner.jobId, state: "QUEUED", requestEpoch: laterRequest });
     expect(admitted?.evidenceEpoch).not.toBe(owner.jobEpoch);
     markLocalReady(repositories);
@@ -1238,15 +1435,27 @@ test("confirmed native publication answers a pre-fence same-head request despite
     // Changed CI authority alone must not admit a replacement for a request the
     // confirmed native publication already answered.
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const replay = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-        baseSha,
-        reviewConfigId,
-        policyDigest,
-        requestEpoch: newerRequest,
-        ciFingerprint: changedCiFingerprint,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-      });
+      const replay = repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        {
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestEpoch: newerRequest,
+          ciFingerprint: changedCiFingerprint,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      );
       expect(replay).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(completedJob);
       expect(repositories.claimNextReviewJob()).toBeNull();
@@ -1297,15 +1506,27 @@ test("confirmed native publication answers a pre-fence same-head request despite
     // The restored request still names the exact identity the confirmed POST
     // answered, so changed CI on that identity stays covered.
     expect(
-      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-        baseSha,
-        reviewConfigId,
-        policyDigest,
-        requestEpoch: newerRequest,
-        ciFingerprint: changedCiFingerprint,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-      }),
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        {
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestEpoch: newerRequest,
+          ciFingerprint: changedCiFingerprint,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      ),
     ).toMatchObject({ id: owner.jobId, state: "COMPLETED", evidenceEpoch: owner.jobEpoch, requestEpoch });
     expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(completedJob);
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -1324,15 +1545,27 @@ test("confirmed native publication answers a pre-fence same-head request despite
       projection: description.projection,
     });
     setSystemTime(clock + 8_000);
-    const changedBaseJob = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-      baseSha: changedBaseSha,
-      reviewConfigId,
-      policyDigest,
-      requestEpoch: newerRequest,
-      ciFingerprint: changedBaseCiFingerprint,
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-    });
+    const changedBaseJob = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        baseSha: changedBaseSha,
+        reviewConfigId,
+        policyDigest,
+        requestEpoch: newerRequest,
+        ciFingerprint: changedBaseCiFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(changedBaseJob).toMatchObject({
       baseSha: changedBaseSha,
       reviewConfigId,
@@ -1735,6 +1968,7 @@ for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
           requestEpoch: nextRequest,
           ciFingerprint: changedCiFingerprint,
           status: "PASSED",
+          ...passingCiProof,
           observedDescriptionDigest: edited.observedDescriptionDigest,
           projectionDigest: edited.projection.projectionDigest,
           projection: edited.projection,
@@ -2705,7 +2939,7 @@ function setupPublicationAuthority(
     false,
     0,
     ciFingerprint,
-    undefined,
+    passingCiPolicy,
     authority,
   );
   if (!queued) throw new Error("expected publication job to be queued");
@@ -2781,6 +3015,7 @@ for (const authority of ["auto_self", "manual"] as const) {
           autoSelfReviewUserId: "12345",
           autoSelfReviewHost: "github.com",
           status: "PASSED",
+          ...passingCiProof,
           observedDescriptionDigest: edited.observedDescriptionDigest,
           projectionDigest: edited.projection.projectionDigest,
           projection: edited.projection,
@@ -2920,6 +3155,7 @@ for (const visibility of ["visible", "scheduling-hidden"] as const) {
           autoSelfReviewUserId: input.publisherUserId,
           autoSelfReviewHost: input.publisherHost,
           status: "PASSED",
+          ...passingCiProof,
           ciFingerprint,
           observedDescriptionDigest: edited.observedDescriptionDigest,
           projectionDigest: edited.projection.projectionDigest,
@@ -2995,7 +3231,7 @@ for (const visibility of ["visible", "scheduling-hidden"] as const) {
         title: "Publication state",
         body: "D1 observed by direct enqueue",
       });
-      const observation = autoSelfDescriptionObservation(job, edited);
+      const observation = { ...autoSelfDescriptionObservation(job, edited), ...passingCiProof };
       repositories.insertOrGetReviewDescriptionSnapshot({
         ...observation,
         projection: edited.projection,
@@ -3044,7 +3280,7 @@ for (const visibility of ["visible", "scheduling-hidden"] as const) {
         title: "Publication state",
         body: "D1 processed before restart",
       });
-      const observation = autoSelfDescriptionObservation(job, edited);
+      const observation = { ...autoSelfDescriptionObservation(job, edited), ...passingCiProof };
       const deliveryId = "processed-description-edit";
       const payloadHash = sha256Hex(
         canonicalizeJson({
@@ -3165,7 +3401,7 @@ for (const ingress of ["generic CI", "direct enqueue"] as const) {
       const { job, input, owner, action } = setupDeferredAutoSelfPublication(repositories, "visible");
       repositories.upsertRepository({ ...repository, autoSelfReview: true });
       const edited = createDescriptionObservationV1({ title: "Publication state", body: "Fresh admitted D1" });
-      const observation = autoSelfDescriptionObservation(job, edited);
+      const observation = { ...autoSelfDescriptionObservation(job, edited), ...passingCiProof };
       repositories.insertOrGetReviewDescriptionSnapshot({ ...observation, projection: edited.projection });
       const result =
         ingress === "generic CI"
@@ -3250,7 +3486,7 @@ for (const [enabled, visibility] of [
             : mismatch === "host"
               ? { autoSelfReviewHost: "ghe.example.com" }
               : { requestEpoch: new Date(Date.parse(job.requestEpoch!) + 1_000).toISOString() };
-        const observation = { ...autoSelfDescriptionObservation(job, edited), ...wrongAuthority };
+        const observation = { ...autoSelfDescriptionObservation(job, edited), ...passingCiProof, ...wrongAuthority };
         if (ingress === "generic CI") {
           expect(processCiObservation(repositories, observation)).toEqual({ job: null });
         } else {
@@ -3456,6 +3692,7 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING"] as const) {
           autoSelfReviewUserId: "12345",
           autoSelfReviewHost: "github.com",
           status: "PASSED",
+          ...passingCiProof,
           observedDescriptionDigest: edited.observedDescriptionDigest,
           projectionDigest: edited.projection.projectionDigest,
           projection: edited.projection,
@@ -3484,7 +3721,7 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING"] as const) {
           true,
           0,
           undefined,
-          undefined,
+          passingCiPolicy,
           "auto_self",
         );
         expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(original);
@@ -3694,6 +3931,7 @@ test("a current digest change blocks an older reserved job and intent despite co
     repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, job.ciFingerprint, {
       reviewConfigId,
       policyDigest: "f".repeat(64),
+      ...passingCiProof,
     });
 
     expect(repositories.reservePublicationIntentV2(unreservedAction.intentId, unreservedAction.actionId)).toBeNull();
@@ -4066,5 +4304,1275 @@ test("expired reconciliation claims are reclaimed by token CAS without reopening
     ).toEqual({ state: "RECONCILING", publication_target: "formal_review" });
   } finally {
     database.close();
+  }
+});
+
+test("superseded pre-reserve native publication remains pending across a head change and never blocks the new head", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input, owner } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    const originalAction = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId);
+    const originalIntent = database.sqlite
+      .query("SELECT * FROM review_publication_intents WHERE id = ?")
+      .get(action.intentId);
+    expect(originalAction).toMatchObject({
+      state: "PENDING",
+      owner_job_id: owner.jobId,
+      owner_job_epoch: owner.jobEpoch,
+      owner_claim_token: owner.jobClaimToken,
+      claim_token: null,
+      publication_target: null,
+      post_fenced_at: null,
+      released_at: null,
+    });
+    expect(originalIntent).toMatchObject({
+      state: "PENDING",
+      identity_digest: action.identityDigest,
+      body: input.body,
+      body_digest: input.nativeAuthority.bodyDigest,
+      released_at: null,
+    });
+    const reader = createControlReviewReader(database);
+    expect(reader.get(owner.jobId)).toMatchObject({
+      publicationState: "PENDING",
+      publication: { id: action.actionId, state: "PENDING", prePostDisposition: "LIVE" },
+    });
+    // Head B is observed before the A pair is reserved. The head change cancels
+    // the live A owner but leaves its pre-fence intent/action pair untouched.
+    observeReviewHead(repositories, headBSha, headBRequestEpoch);
+    expect(
+      database.sqlite
+        .query("SELECT state, completion_code, claim_token, evidence_epoch FROM review_jobs WHERE id = ?")
+        .get(owner.jobId),
+    ).toEqual({
+      state: "CANCELLED",
+      completion_code: "head_changed",
+      claim_token: null,
+      evidence_epoch: owner.jobEpoch,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT state, outcome_kind, outcome_code, phase FROM review_runs WHERE id = ?")
+        .get(owner.jobClaimToken),
+    ).toEqual({
+      state: "CANCELLED",
+      outcome_kind: "claim_cancelled",
+      outcome_code: "head_changed",
+      phase: "admission",
+    });
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+      originalAction,
+    );
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(action.intentId)).toEqual(
+      originalIntent,
+    );
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([
+      { headSha: headBSha, requestEpoch: headBRequestEpoch },
+    ]);
+    for (const projected of [
+      reader.get(owner.jobId),
+      reader.list({ repositoryId: repository.id }).find((job) => job.id === owner.jobId),
+    ]) {
+      expect(projected).not.toHaveProperty("publicationState");
+      expect(projected?.publication).toMatchObject({
+        id: action.actionId,
+        state: "PENDING",
+        prePostDisposition: "SUPERSEDED_PRE_POST",
+      });
+    }
+    const staleFence = () =>
+      repositories.fencePublicationV2({
+        ...action,
+        actionKey: publicationActionKeyV2(input),
+        bodyDigest: input.nativeAuthority.bodyDigest,
+        publisherUserId: input.publisherUserId,
+        publisherHost: input.publisherHost,
+        claimToken: owner.jobClaimToken,
+        target: "formal_review",
+      });
+    expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+    expect(staleFence()).toBeFalse();
+    expect(repositories.publicationActionIsActiveV2(action.intentId, action.actionId)).toBeFalse();
+    expect(repositories.claimPublicationReconciliationWork(1)).toEqual([]);
+    expect(
+      repositories.applyPublicationReconciliationObservation({
+        reconciliationToken: "stale-reconciliation",
+        actionId: action.actionId,
+        intentId: action.intentId,
+        identityDigest: action.identityDigest,
+        publicationTarget: "formal_review",
+        observation: "NOT_OBSERVED",
+      }),
+    ).toBe("conflict");
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+      originalAction,
+    );
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(action.intentId)).toEqual(
+      originalIntent,
+    );
+    // Head B is admitted and published while the retained A pair is still present.
+    const headB = claimPassedHead(repositories, headBSha, headBRequestEpoch, headBCiFingerprint);
+    expect(headB.job.id).not.toBe(owner.jobId);
+    expect(headB.job.headSha).toBe(headBSha);
+    const publicationB = nativePublicationFor(headB.job, headB.descriptionSnapshotKey, headBSha);
+    const actionB = repositories.materializePublicationIntentV2(publicationB.input);
+    expect(actionB.intentId).not.toBe(action.intentId);
+    expect(actionB.actionId).not.toBe(action.actionId);
+    const reservationB = repositories.reservePublicationIntentV2(
+      actionB.intentId,
+      actionB.actionId,
+      publicationB.owner,
+    );
+    if (!reservationB) throw new Error("expected head B publication reservation");
+    expect(
+      repositories.fencePublicationV2({
+        ...actionB,
+        actionKey: publicationActionKeyV2(publicationB.input),
+        bodyDigest: publicationB.input.nativeAuthority.bodyDigest,
+        publisherUserId: publicationB.input.publisherUserId,
+        publisherHost: publicationB.input.publisherHost,
+        claimToken: reservationB.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeTrue();
+    expect(
+      repositories.confirmPublicationPostV2({
+        ...actionB,
+        publicationTarget: "formal_review",
+        review: publicationReview("formal_review", headBSha),
+      }),
+    ).toBeTrue();
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+      originalAction,
+    );
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(action.intentId)).toEqual(
+      originalIntent,
+    );
+    expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+    expect(staleFence()).toBeFalse();
+    expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(actionB.actionId)).toEqual({
+      state: "CONFIRMED",
+    });
+    expect(
+      database.sqlite.query("SELECT state FROM review_publication_intents WHERE id = ?").get(actionB.intentId),
+    ).toEqual({ state: "CONFIRMED" });
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+    expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([
+      { headSha: headBSha, requestEpoch: headBRequestEpoch },
+    ]);
+    const executions = repositories.dashboardReviewExecutions();
+    expect(executions.find((execution) => execution.jobId === owner.jobId)).toMatchObject({
+      jobId: owner.jobId,
+      headSha,
+      state: "CANCELLED",
+      cancellable: false,
+      outcomeCode: "head_changed",
+      summary: "Pull request head changed after admission.",
+    });
+    expect(executions.find((execution) => execution.jobId === headB.job.id)).toMatchObject({
+      jobId: headB.job.id,
+      headSha: headBSha,
+      state: "COMPLETED",
+      cancellable: false,
+      outcomeCode: "publication_confirmed",
+      summary: "Review submitted to GitHub.",
+      result: {
+        reviewState: "APPROVED",
+        headSha: headBSha,
+        submittedAt: requestEpoch,
+        reviewUrl: "https://github.com/acme/outcomes/pull/7#pullrequestreview-555",
+      },
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("a retained superseded pre-reserve publication does not satisfy or block A->B->A publication", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input: inputA, owner: ownerA } = nativePublication(repositories);
+    const actionA = repositories.materializePublicationIntentV2(inputA);
+    const originalActionA = database.sqlite
+      .query("SELECT * FROM action_reservations WHERE id = ?")
+      .get(actionA.actionId);
+    const originalIntentA = database.sqlite
+      .query("SELECT * FROM review_publication_intents WHERE id = ?")
+      .get(actionA.intentId);
+    observeReviewHead(repositories, headBSha, headBRequestEpoch);
+    const headB = claimPassedHead(repositories, headBSha, headBRequestEpoch, headBCiFingerprint);
+    const publicationB = nativePublicationFor(headB.job, headB.descriptionSnapshotKey, headBSha);
+    const actionB = repositories.materializePublicationIntentV2(publicationB.input);
+    const reservationB = repositories.reservePublicationIntentV2(
+      actionB.intentId,
+      actionB.actionId,
+      publicationB.owner,
+    );
+    if (!reservationB) throw new Error("expected head B publication reservation");
+    expect(
+      repositories.fencePublicationV2({
+        ...actionB,
+        actionKey: publicationActionKeyV2(publicationB.input),
+        bodyDigest: publicationB.input.nativeAuthority.bodyDigest,
+        publisherUserId: publicationB.input.publisherUserId,
+        publisherHost: publicationB.input.publisherHost,
+        claimToken: reservationB.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeTrue();
+    expect(
+      repositories.confirmPublicationPostV2({
+        ...actionB,
+        publicationTarget: "formal_review",
+        review: publicationReview("formal_review", headBSha),
+      }),
+    ).toBeTrue();
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(actionA.actionId)).toEqual(
+      originalActionA,
+    );
+    expect(
+      database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(actionA.intentId),
+    ).toEqual(originalIntentA);
+    // B completed and its request was cleared, so neither an uncleared other-head
+    // request nor live work witnesses another head. The valid retained A pair
+    // falls back to UNKNOWN and keeps raw and top-level PENDING.
+    const reader = createControlReviewReader(database);
+    for (const projected of [
+      reader.get(ownerA.jobId),
+      reader.list({ repositoryId: repository.id }).find((job) => job.id === ownerA.jobId),
+    ]) {
+      expect(projected).toMatchObject({
+        publicationState: "PENDING",
+        publication: { id: actionA.actionId, state: "PENDING", prePostDisposition: "UNKNOWN" },
+      });
+    }
+    // Returning to A reuses the durable A job row under a new request/evidence
+    // epoch; the retained old A pair stays pending and neither answers nor blocks it.
+    observeReviewHead(repositories, headSha, returnedHeadRequestEpoch);
+    expect(reader.get(ownerA.jobId)?.publication).toMatchObject({
+      id: actionA.actionId,
+      state: "PENDING",
+      prePostDisposition: "UNKNOWN",
+    });
+    const returnedHead = claimPassedHead(repositories, headSha, returnedHeadRequestEpoch, ciFingerprint);
+    expect(reader.get(ownerA.jobId)?.publication).toBeUndefined();
+    expect(returnedHead.job.id).toBe(ownerA.jobId);
+    expect(returnedHead.job.headSha).toBe(headSha);
+    expect(returnedHead.job.requestEpoch).toBe(returnedHeadRequestEpoch);
+    expect(returnedHead.job.evidenceEpoch).not.toBe(ownerA.jobEpoch);
+    expect(returnedHead.job.claimToken).not.toBe(ownerA.jobClaimToken);
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(actionA.actionId)).toEqual(
+      originalActionA,
+    );
+    expect(
+      database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(actionA.intentId),
+    ).toEqual(originalIntentA);
+    expect(repositories.reservePublicationIntentV2(actionA.intentId, actionA.actionId, ownerA)).toBeNull();
+    expect(
+      repositories.fencePublicationV2({
+        ...actionA,
+        actionKey: publicationActionKeyV2(inputA),
+        bodyDigest: inputA.nativeAuthority.bodyDigest,
+        publisherUserId: inputA.publisherUserId,
+        publisherHost: inputA.publisherHost,
+        claimToken: ownerA.jobClaimToken,
+        target: "formal_review",
+      }),
+    ).toBeFalse();
+    const publicationA2 = nativePublicationFor(returnedHead.job, returnedHead.descriptionSnapshotKey);
+    const actionA2 = repositories.materializePublicationIntentV2(publicationA2.input);
+    expect(actionA2.intentId).not.toBe(actionA.intentId);
+    expect(actionA2.actionId).not.toBe(actionA.actionId);
+    expect(actionA2.intentId).not.toBe(actionB.intentId);
+    expect(actionA2.actionId).not.toBe(actionB.actionId);
+    const reservationA2 = repositories.reservePublicationIntentV2(
+      actionA2.intentId,
+      actionA2.actionId,
+      publicationA2.owner,
+    );
+    if (!reservationA2) throw new Error("expected returned head A publication reservation");
+    expect(
+      repositories.fencePublicationV2({
+        ...actionA2,
+        actionKey: publicationActionKeyV2(publicationA2.input),
+        bodyDigest: publicationA2.input.nativeAuthority.bodyDigest,
+        publisherUserId: publicationA2.input.publisherUserId,
+        publisherHost: publicationA2.input.publisherHost,
+        claimToken: reservationA2.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeTrue();
+    expect(
+      repositories.confirmPublicationPostV2({
+        ...actionA2,
+        publicationTarget: "formal_review",
+        review: publicationReview("formal_review", headSha),
+      }),
+    ).toBeTrue();
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(actionA.actionId)).toEqual(
+      originalActionA,
+    );
+    expect(
+      database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(actionA.intentId),
+    ).toEqual(originalIntentA);
+    expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(actionB.actionId)).toEqual({
+      state: "CONFIRMED",
+    });
+    expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(actionA2.actionId)).toEqual({
+      state: "CONFIRMED",
+    });
+    expect(
+      database.sqlite.query("SELECT state FROM review_publication_intents WHERE id = ?").get(actionA2.intentId),
+    ).toEqual({ state: "CONFIRMED" });
+    expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([
+      { headSha, requestEpoch: returnedHeadRequestEpoch },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "ABSENT"] as const) {
+  test(`a native ${state} publication survives a head change and remains settlement-owned`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+      if (!reservation) throw new Error("expected native publication reservation");
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(input),
+          bodyDigest: input.nativeAuthority.bodyDigest,
+          publisherUserId: input.publisherUserId,
+          publisherHost: input.publisherHost,
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      let reconciliationWork: ReturnType<Repositories["claimPublicationReconciliationWork"]>[number] | undefined;
+      if (state === "AMBIGUOUS" || state === "RECONCILING" || state === "ABSENT")
+        expect(
+          repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review"),
+        ).toBeTrue();
+      if (state === "RECONCILING" || state === "ABSENT") {
+        reconciliationWork = repositories.claimPublicationReconciliationWork(1)[0];
+        if (!reconciliationWork) throw new Error("expected publication reconciliation work");
+      }
+      if (state === "ABSENT") {
+        expect(
+          repositories.applyPublicationReconciliationObservation({
+            ...reconciliationWork!,
+            observation: "NOT_OBSERVED",
+          }),
+        ).toBe("inconclusive");
+        database.sqlite
+          .query("UPDATE action_reservations SET updated_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", action.actionId);
+        const next = repositories.claimPublicationReconciliationWork(1)[0];
+        if (!next) throw new Error("expected second publication reconciliation work");
+        expect(repositories.applyPublicationReconciliationObservation({ ...next, observation: "NOT_OBSERVED" })).toBe(
+          "absent",
+        );
+      }
+      if (state === "CONFIRMED")
+        expect(
+          repositories.confirmPublicationPostV2({
+            ...action,
+            publicationTarget: "formal_review",
+            review: publicationReview(),
+          }),
+        ).toBeTrue();
+      const actionBefore = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId);
+      const intentBefore = database.sqlite
+        .query("SELECT * FROM review_publication_intents WHERE id = ?")
+        .get(action.intentId);
+      const jobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId);
+      const runBefore = database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(owner.jobClaimToken);
+      expect(actionBefore).toMatchObject({ state, publication_target: "formal_review" });
+      expect(intentBefore).toMatchObject({
+        state: state === "POST_FENCED" || state === "AMBIGUOUS" || state === "RECONCILING" ? "ACTIVE" : state,
+      });
+      if (state === "POST_FENCED" || state === "AMBIGUOUS" || state === "RECONCILING") {
+        expect(jobBefore).toMatchObject({ state: "RUNNING", claim_token: owner.jobClaimToken });
+        expect(runBefore).toMatchObject({ state: "RUNNING" });
+      } else if (state === "CONFIRMED") {
+        expect(jobBefore).toMatchObject({
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+          claim_token: null,
+        });
+        expect(runBefore).toMatchObject({ state: "COMPLETED", outcome_code: "publication_confirmed" });
+      } else {
+        expect(jobBefore).toMatchObject({ state: "FAILED", completion_code: "publication_absent", claim_token: null });
+        expect(runBefore).toMatchObject({ state: "FAILED", outcome_code: "publication_absent" });
+      }
+      // The head change must neither cancel the fenced owner nor release its pair.
+      observeReviewHead(repositories, headBSha, headBRequestEpoch);
+      expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+        actionBefore,
+      );
+      expect(
+        database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(action.intentId),
+      ).toEqual(intentBefore);
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(jobBefore);
+      expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(owner.jobClaimToken)).toEqual(
+        runBefore,
+      );
+      expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([
+        { headSha: headBSha, requestEpoch: headBRequestEpoch },
+      ]);
+      if (state === "POST_FENCED" || state === "AMBIGUOUS" || state === "RECONCILING") {
+        if (state === "POST_FENCED") {
+          expect(
+            repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review"),
+          ).toBeTrue();
+          reconciliationWork = repositories.claimPublicationReconciliationWork(1)[0];
+          if (!reconciliationWork) throw new Error("expected publication reconciliation work after head change");
+        } else if (state === "AMBIGUOUS") {
+          reconciliationWork = repositories.claimPublicationReconciliationWork(1)[0];
+          if (!reconciliationWork) throw new Error("expected publication reconciliation work after head change");
+        }
+        expect(
+          repositories.applyPublicationReconciliationObservation({
+            ...reconciliationWork!,
+            observation: "MATCH",
+            review: publicationReview(),
+          }),
+        ).toBe("confirmed");
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+        ).toEqual({ state: "CONFIRMED" });
+        expect(
+          database.sqlite.query("SELECT state FROM review_publication_intents WHERE id = ?").get(action.intentId),
+        ).toEqual({ state: "CONFIRMED" });
+        expect(
+          database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(owner.jobId),
+        ).toEqual({ state: "COMPLETED", completion_code: "completed_publication" });
+        expect(
+          database.sqlite.query("SELECT state, outcome_code FROM review_runs WHERE id = ?").get(owner.jobClaimToken),
+        ).toEqual({ state: "COMPLETED", outcome_code: "publication_reconciled" });
+        expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([
+          { headSha: headBSha, requestEpoch: headBRequestEpoch },
+        ]);
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
+function expectStructurallyUnclassifiedPrePost(
+  database: ParangDatabase,
+  reader: ReturnType<typeof createControlReviewReader>,
+  jobId: string,
+  actionId: string,
+) {
+  expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(actionId)).toEqual({
+    state: "PENDING",
+  });
+  for (const projected of [
+    reader.get(jobId),
+    reader.list({ repositoryId: repository.id }).find((job) => job.id === jobId),
+  ]) {
+    expect(projected).toMatchObject({
+      publicationState: "PENDING",
+      publication: { id: actionId, state: "PENDING" },
+    });
+    expect(projected?.publication).not.toHaveProperty("prePostDisposition");
+  }
+}
+
+function removeNativePublisherBinding(database: ParangDatabase, intentId: string) {
+  database.sqlite.exec("DROP TRIGGER IF EXISTS review_publication_intents_publisher_immutable_v88");
+  database.sqlite.exec("DROP TRIGGER IF EXISTS review_publication_intents_publisher_seal_v92");
+  database.sqlite
+    .query(
+      "UPDATE review_publication_intents SET publisher_user_id = NULL, publisher_login = NULL, publisher_host = NULL WHERE id = ?",
+    )
+    .run(intentId);
+}
+
+function insertPrePostPublisherReceipt(
+  database: ParangDatabase,
+  intentId: string,
+  actionId: string,
+  override: {
+    readonly receiptId?: string;
+    readonly publisherLogin?: string;
+    readonly publisherHost?: string;
+    readonly identityDigest?: string;
+    readonly actionKey?: string;
+    readonly bodyDigest?: string;
+    readonly marker?: string;
+    readonly repositoryId?: string;
+    readonly bypassExactTrigger?: boolean;
+  } = {},
+) {
+  const intent = database.sqlite
+    .query<
+      { repository_id: string; identity_digest: string; action_key: string; body_digest: string; marker: string },
+      [string]
+    >(
+      "SELECT repository_id, identity_digest, action_key, body_digest, marker FROM review_publication_intents WHERE id = ?",
+    )
+    .get(intentId);
+  if (!intent) throw new Error("expected publication intent for pre-POST receipt");
+  if (override.bypassExactTrigger)
+    database.sqlite.exec("DROP TRIGGER IF EXISTS publication_pre_post_publishers_v1_exact_unfenced");
+  database.sqlite
+    .query(
+      `INSERT INTO publication_pre_post_publishers_v1
+        (receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest,
+          marker, publisher_login, publisher_host, reason, evidence, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'runtime_pre_post_binding',
+          'authenticated_publisher_exact_unfenced_intent', ?)`,
+    )
+    .run(
+      override.receiptId ?? "prepost-proof-receipt",
+      intentId,
+      actionId,
+      override.repositoryId ?? intent.repository_id,
+      override.identityDigest ?? intent.identity_digest,
+      override.actionKey ?? intent.action_key,
+      override.bodyDigest ?? intent.body_digest,
+      override.marker ?? intent.marker,
+      override.publisherLogin ?? "parang-reviewer",
+      override.publisherHost ?? "github.com",
+      "2026-08-29T00:00:00.000Z",
+    );
+}
+
+function attachRemoteOwnerReservation(
+  database: ParangDatabase,
+  repositories: Repositories,
+  owner: { readonly jobId: string; readonly jobClaimToken: string },
+  reservation: {
+    readonly state: "RESERVED" | "RUNNING" | "RESULT_ACCEPTED";
+    readonly sealIdentityDigest: string;
+    readonly startedAt: string | null;
+    readonly acceptedAt: string | null;
+  },
+) {
+  const remote = repositories.computeEnvironments.add({
+    label: "Remote publication verification",
+    enabled: false,
+    connection: { host: "review-worker" },
+  });
+  const changed = database.sqlite
+    .query(
+      `UPDATE compute_environment_reservations SET environment_id = ?, configuration_revision = ?,
+        configuration_json = ?, state = ?, seal_identity_digest = ?, started_at = ?, accepted_at = ?
+        WHERE claim_token = ? AND job_id = ?`,
+    )
+    .run(
+      remote.id,
+      remote.revision,
+      JSON.stringify({ connection: { host: "review-worker" }, pinnedHostKey: null }),
+      reservation.state,
+      reservation.sealIdentityDigest,
+      reservation.startedAt,
+      reservation.acceptedAt,
+      owner.jobClaimToken,
+      owner.jobId,
+    );
+  expect(changed.changes).toBe(1);
+  expect(
+    database.sqlite
+      .query("UPDATE review_runs SET environment_id = ? WHERE id = ? AND job_id = ?")
+      .run(remote.id, owner.jobClaimToken, owner.jobId).changes,
+  ).toBe(1);
+  return remote;
+}
+
+function setupPostBoundaryNativePublication(
+  database: ParangDatabase,
+  repositories: Repositories,
+  state: "POST_FENCED" | "AMBIGUOUS" | "RECONCILING" | "CONFIRMED" | "ABSENT",
+) {
+  const { input, owner } = nativePublication(repositories);
+  const action = repositories.materializePublicationIntentV2(input);
+  const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+  if (!reservation) throw new Error("expected native publication reservation");
+  expect(
+    repositories.fencePublicationV2({
+      ...action,
+      actionKey: publicationActionKeyV2(input),
+      bodyDigest: input.nativeAuthority.bodyDigest,
+      publisherUserId: input.publisherUserId,
+      publisherHost: input.publisherHost,
+      claimToken: reservation.claimToken,
+      target: "formal_review",
+    }),
+  ).toBeTrue();
+  let reconciliationWork: ReturnType<Repositories["claimPublicationReconciliationWork"]>[number] | undefined;
+  if (state === "AMBIGUOUS" || state === "RECONCILING" || state === "ABSENT")
+    expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review")).toBeTrue();
+  if (state === "RECONCILING" || state === "ABSENT") {
+    reconciliationWork = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!reconciliationWork) throw new Error("expected publication reconciliation work");
+  }
+  if (state === "ABSENT") {
+    expect(
+      repositories.applyPublicationReconciliationObservation({
+        ...reconciliationWork!,
+        observation: "NOT_OBSERVED",
+      }),
+    ).toBe("inconclusive");
+    database.sqlite
+      .query("UPDATE action_reservations SET updated_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", action.actionId);
+    const next = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!next) throw new Error("expected second publication reconciliation work");
+    expect(repositories.applyPublicationReconciliationObservation({ ...next, observation: "NOT_OBSERVED" })).toBe(
+      "absent",
+    );
+  }
+  if (state === "CONFIRMED")
+    expect(
+      repositories.confirmPublicationPostV2({
+        ...action,
+        publicationTarget: "formal_review",
+        review: publicationReview(),
+      }),
+    ).toBeTrue();
+  return { action, owner };
+}
+
+for (const fixture of ["running", "cancelled"] as const) {
+  for (const drift of [
+    { label: "request epoch", column: "request_epoch", value: "1999-01-01T00:00:00.000Z" },
+    { label: "CI fingerprint", column: "ci_fingerprint", value: "f".repeat(64) },
+    { label: "NULL request epoch", column: "request_epoch", value: null },
+    { label: "NULL CI fingerprint", column: "ci_fingerprint", value: null },
+  ] as const) {
+    test(`owner run ${drift.label} drift leaves a ${fixture} retained pre-POST pair structurally unclassified`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const { input, owner } = nativePublication(repositories);
+        const action = repositories.materializePublicationIntentV2(input);
+        if (fixture === "cancelled") observeReviewHead(repositories, headBSha, headBRequestEpoch);
+        const reader = createControlReviewReader(database);
+        if (fixture === "running")
+          expect(reader.get(owner.jobId)).toMatchObject({
+            publicationState: "PENDING",
+            publication: { id: action.actionId, state: "PENDING", prePostDisposition: "LIVE" },
+          });
+        else {
+          expect(reader.get(owner.jobId)).not.toHaveProperty("publicationState");
+          expect(reader.get(owner.jobId)?.publication).toMatchObject({
+            id: action.actionId,
+            state: "PENDING",
+            prePostDisposition: "SUPERSEDED_PRE_POST",
+          });
+        }
+        database.sqlite
+          .query(`UPDATE review_runs SET ${drift.column} = ? WHERE id = ?`)
+          .run(drift.value, owner.jobClaimToken);
+        expectStructurallyUnclassifiedPrePost(database, reader, owner.jobId, action.actionId);
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
+test("a valid pre-POST pair without live or supersession corroboration falls back to UNKNOWN", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input, owner } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    const reader = createControlReviewReader(database);
+    expect(reader.get(owner.jobId)?.publication).toMatchObject({ prePostDisposition: "LIVE" });
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", owner.jobId);
+    for (const projected of [
+      reader.get(owner.jobId),
+      reader.list({ repositoryId: repository.id }).find((job) => job.id === owner.jobId),
+    ]) {
+      expect(projected).toMatchObject({
+        publicationState: "PENDING",
+        publication: { id: action.actionId, state: "PENDING", prePostDisposition: "UNKNOWN" },
+      });
+    }
+  } finally {
+    database.close();
+  }
+});
+
+const remoteProofTimestamp = "2026-08-29T00:00:00.000Z";
+for (const fixture of ["running", "cancelled"] as const) {
+  for (const contradiction of [
+    "conflicting seal identity",
+    "missing acceptance receipt",
+    "missing start acknowledgement",
+  ] as const) {
+    test(`remote ${contradiction} leaves a ${fixture} retained pre-POST pair structurally unclassified`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const { input, owner } = nativePublication(repositories);
+        const action = repositories.materializePublicationIntentV2(input);
+        if (fixture === "cancelled") observeReviewHead(repositories, headBSha, headBRequestEpoch);
+        const reservation =
+          contradiction === "conflicting seal identity"
+            ? {
+                state: "RESULT_ACCEPTED" as const,
+                sealIdentityDigest: "9".repeat(64),
+                startedAt: remoteProofTimestamp,
+                acceptedAt: remoteProofTimestamp,
+              }
+            : contradiction === "missing acceptance receipt"
+              ? {
+                  state: "RUNNING" as const,
+                  sealIdentityDigest: action.identityDigest,
+                  startedAt: remoteProofTimestamp,
+                  acceptedAt: null,
+                }
+              : {
+                  state: "RESERVED" as const,
+                  sealIdentityDigest: action.identityDigest,
+                  startedAt: null,
+                  acceptedAt: null,
+                };
+        attachRemoteOwnerReservation(database, repositories, owner, reservation);
+        expectStructurallyUnclassifiedPrePost(
+          database,
+          createControlReviewReader(database),
+          owner.jobId,
+          action.actionId,
+        );
+      } finally {
+        database.close();
+      }
+    });
+  }
+  for (const mismatch of ["missing reservation", "local reservation", "local run"] as const) {
+    test(`remote proof mismatch: ${mismatch} for ${fixture} never establishes disposition`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const { input, owner } = nativePublication(repositories);
+        const action = repositories.materializePublicationIntentV2(input);
+        if (fixture === "cancelled") observeReviewHead(repositories, headBSha, headBRequestEpoch);
+        attachRemoteOwnerReservation(database, repositories, owner, {
+          state: "RESULT_ACCEPTED",
+          sealIdentityDigest: action.identityDigest,
+          startedAt: remoteProofTimestamp,
+          acceptedAt: remoteProofTimestamp,
+        });
+        const drift =
+          mismatch === "missing reservation"
+            ? "DELETE FROM compute_environment_reservations WHERE claim_token=?"
+            : mismatch === "local run"
+              ? "UPDATE review_runs SET environment_id='local' WHERE id=?"
+              : "UPDATE compute_environment_reservations SET environment_id='local' WHERE claim_token=?";
+        expect(database.sqlite.query(drift).run(owner.jobClaimToken).changes).toBe(1);
+        expectStructurallyUnclassifiedPrePost(
+          database,
+          createControlReviewReader(database),
+          owner.jobId,
+          action.actionId,
+        );
+      } finally {
+        database.close();
+      }
+    });
+  }
+  for (const shape of ["exact accepted remote seal", "local seal-only reservation"] as const) {
+    test(`${shape} preserves a ${fixture} retained pre-POST pair`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const { input, owner } = nativePublication(repositories);
+        const action = repositories.materializePublicationIntentV2(input);
+        if (fixture === "cancelled") observeReviewHead(repositories, headBSha, headBRequestEpoch);
+        if (shape === "exact accepted remote seal")
+          attachRemoteOwnerReservation(database, repositories, owner, {
+            state: "RESULT_ACCEPTED",
+            sealIdentityDigest: action.identityDigest,
+            startedAt: remoteProofTimestamp,
+            acceptedAt: remoteProofTimestamp,
+          });
+        else
+          database.sqlite
+            .query(
+              `UPDATE compute_environment_reservations SET environment_id = 'local',
+                seal_identity_digest = ?, started_at = NULL, accepted_at = NULL WHERE claim_token = ?`,
+            )
+            .run("9".repeat(64), owner.jobClaimToken);
+        const reader = createControlReviewReader(database);
+        for (const projected of [
+          reader.get(owner.jobId),
+          reader.list({ repositoryId: repository.id }).find((job) => job.id === owner.jobId),
+        ]) {
+          if (fixture === "running")
+            expect(projected).toMatchObject({
+              publicationState: "PENDING",
+              publication: { id: action.actionId, state: "PENDING", prePostDisposition: "LIVE" },
+            });
+          else {
+            expect(projected).not.toHaveProperty("publicationState");
+            expect(projected?.publication).toMatchObject({
+              id: action.actionId,
+              state: "PENDING",
+              prePostDisposition: "SUPERSEDED_PRE_POST",
+            });
+          }
+        }
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
+for (const mutation of [
+  "missing pre-v92 publisher binding",
+  "mismatched intent publisher host",
+  "mismatched repository host",
+  "contradictory pre-POST receipt host",
+  "human operator legacy publisher history",
+] as const) {
+  test(`publisher proof with ${mutation} leaves the retained pre-POST pair structurally unclassified`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      if (mutation === "missing pre-v92 publisher binding") removeNativePublisherBinding(database, action.intentId);
+      else if (mutation === "mismatched intent publisher host") {
+        database.sqlite.exec("DROP TRIGGER IF EXISTS review_publication_intents_publisher_immutable_v88");
+        database.sqlite
+          .query("UPDATE review_publication_intents SET publisher_host = ? WHERE id = ?")
+          .run("elsewhere.example", action.intentId);
+      } else if (mutation === "mismatched repository host") {
+        database.sqlite
+          .query("UPDATE repositories SET github_host = ? WHERE id = ?")
+          .run("elsewhere.example", repository.id);
+      } else if (mutation === "contradictory pre-POST receipt host") {
+        removeNativePublisherBinding(database, action.intentId);
+        insertPrePostPublisherReceipt(database, action.intentId, action.actionId, {
+          publisherHost: "elsewhere.example",
+          bypassExactTrigger: true,
+        });
+      } else {
+        const intent = database.sqlite
+          .query<{ identity_digest: string; action_key: string; body_digest: string; marker: string }, [string]>(
+            "SELECT identity_digest, action_key, body_digest, marker FROM review_publication_intents WHERE id = ?",
+          )
+          .get(action.intentId);
+        if (!intent) throw new Error("expected retained publication intent");
+        database.sqlite
+          .query(
+            `INSERT INTO legacy_publication_publishers_v1
+              (request_receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest,
+                marker, publication_target, publication_protocol, publisher_login, publisher_host, operator,
+                reason, evidence_reference, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'formal_review', 'github_review_v1', ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            "operator-history-proof",
+            action.intentId,
+            action.actionId,
+            repository.id,
+            intent.identity_digest,
+            intent.action_key,
+            intent.body_digest,
+            intent.marker,
+            "parang-reviewer",
+            "github.com",
+            "oncall@example.test",
+            "Human operator retained exact historical publication evidence",
+            "audit://operator-history/proof",
+            "2026-08-29T00:00:00.000Z",
+          );
+      }
+      expectStructurallyUnclassifiedPrePost(
+        database,
+        createControlReviewReader(database),
+        owner.jobId,
+        action.actionId,
+      );
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const fixture of ["running", "cancelled"] as const) {
+  test(`an exact pre-POST publisher receipt preserves a ${fixture} retained pre-POST pair`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      if (fixture === "cancelled") observeReviewHead(repositories, headBSha, headBRequestEpoch);
+      removeNativePublisherBinding(database, action.intentId);
+      insertPrePostPublisherReceipt(database, action.intentId, action.actionId);
+      const reader = createControlReviewReader(database);
+      for (const projected of [
+        reader.get(owner.jobId),
+        reader.list({ repositoryId: repository.id }).find((job) => job.id === owner.jobId),
+      ]) {
+        if (fixture === "running")
+          expect(projected).toMatchObject({
+            publicationState: "PENDING",
+            publication: { id: action.actionId, state: "PENDING", prePostDisposition: "LIVE" },
+          });
+        else {
+          expect(projected).not.toHaveProperty("publicationState");
+          expect(projected?.publication).toMatchObject({
+            id: action.actionId,
+            state: "PENDING",
+            prePostDisposition: "SUPERSEDED_PRE_POST",
+          });
+        }
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const pairState of ["DEFERRED", "RESERVED"] as const) {
+  test(`reader classifies a retained ${pairState}/${pairState === "DEFERRED" ? "DEFERRED" : "ACTIVE"} pre-POST pair as LIVE with unchanged active semantics`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+      if (!reservation) throw new Error("expected native publication reservation");
+      if (pairState === "DEFERRED")
+        expect(
+          repositories.deferPublicationReservationV2(
+            action.intentId,
+            action.actionId,
+            reservation.claimToken,
+            "2026-08-29T01:00:00.000Z",
+            "transient pre-POST deferral",
+          ),
+        ).toBeTrue();
+      const expectedActionState = pairState === "DEFERRED" ? "DEFERRED" : "RESERVED";
+      const expectedIntentState = pairState === "DEFERRED" ? "DEFERRED" : "ACTIVE";
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state: expectedActionState,
+      });
+      expect(
+        database.sqlite.query("SELECT state FROM review_publication_intents WHERE id = ?").get(action.intentId),
+      ).toEqual({ state: expectedIntentState });
+      expect(repositories.publicationActionIsActiveV2(action.intentId, action.actionId)).toBe(pairState === "RESERVED");
+      const reader = createControlReviewReader(database);
+      for (const projected of [
+        reader.get(owner.jobId),
+        reader.list({ repositoryId: repository.id }).find((job) => job.id === owner.jobId),
+      ]) {
+        expect(projected).toMatchObject({
+          publicationState: pairState === "DEFERRED" ? "DEFERRED" : "PENDING",
+          publication: {
+            id: action.actionId,
+            state: expectedActionState,
+            prePostDisposition: "LIVE",
+          },
+        });
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("stale reserved-token fence refusal keeps the RESERVED/ACTIVE pre-POST pair active and live", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input, owner } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    const first = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+    if (!first) throw new Error("expected first native publication reservation");
+    expect(
+      repositories.deferPublicationReservationV2(
+        action.intentId,
+        action.actionId,
+        first.claimToken,
+        "2026-08-29T01:00:00.000Z",
+        "transient pre-POST deferral",
+      ),
+    ).toBeTrue();
+    const second = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+    if (!second) throw new Error("expected second native publication reservation");
+    expect(second.claimToken).not.toBe(first.claimToken);
+    const actionBefore = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId);
+    const intentBefore = database.sqlite
+      .query("SELECT * FROM review_publication_intents WHERE id = ?")
+      .get(action.intentId);
+    expect(actionBefore).toMatchObject({ state: "RESERVED", claim_token: second.claimToken });
+    expect(intentBefore).toMatchObject({ state: "ACTIVE" });
+    expect(repositories.publicationActionIsActiveV2(action.intentId, action.actionId)).toBeTrue();
+    expect(
+      repositories.fencePublicationV2({
+        ...action,
+        actionKey: publicationActionKeyV2(input),
+        bodyDigest: input.nativeAuthority.bodyDigest,
+        publisherUserId: input.publisherUserId,
+        publisherHost: input.publisherHost,
+        claimToken: first.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeFalse();
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+      actionBefore,
+    );
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(action.intentId)).toEqual(
+      intentBefore,
+    );
+    expect(repositories.publicationActionIsActiveV2(action.intentId, action.actionId)).toBeTrue();
+    const reader = createControlReviewReader(database);
+    for (const projected of [
+      reader.get(owner.jobId),
+      reader.list({ repositoryId: repository.id }).find((job) => job.id === owner.jobId),
+    ]) {
+      expect(projected).toMatchObject({
+        publicationState: "PENDING",
+        publication: { id: action.actionId, state: "RESERVED", prePostDisposition: "LIVE" },
+      });
+    }
+  } finally {
+    database.close();
+  }
+});
+
+const contradictoryPrePostMutations: readonly {
+  readonly label: string;
+  readonly apply: (
+    database: ParangDatabase,
+    action: { readonly actionId: string; readonly intentId: string },
+    owner: { readonly jobId: string; readonly jobClaimToken: string },
+  ) => void;
+}[] = [
+  {
+    label: "active unknown-result hold",
+    apply: (database, _action, owner) => {
+      database.sqlite
+        .query("INSERT INTO local_unknown_result_holds_v1 VALUES (?, ?, ?, ?)")
+        .run(owner.jobClaimToken, repository.id, 7, headSha);
+    },
+  },
+  {
+    label: "post-fence timestamp on a pre-POST action",
+    apply: (database, action) => {
+      database.sqlite
+        .query("UPDATE action_reservations SET post_fenced_at = ? WHERE id = ?")
+        .run(remoteProofTimestamp, action.actionId);
+    },
+  },
+  {
+    label: "confirmed timestamp on a pre-POST action",
+    apply: (database, action) => {
+      database.sqlite
+        .query("UPDATE action_reservations SET confirmed_at = ? WHERE id = ?")
+        .run(remoteProofTimestamp, action.actionId);
+    },
+  },
+  {
+    label: "absent timestamp on a pre-POST action",
+    apply: (database, action) => {
+      database.sqlite
+        .query("UPDATE action_reservations SET absent_at = ? WHERE id = ?")
+        .run(remoteProofTimestamp, action.actionId);
+    },
+  },
+  {
+    label: "released timestamp on a pre-POST action",
+    apply: (database, action) => {
+      database.sqlite
+        .query("UPDATE action_reservations SET released_at = ? WHERE id = ?")
+        .run(remoteProofTimestamp, action.actionId);
+    },
+  },
+  {
+    label: "reconciliation token on a pre-POST action",
+    apply: (database, action) => {
+      database.sqlite
+        .query("UPDATE action_reservations SET reconciliation_token = ? WHERE id = ?")
+        .run("reconciliation-proof", action.actionId);
+    },
+  },
+  {
+    label: "confirmed timestamp on a pre-POST intent",
+    apply: (database, action) => {
+      database.sqlite
+        .query("UPDATE review_publication_intents SET confirmed_at = ? WHERE id = ?")
+        .run(remoteProofTimestamp, action.intentId);
+    },
+  },
+  {
+    label: "absent timestamp on a pre-POST intent",
+    apply: (database, action) => {
+      database.sqlite
+        .query("UPDATE review_publication_intents SET absent_at = ? WHERE id = ?")
+        .run(remoteProofTimestamp, action.intentId);
+    },
+  },
+  {
+    label: "released timestamp on a pre-POST intent",
+    apply: (database, action) => {
+      database.sqlite
+        .query("UPDATE review_publication_intents SET released_at = ? WHERE id = ?")
+        .run(remoteProofTimestamp, action.intentId);
+    },
+  },
+];
+
+for (const mutation of contradictoryPrePostMutations) {
+  test(`contradictory pre-POST proof (${mutation.label}) leaves raw and top-level PENDING unclassified`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      const reader = createControlReviewReader(database);
+      expect(reader.get(owner.jobId)?.publication).toMatchObject({ prePostDisposition: "LIVE" });
+      mutation.apply(database, action, owner);
+      expectStructurallyUnclassifiedPrePost(database, reader, owner.jobId, action.actionId);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "ABSENT"] as const) {
+  test(`post-boundary ${state} native publication omits prePostDisposition and keeps existing projection`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { action, owner } = setupPostBoundaryNativePublication(database, repositories, state);
+      const reader = createControlReviewReader(database);
+      const expectedPublicationState =
+        state === "POST_FENCED" || state === "AMBIGUOUS"
+          ? "AMBIGUOUS"
+          : state === "RECONCILING"
+            ? "RECONCILING"
+            : state === "CONFIRMED"
+              ? "COMPLETED"
+              : null;
+      for (const projected of [
+        reader.get(owner.jobId),
+        reader.list({ repositoryId: repository.id }).find((job) => job.id === owner.jobId),
+      ]) {
+        expect(projected?.publication).toMatchObject({
+          id: action.actionId,
+          state,
+          target: "formal_review",
+          verdict: "APPROVED",
+        });
+        expect(projected?.publication).not.toHaveProperty("prePostDisposition");
+        if (expectedPublicationState === null) expect(projected).not.toHaveProperty("publicationState");
+        else expect(projected).toMatchObject({ publicationState: expectedPublicationState });
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("cleared-request fallback after B confirmation stays UNKNOWN across repeated and reopened reads", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-pre-post-reopen-"));
+  const path = join(root, "parang.sqlite");
+  let ownerAJobId = "";
+  let actionAId = "";
+  try {
+    const firstDatabase = new ParangDatabase(path);
+    try {
+      const repositories = new Repositories(firstDatabase);
+      const { input: inputA, owner: ownerA } = nativePublication(repositories);
+      const actionA = repositories.materializePublicationIntentV2(inputA);
+      ownerAJobId = ownerA.jobId;
+      actionAId = actionA.actionId;
+      observeReviewHead(repositories, headBSha, headBRequestEpoch);
+      const headB = claimPassedHead(repositories, headBSha, headBRequestEpoch, headBCiFingerprint);
+      const publicationB = nativePublicationFor(headB.job, headB.descriptionSnapshotKey, headBSha);
+      const actionB = repositories.materializePublicationIntentV2(publicationB.input);
+      const reservationB = repositories.reservePublicationIntentV2(
+        actionB.intentId,
+        actionB.actionId,
+        publicationB.owner,
+      );
+      if (!reservationB) throw new Error("expected head B publication reservation");
+      expect(
+        repositories.fencePublicationV2({
+          ...actionB,
+          actionKey: publicationActionKeyV2(publicationB.input),
+          bodyDigest: publicationB.input.nativeAuthority.bodyDigest,
+          publisherUserId: publicationB.input.publisherUserId,
+          publisherHost: publicationB.input.publisherHost,
+          claimToken: reservationB.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      expect(
+        repositories.confirmPublicationPostV2({
+          ...actionB,
+          publicationTarget: "formal_review",
+          review: publicationReview("formal_review", headBSha),
+        }),
+      ).toBeTrue();
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      const reader = createControlReviewReader(firstDatabase);
+      // B completed and its request is cleared, leaving neither request nor live
+      // job evidence for another head; the valid retained A pair falls back to
+      // UNKNOWN and keeps raw and top-level PENDING.
+      for (let read = 0; read < 2; read++) {
+        for (const projected of [
+          reader.get(ownerA.jobId),
+          reader.list({ repositoryId: repository.id }).find((job) => job.id === ownerA.jobId),
+        ]) {
+          expect(projected).toMatchObject({
+            publicationState: "PENDING",
+            publication: { id: actionA.actionId, state: "PENDING", prePostDisposition: "UNKNOWN" },
+          });
+        }
+      }
+      const executions = repositories.dashboardReviewExecutions();
+      expect(executions.find((execution) => execution.jobId === ownerA.jobId)).toMatchObject({
+        state: "CANCELLED",
+        outcomeCode: "head_changed",
+      });
+      expect(executions.find((execution) => execution.jobId === headB.job.id)).toMatchObject({
+        state: "COMPLETED",
+        outcomeCode: "publication_confirmed",
+      });
+    } finally {
+      firstDatabase.close();
+    }
+    const reopened = new ParangDatabase(path);
+    try {
+      const reader = createControlReviewReader(reopened);
+      for (const projected of [
+        reader.get(ownerAJobId),
+        reader.list({ repositoryId: repository.id }).find((job) => job.id === ownerAJobId),
+      ]) {
+        expect(projected).toMatchObject({
+          publicationState: "PENDING",
+          publication: { id: actionAId, state: "PENDING", prePostDisposition: "UNKNOWN" },
+        });
+      }
+      expect(reopened.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(actionAId)).toEqual({
+        state: "PENDING",
+      });
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

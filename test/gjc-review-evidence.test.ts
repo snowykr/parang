@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { inspect } from "node:util";
+import { isNonDispatchedToolEvent, markNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-identity";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { finalizeSubprocessOutput, SUBAGENT_WARNING_PLACEHOLDER_YIELD } from "@gajae-code/coding-agent/task/executor";
 import {
+  emptyReviewControlRecovery,
   placeholderYield,
   REVIEW_CRITIC_EVIDENCE_ERROR,
   REVIEW_CRITIC_FAILURE_CAUSES,
@@ -355,6 +357,7 @@ test("a task call the SDK refuses before scheduling does not consume the initial
     unscheduledInitialCalls: 1,
     lastRefusal: "other",
     criticFailures: failures(),
+    controlRecovery: emptyReviewControlRecovery(),
   });
 });
 
@@ -369,6 +372,7 @@ test("a scheduled initial call admits the cohort, so another initial call is rej
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures(),
+    controlRecovery: emptyReviewControlRecovery(),
   });
 });
 
@@ -406,6 +410,7 @@ test("a rejection keeps its first rule and a refused-only run ends incomplete", 
     unscheduledInitialCalls: 1,
     lastRefusal: "other",
     criticFailures: failures(),
+    controlRecovery: emptyReviewControlRecovery(),
   });
   const action = fixture();
   action.dispatch();
@@ -473,6 +478,7 @@ test.each([
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures({ [cause]: 1 }),
+    controlRecovery: emptyReviewControlRecovery(),
   });
   expect(JSON.stringify(f.gate.summary())).not.toContain(secret);
 });
@@ -626,6 +632,87 @@ test("a replacement the SDK refuses without scheduling is not consumed", () => {
   expect(retried.gate.summary().criticFailures.replacements).toBe(1);
 });
 
+const blockedReplacementControl = (f: ReturnType<typeof fixture>, callId: string) => {
+  const event = {
+    type: "tool_execution_start",
+    toolName: "subagent",
+    toolCallId: callId,
+    args: { action: "steer", id: "0-A4", message: secret },
+  };
+  markNonDispatchedToolEvent(event);
+  return f.event(event);
+};
+
+test("#397: a blocked control reports only the scheduled replacement axes when A5 fails to start", () => {
+  const f = fixture();
+  cohort(f, ["A4", "A5"]);
+  expect(() => blockedReplacementControl(f, "blocked-mixed")).not.toThrow();
+  replace(f, ["A4", "A5"]);
+  replaceEnd(f, ["A4", "A5"], {
+    ...scheduledResult,
+    details: {
+      ...scheduledResult.details,
+      results: [{ index: 0, id: "A5", status: "failed", exitCode: 1 }],
+    },
+  });
+  expect(f.gate.pendingAxes()).toEqual(["A5"]);
+  const summary = f.gate.summary();
+  expect(summary.criticFailures).toEqual(failures({ no_yield: 2, not_scheduled: 1 }, 1));
+  expect(summary.controlRecovery.attempts).toEqual([
+    {
+      order: 1,
+      phase: "replacement",
+      action: "steer",
+      proof: "blocked_before_dispatch",
+      missingAxes: ["A4", "A5"],
+      watchdog: null,
+    },
+  ]);
+  expect(summary.controlRecovery.replacement).toEqual({ scheduled: 1, axes: ["A4"] });
+  expect(summary.controlRecovery.outcome).toBe("pending");
+});
+
+test("#397: a two-success replacement batch counts each scheduled critic and reports both axes", () => {
+  const f = fixture();
+  cohort(f, ["A4", "A5"]);
+  expect(() => blockedReplacementControl(f, "blocked-two")).not.toThrow();
+  replace(f, ["A4", "A5"]);
+  replaceEnd(f, ["A4", "A5"]);
+  expect(f.gate.pendingAxes()).toEqual([]);
+  for (const axis of ["A4", "A5"]) {
+    const id = `0-Session123.${20 + axes.indexOf(axis)}-${axis}`;
+    f.lifecycle(axis, "started", id);
+    f.progress(axis, "completed", undefined, id);
+    f.lifecycle(axis, "completed", id);
+  }
+  f.statuses(["completed", "failed"]);
+  f.candidate();
+  expect(f.gate.state()).toEqual({ kind: "accepted" });
+  const summary = f.gate.summary();
+  expect(summary.criticFailures).toEqual(failures({ no_yield: 2 }, 2));
+  expect(summary.controlRecovery.replacement).toEqual({ scheduled: 2, axes: ["A4", "A5"] });
+  expect(summary.controlRecovery.outcome).toBe("recovered");
+});
+
+test("#397: a no-async replacement result reports only children independently observed before it", () => {
+  for (const [observed, expectedAxes, expectedPending] of [
+    [["A4"], ["A4"], ["A5"]],
+    [["A4", "A5"], ["A4", "A5"], []],
+  ] as const) {
+    const f = fixture();
+    cohort(f, ["A4", "A5"]);
+    expect(() => blockedReplacementControl(f, `blocked-no-async-${observed.join("")}`)).not.toThrow();
+    replace(f, ["A4", "A5"]);
+    for (const axis of observed) f.lifecycle(axis, "started", `0-Session123.${20 + axes.indexOf(axis)}-${axis}`);
+    replaceEnd(f, ["A4", "A5"], refusedResult);
+    expect(f.gate.pendingAxes()).toEqual([...expectedPending]);
+    const summary = f.gate.summary();
+    expect(summary.criticFailures.replacements).toBe(observed.length);
+    expect(summary.controlRecovery.replacement).toEqual({ scheduled: observed.length, axes: [...expectedAxes] });
+    expect(summary.controlRecovery.outcome).toBe("pending");
+  }
+});
+
 test("before the initial cohort is scheduled every axis is pending", () => {
   const f = fixture();
   expect(f.gate.pendingAxes() as string[]).toEqual(axes);
@@ -692,6 +779,7 @@ test.each([
     unscheduledInitialCalls: 0,
     lastRefusal: null,
     criticFailures: failures(),
+    controlRecovery: emptyReviewControlRecovery(),
   });
 });
 
@@ -921,4 +1009,142 @@ test("after a terminal failure the SDK keeps a successful yield's data as the fa
   });
   expect(sdk.exitCode).not.toBe(0);
   expect(JSON.parse(sdk.rawOutput)).toEqual(data);
+});
+
+test("list, inspect and await before any cohort do not reject or admit a cohort", () => {
+  const f = fixture();
+  for (const action of ["list", "inspect", "await"]) {
+    expect(() =>
+      f.event({
+        type: "tool_execution_start",
+        toolName: "subagent",
+        toolCallId: `control-${action}`,
+        args: { action },
+      }),
+    ).not.toThrow();
+  }
+  expect(f.gate.state()).toEqual({ kind: "launch" });
+  expect(axes).toEqual(f.gate.pendingAxes());
+  f.complete();
+  f.candidate();
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+});
+
+test("a dispatched pre-cohort control action latches terminal rejection that a valid replacement cannot repair", () => {
+  const f = fixture();
+  cohort(f, ["A2"]);
+  const control = (action: string) =>
+    f.event({
+      type: "tool_execution_start",
+      toolName: "subagent",
+      toolCallId: `control-${action}`,
+      args: { action, id: "0-A2", message: secret },
+    });
+  expect(() => control("steer")).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  for (const action of ["resume", "pause", "cancel"])
+    expect(() => control(action)).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  // Every later event is valid and completes the missing axis, but the first rejection stays latched.
+  replace(f, ["A2"]);
+  replaceEnd(f, ["A2"]);
+  const id = `0-Session123.${20 + axes.indexOf("A2")}-A2`;
+  f.lifecycle("A2", "started", id);
+  f.progress("A2", "completed", undefined, id);
+  f.lifecycle("A2", "completed", id);
+  f.statuses(["completed", "failed"]);
+  f.candidate();
+  expect(f.gate.pendingAxes()).toEqual([]);
+  expect(f.gate.state()).toEqual({ kind: "rejected" });
+  expect(() => f.gate.assertAccepted()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.summary().rejection).toBe("subagent_action");
+});
+
+test("a forbidden pre-cohort action proven non-dispatched does not latch rejection and recovery completes the review", () => {
+  const f = fixture();
+  cohort(f, ["A2"]);
+  for (const [action, args] of [
+    ["steer", { action: "steer", id: "0-A2", message: secret }],
+    ["resume", { action: "resume", id: "0-A2", message: secret }],
+    ["pause", { action: "pause", ids: ["0-A2"] }],
+    ["cancel", { action: "cancel", ids: ["0-A2"] }],
+  ] as const) {
+    const start = { type: "tool_execution_start", toolName: "subagent", toolCallId: `blocked-${action}`, args };
+    markNonDispatchedToolEvent(start);
+    expect(() => f.event(start)).not.toThrow();
+    const end = {
+      type: "tool_execution_end",
+      toolName: "subagent",
+      toolCallId: `blocked-${action}`,
+      result: { content: [{ type: "text", text: secret }], details: {} },
+      isError: true,
+    };
+    markNonDispatchedToolEvent(end);
+    expect(() => f.event(end)).not.toThrow();
+  }
+  expect(f.gate.pendingAxes()).toEqual(["A2"]);
+  expect(f.gate.replacementsLeft("A2")).toBe(2);
+  expect(f.gate.summary().rejection).toBeNull();
+  replace(f, ["A2"]);
+  replaceEnd(f, ["A2"]);
+  const id = `0-Session123.${20 + axes.indexOf("A2")}-A2`;
+  f.lifecycle("A2", "started", id);
+  f.progress("A2", "completed", undefined, id);
+  f.lifecycle("A2", "completed", id);
+  f.statuses(["completed", "failed"]);
+  f.candidate();
+  expect(f.gate.state()).toEqual({ kind: "accepted" });
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+  expect(f.gate.summary().criticFailures).toEqual(failures({ no_yield: 1 }, 1));
+});
+
+test("cloning a synthetic non-dispatch event loses its identity proof and latches rejection", () => {
+  const f = fixture();
+  f.dispatch();
+  const synthetic = {
+    type: "tool_execution_start",
+    toolName: "subagent",
+    toolCallId: "blocked",
+    args: { action: "pause", ids: ["0-A1"] },
+  };
+  markNonDispatchedToolEvent(synthetic);
+  const lost = structuredClone(synthetic);
+  expect(isNonDispatchedToolEvent(synthetic)).toBeTrue();
+  expect(isNonDispatchedToolEvent(lost)).toBeFalse();
+  expect(() => f.event(lost)).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.state()).toEqual({ kind: "rejected" });
+  expect(f.gate.summary().rejection).toBe("subagent_action");
+});
+
+test.each([undefined, null, "stop", 42])("a malformed pre-cohort control action %p is rejected", (action) => {
+  const f = fixture();
+  f.dispatch();
+  const args = action === undefined ? {} : { action };
+  const event = { type: "tool_execution_start", toolName: "subagent", toolCallId: "malformed", args };
+  expect(() => f.event(event)).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.summary().rejection).toBe("subagent_action");
+  const proven = fixture();
+  proven.dispatch();
+  markNonDispatchedToolEvent(event);
+  expect(() => proven.event(event)).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(proven.gate.summary().rejection).toBe("subagent_action");
+});
+
+test("subagent controls after every axis completed are post-cohort followups, not initial evidence", () => {
+  const f = fixture();
+  f.complete();
+  f.candidate();
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+  for (const action of ["steer", "resume", "pause", "cancel"]) {
+    expect(() =>
+      f.event({
+        type: "tool_execution_start",
+        toolName: "subagent",
+        toolCallId: `post-${action}`,
+        args: { action, id: "0-A1", ids: ["0-A1"], message: secret },
+      }),
+    ).not.toThrow();
+  }
+  f.candidate();
+  expect(f.gate.state()).toEqual({ kind: "accepted" });
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+  expect(f.gate.summary().rejection).toBeNull();
 });

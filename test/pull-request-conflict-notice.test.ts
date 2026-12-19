@@ -29,6 +29,7 @@ import {
   processPullRequestNotices,
   renderPullRequestNotice,
 } from "../src/workers/pull-request-notice.js";
+import { ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 
 const head = (digit: string): string => digit.repeat(40);
 const baseSha = head("b");
@@ -143,7 +144,11 @@ function world() {
       false,
       0,
       undefined,
-      { ...identity, displayCiObservedAt: new Date().toISOString() },
+      {
+        ...identity,
+        displayCiObservedAt: new Date().toISOString(),
+        ...(status === "PASSED" ? ciProof("SUCCESS", "SATISFIED") : {}),
+      },
       undefined,
       false,
       names,
@@ -916,106 +921,103 @@ test("a review of the passing head writes Part 1's Fixed, also when GitHub repor
   }
 });
 
-test("only an explicit, fresh MERGEABLE read of the head last asked for resolves", async () => {
-  const absences: readonly [string, (w: ReturnType<typeof world>) => void][] = [
-    ["a clear that is not a MERGEABLE read", (w) => w.clear(7, head("a"))],
-    [
-      "a MERGEABLE read that is stale when it is committed",
-      (w) => w.mergeable(7, head("a"), new Date(Date.now() - WAITING_MERGEABILITY_MAX_AGE_MS).toISOString()),
-    ],
-    [
-      "a MERGEABLE read dated after its commit",
-      (w) => w.mergeable(7, head("a"), new Date(Date.now() + 1).toISOString()),
-    ],
-    [
-      "a stale MERGEABLE observation committed as one",
-      (w) =>
-        expect(
-          w.repositories.commitWaitingMergeabilityIfCurrent(
-            w.authority(7, head("a")),
-            {
-              headSha: head("a"),
-              baseSha,
-              mergeability: "MERGEABLE",
-              observedAt: new Date(Date.now() - WAITING_MERGEABILITY_MAX_AGE_MS).toISOString(),
-            },
-            LIFETIME_MS,
-          ),
-        ).toBe("applied"),
-    ],
-    [
-      "an UNKNOWN observation",
-      (w) =>
-        expect(
-          w.repositories.commitWaitingMergeabilityIfCurrent(
-            w.authority(7, head("a")),
-            { headSha: head("a"), baseSha, mergeability: "UNKNOWN", observedAt: new Date().toISOString() },
-            LIFETIME_MS,
-          ),
-        ).toBe("applied"),
-    ],
-    [
-      "a MERGEABLE read that an identity change then invalidated",
-      (w) => {
-        w.mergeable(7, head("a"));
-        w.repositories.recordCompletedReviewSnapshot({
-          repositoryId: repository.id,
-          pullRequestNumber: 7,
-          headSha: head("a"),
-          status: "STALE",
-          staleReason: "not_resolved",
-        });
-        // The invalidation does not know the flag and leaves it on the tombstone.
-        expect(w.display(7)).toMatchObject({ head_sha: null, committed_at: null, mergeable: 1 });
-      },
-    ],
-    [
-      "a conflict committed over the flag an invalidation left behind",
-      (w) => {
-        w.mergeable(7, head("a"));
-        w.repositories.recordCompletedReviewSnapshot({
-          repositoryId: repository.id,
-          pullRequestNumber: 7,
-          headSha: head("a"),
-          status: "STALE",
-          staleReason: "not_resolved",
-        });
-        w.conflict(7, head("a"));
-        expect(w.display(7)).toMatchObject({ head_sha: head("a"), mergeability: "CONFLICTING", mergeable: 0 });
-      },
-    ],
-    [
-      "a MERGEABLE read whose lifetime has ended",
-      (w) => {
-        w.mergeable(7, head("a"));
-        setSystemTime(new Date(Date.now() + LIFETIME_MS));
-      },
-    ],
-    [
-      "a plain clear after a MERGEABLE read",
-      (w) => {
-        w.mergeable(7, head("a"));
-        w.clear(7, head("a"));
-        expect(w.display(7)).toMatchObject({ head_sha: head("a"), mergeable: 0 });
-      },
-    ],
-    [
-      "a MERGEABLE read of the old head, once the request moved on",
-      (w) => {
-        w.mergeable(7, head("a"));
-        w.request(7, head("c"));
-      },
-    ],
-    [
-      "a MERGEABLE read of another head, the one a queued manual review targets",
-      (w) => {
-        w.manualReviewOnly(7, head("c"), "PASSED");
-        w.mergeable(7, head("c"));
-        expect(w.display(7)).toMatchObject({ head_sha: head("c"), mergeable: 1 });
-      },
-    ],
-  ];
-  for (const [label, absence] of absences) {
+const mergeabilityAbsences: readonly [string, (w: ReturnType<typeof world>) => void][] = [
+  ["a clear that is not a MERGEABLE read", (w) => w.clear(7, head("a"))],
+  [
+    "a MERGEABLE read that is stale when it is committed",
+    (w) => w.mergeable(7, head("a"), new Date(Date.now() - WAITING_MERGEABILITY_MAX_AGE_MS).toISOString()),
+  ],
+  ["a MERGEABLE read dated after its commit", (w) => w.mergeable(7, head("a"), new Date(Date.now() + 1).toISOString())],
+  [
+    "a stale MERGEABLE observation committed as one",
+    (w) =>
+      expect(
+        w.repositories.commitWaitingMergeabilityIfCurrent(
+          w.authority(7, head("a")),
+          {
+            headSha: head("a"),
+            baseSha,
+            mergeability: "MERGEABLE",
+            observedAt: new Date(Date.now() - WAITING_MERGEABILITY_MAX_AGE_MS).toISOString(),
+          },
+          LIFETIME_MS,
+        ),
+      ).toBe("applied"),
+  ],
+  [
+    "an UNKNOWN observation",
+    (w) =>
+      expect(
+        w.repositories.commitWaitingMergeabilityIfCurrent(
+          w.authority(7, head("a")),
+          { headSha: head("a"), baseSha, mergeability: "UNKNOWN", observedAt: new Date().toISOString() },
+          LIFETIME_MS,
+        ),
+      ).toBe("applied"),
+  ],
+  [
+    "a MERGEABLE read that an identity change then invalidated",
+    (w) => {
+      w.mergeable(7, head("a"));
+      w.repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: head("a"),
+        status: "STALE",
+        staleReason: "not_resolved",
+      });
+      // The invalidation does not know the flag and leaves it on the tombstone.
+      expect(w.display(7)).toMatchObject({ head_sha: null, committed_at: null, mergeable: 1 });
+    },
+  ],
+  [
+    "a conflict committed over the flag an invalidation left behind",
+    (w) => {
+      w.mergeable(7, head("a"));
+      w.repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: head("a"),
+        status: "STALE",
+        staleReason: "not_resolved",
+      });
+      w.conflict(7, head("a"));
+      expect(w.display(7)).toMatchObject({ head_sha: head("a"), mergeability: "CONFLICTING", mergeable: 0 });
+    },
+  ],
+  [
+    "a MERGEABLE read whose lifetime has ended",
+    (w) => {
+      w.mergeable(7, head("a"));
+      setSystemTime(new Date(Date.now() + LIFETIME_MS));
+    },
+  ],
+  [
+    "a plain clear after a MERGEABLE read",
+    (w) => {
+      w.mergeable(7, head("a"));
+      w.clear(7, head("a"));
+      expect(w.display(7)).toMatchObject({ head_sha: head("a"), mergeable: 0 });
+    },
+  ],
+  [
+    "a MERGEABLE read of the old head, once the request moved on",
+    (w) => {
+      w.mergeable(7, head("a"));
+      w.request(7, head("c"));
+    },
+  ],
+  [
+    "a MERGEABLE read of another head, the one a queued manual review targets",
+    (w) => {
+      w.manualReviewOnly(7, head("c"), "PASSED");
+      w.mergeable(7, head("c"));
+      expect(w.display(7)).toMatchObject({ head_sha: head("c"), mergeable: 1 });
+    },
+  ],
+];
+for (const [label, absence] of mergeabilityAbsences)
+  test(`only an explicit, fresh MERGEABLE read resolves: ${label}`, async () => {
     const w = world();
     try {
       w.request(7, head("a"));
@@ -1033,7 +1035,8 @@ test("only an explicit, fresh MERGEABLE read of the head last asked for resolves
     } finally {
       w.database.close();
     }
-  }
+  });
+test("only an explicit, fresh MERGEABLE read of the head last asked for resolves", async () => {
   // Committed through either method, a fresh explicit MERGEABLE observation does resolve.
   const w = world();
   try {
@@ -1709,9 +1712,21 @@ async function runtimeWorld() {
     getCoherentPullRequestObservation: async () => {
       if (github.failChecks) throw new Error("fixture checks read unavailable");
       const observed = pullRequest();
+      const observedChecks = github.checks.map((check) => ({ name: "CI", link: null, ...check }));
+      const checks =
+        observedChecks.length === 0
+          ? ciRollupChecks(null, observedChecks)
+          : ciRollupChecks(
+              observedChecks.some((check) => check.bucket === "fail" || check.state === "CANCELLED")
+                ? "FAILURE"
+                : observedChecks.some((check) => check.bucket === "pending" || check.running)
+                  ? "PENDING"
+                  : "SUCCESS",
+              observedChecks,
+            );
       return {
         pullRequest: observed,
-        checks: github.checks.map((check) => ({ name: "CI", link: null, ...check })),
+        checks,
         description: createDescriptionObservationV1(observed),
         mergeabilityObservedAt: new Date().toISOString(),
       };

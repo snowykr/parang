@@ -60,21 +60,116 @@ const coherentPullRequestObservationMessages: Readonly<Record<CoherentPullReques
   description_drift: "Pull request description changed while observing CI",
 };
 
+export const COHERENT_DIAGNOSTIC_SHA_PREFIX_LENGTH = 12;
+export type CoherentPullRequestObservationPhase = "initial_head" | "reread";
+
+/** Bounded observation context. Unavailable fields are omitted, never inferred from messages. */
+export type CoherentPullRequestObservationDiagnostic = Readonly<{
+  readonly pullRequestNumber?: number;
+  readonly phase?: CoherentPullRequestObservationPhase;
+  readonly reason?: CoherentPullRequestObservationFailure;
+  readonly expectedHeadPrefix?: string;
+  readonly observedHeadPrefix?: string;
+  readonly correlationKey?: string;
+}>;
+
+const diagnosticGitCommitSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const diagnosticShaPrefix = /^[a-f0-9]{12}$/;
+const diagnosticCorrelationKey = /^[A-Za-z0-9:._-]{1,64}$/;
+
+export function coherentHeadShaPrefix(value: string | undefined): string | undefined {
+  return typeof value === "string" && diagnosticGitCommitSha.test(value)
+    ? value.slice(0, COHERENT_DIAGNOSTIC_SHA_PREFIX_LENGTH)
+    : undefined;
+}
+
+export function createCoherentPullRequestDiagnostic(
+  input: Readonly<{
+    readonly reason?: CoherentPullRequestObservationFailure;
+    readonly pullRequestNumber?: number;
+    readonly phase?: CoherentPullRequestObservationPhase;
+    readonly expectedHeadPrefix?: string;
+    readonly observedHeadPrefix?: string;
+    readonly expectedHeadSha?: string;
+    readonly observedHeadSha?: string;
+    readonly correlationKey?: string;
+  }>,
+): CoherentPullRequestObservationDiagnostic {
+  const diagnostic: {
+    pullRequestNumber?: number;
+    phase?: CoherentPullRequestObservationPhase;
+    reason?: CoherentPullRequestObservationFailure;
+    expectedHeadPrefix?: string;
+    observedHeadPrefix?: string;
+    correlationKey?: string;
+  } = {};
+  if (
+    typeof input.pullRequestNumber === "number" &&
+    Number.isSafeInteger(input.pullRequestNumber) &&
+    input.pullRequestNumber > 0
+  )
+    diagnostic.pullRequestNumber = input.pullRequestNumber;
+  if (input.phase === "initial_head" || input.phase === "reread") diagnostic.phase = input.phase;
+  if (input.reason !== undefined) diagnostic.reason = input.reason;
+  const expectedPrefix =
+    input.expectedHeadPrefix !== undefined
+      ? diagnosticShaPrefix.test(input.expectedHeadPrefix)
+        ? input.expectedHeadPrefix
+        : undefined
+      : coherentHeadShaPrefix(input.expectedHeadSha);
+  if (expectedPrefix !== undefined) diagnostic.expectedHeadPrefix = expectedPrefix;
+  const observedPrefix =
+    input.observedHeadPrefix !== undefined
+      ? diagnosticShaPrefix.test(input.observedHeadPrefix)
+        ? input.observedHeadPrefix
+        : undefined
+      : coherentHeadShaPrefix(input.observedHeadSha);
+  if (observedPrefix !== undefined) diagnostic.observedHeadPrefix = observedPrefix;
+  if (input.correlationKey !== undefined && diagnosticCorrelationKey.test(input.correlationKey))
+    diagnostic.correlationKey = input.correlationKey;
+  return Object.freeze(diagnostic);
+}
+
 /** Typed, bounded failure for a rejected coherent PR/CI observation. */
 export class CoherentPullRequestObservationError extends Error {
   readonly kind: CoherentPullRequestObservationFailure;
   readonly diagnosticCode: CoherentPullRequestObservationFailure;
   /** For `description_drift`: the base both reads of the pull request reported. */
   readonly baseSha: string | undefined;
+  diagnostic: CoherentPullRequestObservationDiagnostic;
 
-  constructor(kind: CoherentPullRequestObservationFailure, baseSha?: string) {
+  constructor(
+    kind: CoherentPullRequestObservationFailure,
+    baseSha?: string,
+    diagnostic?: CoherentPullRequestObservationDiagnostic,
+  ) {
     super(coherentPullRequestObservationMessages[kind]);
     this.name = "CoherentPullRequestObservationError";
     this.kind = kind;
     this.diagnosticCode = kind;
     this.baseSha = baseSha;
+    this.diagnostic = createCoherentPullRequestDiagnostic({
+      ...(diagnostic ?? {}),
+      reason: diagnostic?.reason ?? kind,
+    });
     Object.setPrototypeOf(this, new.target.prototype);
   }
+}
+
+const attachedCoherentPullRequestDiagnostics = new WeakMap<Error, CoherentPullRequestObservationDiagnostic>();
+
+/** Carry bounded comparison context on a failure whose propagation must stay unchanged. */
+export function attachCoherentPullRequestDiagnostic<T extends Error>(
+  error: T,
+  input: Parameters<typeof createCoherentPullRequestDiagnostic>[0],
+): T {
+  attachedCoherentPullRequestDiagnostics.set(error, createCoherentPullRequestDiagnostic(input));
+  return error;
+}
+
+export function coherentPullRequestDiagnosticOf(error: unknown): CoherentPullRequestObservationDiagnostic | undefined {
+  if (error instanceof CoherentPullRequestObservationError) return error.diagnostic;
+  return error instanceof Error ? attachedCoherentPullRequestDiagnostics.get(error) : undefined;
 }
 
 export class PullRequestIntentError extends Error {

@@ -369,16 +369,18 @@ export class Repositories extends RepositoryWork {
               OR (b.request_authority = 'auto_self' AND q.auto_self_review_user_id = n.publisher_user_id
                 AND q.auto_self_review_host = n.publisher_host))
         ))
-        AND EXISTS (SELECT 1 FROM ci_snapshots ci WHERE ci.rowid = (
-          SELECT max(latest.rowid) FROM ci_snapshots latest WHERE latest.repository_id = b.repository_id
-            AND latest.pull_request_number = b.pull_request_number
-            AND (repo.review_config_id IS NULL OR latest.review_config_id IS NULL OR latest.review_config_id = repo.review_config_id)
-            AND (repo.policy_digest IS NULL OR latest.policy_digest IS NULL OR latest.policy_digest = repo.policy_digest))
-          AND lower(ci.head_sha) = lower(b.head_sha))
-        AND (b.request_authority = 'manual' OR repo.require_passed_ci = 0 OR EXISTS (
-          SELECT 1 FROM ci_snapshots claimed WHERE claimed.id = j.ci_snapshot_id
-            AND claimed.repository_id = b.repository_id AND claimed.pull_request_number = b.pull_request_number
-            AND claimed.head_sha = b.head_sha AND claimed.review_config_id = b.review_config_id AND claimed.policy_digest = b.policy_digest))
+        AND (repo.require_passed_ci = 0 OR (
+          EXISTS (SELECT 1 FROM ci_snapshots ci WHERE ci.rowid = (
+            SELECT max(latest.rowid) FROM ci_snapshots latest WHERE latest.repository_id = b.repository_id
+              AND latest.pull_request_number = b.pull_request_number
+              AND (repo.review_config_id IS NULL OR latest.review_config_id IS NULL OR latest.review_config_id = repo.review_config_id)
+              AND (repo.policy_digest IS NULL OR latest.policy_digest IS NULL OR latest.policy_digest = repo.policy_digest))
+            AND lower(ci.head_sha) = lower(b.head_sha))
+          AND (b.request_authority = 'manual' OR EXISTS (
+            SELECT 1 FROM ci_snapshots claimed WHERE claimed.id = j.ci_snapshot_id
+              AND claimed.repository_id = b.repository_id AND claimed.pull_request_number = b.pull_request_number
+              AND claimed.head_sha = b.head_sha AND claimed.review_config_id = b.review_config_id AND claimed.policy_digest = b.policy_digest))
+        ))
     `)
       .get(row.id);
     if (authority === null) return false;
@@ -1846,6 +1848,7 @@ export class Repositories extends RepositoryWork {
                 AND intents.request_epoch IS NOT NULL
                 AND repositories.review_config_id = intents.review_config_id
                 AND repositories.policy_digest = intents.policy_digest
+                AND repositories.require_passed_ci = 1
                 AND EXISTS (
                   SELECT 1 FROM review_requests AS requests
                   WHERE requests.repository_id = intents.repository_id AND requests.pull_request_number = intents.pull_request_number
@@ -1906,27 +1909,51 @@ export class Repositories extends RepositoryWork {
                     -- observation that could launder an unbound legacy claim.
                     -- Status/running changes after a valid claim do not revoke
                     -- its exact-head analysis.
-                    (repositories.require_passed_ci = 0 OR EXISTS (
-                      SELECT 1 FROM ci_snapshots AS claimed_ci
-                      WHERE claimed_ci.id = jobs.ci_snapshot_id
-                        AND claimed_ci.repository_id = jobs.repository_id
-                        AND claimed_ci.pull_request_number = jobs.pull_request_number
-                        AND claimed_ci.head_sha = jobs.head_sha
-                        AND claimed_ci.review_config_id = repositories.review_config_id
-                        AND claimed_ci.policy_digest = repositories.policy_digest
-                    ))
-                    -- The latest compatible observation must still be of
-                    -- this head, not a newer one.
-                    AND EXISTS (
-                      SELECT 1 FROM ci_snapshots AS ci
-                      WHERE ci.repository_id = intents.repository_id AND ci.pull_request_number = intents.pull_request_number
-                        AND ci.head_sha = intents.head_sha
-                        AND (repositories.review_config_id IS NULL OR ci.review_config_id IS NULL OR ci.review_config_id = repositories.review_config_id)
-                        AND (repositories.policy_digest IS NULL OR ci.policy_digest IS NULL OR ci.policy_digest = repositories.policy_digest)
-                        AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer
-                          WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid
-                            AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
-                            AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest))
+                    (
+                      (
+                        repositories.require_passed_ci = 1
+                        AND EXISTS (
+                        SELECT 1 FROM ci_snapshots AS claimed_ci
+                        WHERE claimed_ci.id = jobs.ci_snapshot_id
+                          AND claimed_ci.repository_id = jobs.repository_id
+                          AND claimed_ci.pull_request_number = jobs.pull_request_number
+                          AND claimed_ci.head_sha = jobs.head_sha
+                          AND claimed_ci.review_config_id = repositories.review_config_id
+                          AND claimed_ci.policy_digest = repositories.policy_digest
+                      )
+                      -- The latest compatible observation must still be of
+                      -- this head, not a newer one.
+                      AND EXISTS (
+                        SELECT 1 FROM ci_snapshots AS ci
+                        WHERE ci.repository_id = intents.repository_id AND ci.pull_request_number = intents.pull_request_number
+                          AND ci.head_sha = intents.head_sha
+                          AND (repositories.review_config_id IS NULL OR ci.review_config_id IS NULL OR ci.review_config_id = repositories.review_config_id)
+                          AND (repositories.policy_digest IS NULL OR ci.policy_digest IS NULL OR ci.policy_digest = repositories.policy_digest)
+                          AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer
+                            WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid
+                              AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
+                              AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest))
+                      )
+                      )
+                      OR (
+                        -- CI Off needs neither the claimed snapshot identity nor
+                        -- any CI row, but a newer compatible observation of a
+                        -- different head still fences a stale claim.
+                        repositories.require_passed_ci = 0
+                        AND NOT EXISTS (
+                          SELECT 1 FROM ci_snapshots AS latest_compatible
+                          WHERE latest_compatible.repository_id = intents.repository_id
+                            AND latest_compatible.pull_request_number = intents.pull_request_number
+                            AND latest_compatible.rowid = (
+                              SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
+                              WHERE latest.repository_id = intents.repository_id
+                                AND latest.pull_request_number = intents.pull_request_number
+                                AND (repositories.review_config_id IS NULL OR latest.review_config_id IS NULL OR latest.review_config_id = repositories.review_config_id)
+                                AND (repositories.policy_digest IS NULL OR latest.policy_digest IS NULL OR latest.policy_digest = repositories.policy_digest)
+                            )
+                            AND lower(latest_compatible.head_sha) <> lower(intents.head_sha)
+                        )
+                      )
                     )
                     -- Job-owned exact-head publication does not depend on an
                     -- active request epoch; it must only not fence across an

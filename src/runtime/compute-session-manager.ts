@@ -1,4 +1,5 @@
-import { sha256Hex } from "../contracts/canonical.js";
+import { randomUUID } from "node:crypto";
+import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import {
   type ComputeEnvironment,
   type ComputeEnvironmentObservation,
@@ -15,6 +16,16 @@ import {
   type EnvironmentRequeueTarget,
   type RemoteReviewDrainConvergence,
 } from "../storage/repository-types.js";
+import {
+  REVIEW_EXTENSION_REJECTION_REASONS,
+  type ReviewExecutionClockInput,
+  type ReviewExecutionClockRecord,
+  type ReviewExtensionDecisionRecord,
+  type ReviewExtensionGrantInput,
+  type ReviewExtensionGrantRecord,
+  type ReviewExtensionRejectionInput,
+  type ReviewExtensionRejectionReason,
+} from "../storage/repository-work.js";
 import { parangVersion } from "../version.js";
 import {
   COMPUTE_REQUIRED_CAPABILITIES,
@@ -52,14 +63,22 @@ import {
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_PREPARATION_MS,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
+  REVIEW_PROGRESS_EXTENSION_MS,
   type ReviewAgentDrainReceipt,
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
   type ReviewExecutionClock,
+  type ReviewExtensionAckMessage,
+  type ReviewExtensionGrantMessage,
+  type ReviewInventoryExtensionGrant,
+  type ReviewProgressStatus,
+  type ReviewStatusRequestMessage,
+  type ReviewStatusResponseMessage,
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
   reviewResultRejectionReason,
 } from "./review-agent-protocol.js";
+import type { LocalExtensionDecision } from "./review-execution-budget.js";
 import type { ReviewSourceFailure } from "./review-source-identity.js";
 
 const HOST_KEY_APPROVAL_DIAGNOSTIC =
@@ -67,6 +86,7 @@ const HOST_KEY_APPROVAL_DIAGNOSTIC =
 const ENVIRONMENT_FAULT_DIAGNOSTIC = "Executor reported an environment fault";
 // Unreported off-lane preparations also require inventory before cancellation.
 const MAX_RESIDENT_ORPHANS = 32 + DIRECT_HOST_PREPARATIONS;
+const EXECUTION_DECISION_WINDOW_MS = 15_000;
 
 type Hello = Extract<ReviewAgentMessage, { type: "hello" }>;
 type AcceptedReceipt = Pick<
@@ -145,6 +165,11 @@ export interface ComputeSessionManagerOptions {
   readonly logAttemptEvent?: (event: string, fields: Readonly<Record<string, unknown>>) => void;
   readonly readOrphanResult: (claimToken: string) => OrphanReceipt | null;
   readonly recordOrphanResult: (receipt: OrphanReceipt) => boolean;
+  readonly startExecutionClock?: (input: ReviewExecutionClockInput) => ReviewExecutionClockRecord | null;
+  readonly recordExecutionExtension?: (input: ReviewExtensionGrantInput) => ReviewExtensionGrantRecord | null;
+  readonly readExecutionExtension?: (jobId: string, claimToken: string) => ReviewExtensionGrantRecord | null;
+  readonly readExecutionDecision?: (jobId: string, claimToken: string) => ReviewExtensionDecisionRecord | null;
+  readonly recordExecutionExtensionRejection?: (input: ReviewExtensionRejectionInput) => boolean;
   readonly pollIntervalMs?: number;
   readonly responseTimeoutMs?: number;
   readonly livenessTimeoutMs?: number;
@@ -214,6 +239,30 @@ interface Attempt {
   clockOffsetMs?: number;
   /** Controller monotonic time of the start request; no remote clock takes part in the execution deadline. */
   startRequestedAt?: number;
+  /** Controller wall time of the start request, used only for durable clock/deadline records. */
+  startRequestedWallAt?: number;
+  executionSoftWallDeadlineMs?: number;
+  executionClockRecorded?: boolean;
+  executionTimer?: ReturnType<typeof setTimeout>;
+  executionDecision?: {
+    readonly nonce: string;
+    readonly softDeadlineAt: number;
+    readonly deadlineAt: number;
+    authorizationAbort?: AbortController;
+    responseHandled?: boolean;
+    rejectionRecorded?: boolean;
+  };
+  executionExtension?: {
+    readonly nonce: string;
+    readonly producerSeq: number;
+    readonly milestoneSeq: number;
+    readonly grantId: string;
+    readonly extensionMs: number;
+    readonly softDeadlineAt: number;
+    readonly hardDeadlineAt: number;
+    acknowledged: boolean;
+    grantAttachment?: number | undefined;
+  };
   pendingResult?: {
     session: Session;
     channel: ComputeAgentChannel;
@@ -685,15 +734,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (!attempt.dispatchFenced && attempt.input.executionTimeoutMs !== undefined) continue;
         // Only the resident knows whether a start sent before the preparation cap was
         // admitted in time. Wait one reconnect grace for its answer.
+        if (attempt.executionClock && this.enforceExecutionDeadline(attempt)) continue;
         const awaitingAdmission =
           attempt.input.executionTimeoutMs !== undefined &&
           attempt.startRequestedAt !== undefined &&
           !attempt.executionClock;
-        const expired = this.remainingMs(attempt) + (awaitingAdmission ? this.reconnectGraceMs : 0) <= 0;
-        if (attempt.executionClock && expired) {
-          this.expireExecution(attempt);
-          continue;
-        }
+        const expired =
+          !attempt.executionClock && this.remainingMs(attempt) + (awaitingAdmission ? this.reconnectGraceMs : 0) <= 0;
         if (
           expired ||
           (attempt.disconnectedAt !== undefined && performance.now() - attempt.disconnectedAt >= this.reconnectGraceMs)
@@ -850,6 +897,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         cleanup: () => {
           input.signal.removeEventListener("abort", abort);
           input.preparationSignal?.removeEventListener("abort", abortPreparation);
+          this.clearExecutionTimer(task);
         },
       };
       const abortPreparation = (): void => {
@@ -1753,6 +1801,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (task) {
           this.adoptExecutionClock(session, task, remote.executionClock, "running");
           delete task.disconnectedAt;
+          const extension = this.reconcileExecutionExtension(session, task, remote.extensionGrant);
+          if (extension === "cancel") {
+            reconciled = false;
+            await this.cancelUnrestored(reservation);
+            continue;
+          }
+          if (!extension) {
+            reconciled = false;
+          }
         }
       } else reconciled = false;
     }
@@ -2066,6 +2123,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       contact?.();
       const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
       task.startRequestedAt = this.monotonicNow();
+      task.startRequestedWallAt = Date.now();
       void channel
         .send({ version: 1, type: "direct_start", descriptor: task.descriptor, descriptorDigest: task.digest }, signal)
         .catch(() => {
@@ -2119,7 +2177,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           message.drainReceipt.agentIncarnation === session.hello.agentIncarnation &&
           message.drainReceipt.attemptId === message.attemptId &&
           message.drainReceipt.descriptorDigest === message.descriptorDigest)) &&
-      (["heartbeat", "progress", "result", "start_ack", "cancel_ack"].includes(message.type) ||
+      (["heartbeat", "progress", "result", "start_ack", "cancel_ack", "status_response", "extension_ack"].includes(
+        message.type,
+      ) ||
         (matchedWaiter && message.type === "cancel_unknown_ack"))
     )
       contact?.();
@@ -2190,6 +2250,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     )
       return;
     const task = this.validationTask(reservation);
+    if (message.type === "status_response") {
+      if (task && message.agentIncarnation === session.hello.agentIncarnation)
+        this.handleStatusResponse(session, task, message);
+      return;
+    }
+    if (message.type === "extension_ack") {
+      if (task && message.agentIncarnation === session.hello.agentIncarnation)
+        this.handleExtensionAck(session, task, message);
+      return;
+    }
     if (
       message.type === "start_ack" &&
       message.state === "running" &&
@@ -2284,9 +2354,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       const residentExpired =
         remaining < task.descriptor.limits.authorizationMs &&
         message.resultDigest === reviewAgentResultDigest(expiredWithoutAnalysisResult(task.digest));
-      if (remaining <= 0 || residentExpired) {
+      if (residentExpired || this.executionDeadlineReached(task)) {
         this.expireExecution(task);
         return;
+      }
+      const decision = task.executionDecision;
+      if (decision && !decision.rejectionRecorded) {
+        decision.responseHandled = true;
+        decision.rejectionRecorded = true;
+        decision.authorizationAbort?.abort();
+        this.recordProgressRejection(task, "terminal", decision.nonce);
       }
     }
     const result = message.result;
@@ -2713,6 +2790,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     )
       return false;
     if (task.executionClock && task.executionClock.deadlineMs !== clock.deadlineMs) return false;
+    if (task.executionClock) return !this.enforceExecutionDeadline(task);
     if (this.executionRemainingMs(task, clock) <= 0) {
       this.expireExecution(task);
       return false;
@@ -2735,9 +2813,636 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     task.startRequestedAt ??= this.monotonicNow();
     return task.startRequestedAt + clock.durationMs - this.monotonicNow();
   }
+  private softDeadlineAt(task: Attempt): number {
+    task.startRequestedAt ??= this.monotonicNow();
+    return task.startRequestedAt + task.executionClock!.durationMs;
+  }
+  private clearExecutionTimer(task: Attempt): void {
+    if (task.executionTimer === undefined) return;
+    clearTimeout(task.executionTimer);
+    delete task.executionTimer;
+  }
+  private armExecutionTimer(task: Attempt): void {
+    this.clearExecutionTimer(task);
+    if (this.stopped || task.settled || task.executionExpired || task.abort.signal.aborted || !task.executionClock)
+      return;
+    const target = task.executionExtension
+      ? task.executionExtension.hardDeadlineAt
+      : task.executionDecision
+        ? task.executionDecision.deadlineAt
+        : this.softDeadlineAt(task);
+    const delay = Math.max(0, target - this.monotonicNow());
+    const timer = setTimeout(() => {
+      if (task.executionTimer !== timer) return;
+      delete task.executionTimer;
+      if (this.stopped || task.settled || task.executionExpired || !task.executionClock) return;
+      this.enforceExecutionDeadline(task);
+      if (!task.settled && !task.executionExpired && task.executionTimer === undefined) this.armExecutionTimer(task);
+    }, delay);
+    timer.unref?.();
+    task.executionTimer = timer;
+  }
+  private executionDeadlineReached(task: Attempt): boolean {
+    if (!task.executionClock) return false;
+    const now = this.monotonicNow();
+    if (task.executionExtension) return now >= task.executionExtension.hardDeadlineAt;
+    if (task.executionDecision) return now >= task.executionDecision.deadlineAt;
+    return now >= this.softDeadlineAt(task);
+  }
+  private enforceExecutionDeadline(task: Attempt): boolean {
+    if (task.settled || task.executionExpired) return true;
+    if (!task.executionClock) return false;
+    const now = this.monotonicNow();
+    if (task.executionExtension) {
+      if (now >= task.executionExtension.hardDeadlineAt) {
+        this.expireExecution(task);
+        return true;
+      }
+      if (task.executionTimer === undefined) this.armExecutionTimer(task);
+      return false;
+    }
+    if (task.executionDecision) {
+      if (now >= task.executionDecision.deadlineAt) {
+        if (!task.executionDecision.rejectionRecorded) {
+          task.executionDecision.rejectionRecorded = true;
+          task.executionDecision.authorizationAbort?.abort();
+          this.recordProgressRejection(task, "no_response");
+        }
+        this.expireExecution(task);
+        return true;
+      }
+      if (task.executionTimer === undefined) this.armExecutionTimer(task);
+      return false;
+    }
+    if (now >= this.softDeadlineAt(task)) {
+      this.startExecutionDecision(task);
+      return task.settled || Boolean(task.executionExpired);
+    }
+    if (task.executionTimer === undefined) this.armExecutionTimer(task);
+    return false;
+  }
+  private recordExecutionClock(task: Attempt, clock: ReviewExecutionClock): void {
+    if (task.executionClockRecorded) return;
+    task.executionClockRecorded = true;
+    task.startRequestedWallAt ??= Date.now();
+    task.executionSoftWallDeadlineMs ??= task.startRequestedWallAt + clock.durationMs;
+    const startedAtMs = task.executionSoftWallDeadlineMs - clock.durationMs;
+    try {
+      this.options.startExecutionClock?.({
+        jobId: task.input.jobId,
+        claimToken: task.input.attemptId,
+        descriptorDigest: task.digest,
+        agentIncarnation: task.input.agentIncarnation,
+        startedAtMs,
+        durationMs: clock.durationMs,
+      });
+    } catch {
+      this.traceAttemptFailure(task, "other_failure");
+    }
+  }
+  private startExecutionDecision(task: Attempt): void {
+    if (
+      this.stopped ||
+      task.settled ||
+      task.executionExpired ||
+      task.abort.signal.aborted ||
+      !task.executionClock ||
+      task.executionDecision ||
+      task.executionExtension
+    )
+      return;
+    const softDeadlineAt = this.softDeadlineAt(task);
+    const decisionStart = this.monotonicNow();
+    if (decisionStart >= softDeadlineAt + EXECUTION_DECISION_WINDOW_MS) {
+      this.recordProgressRejection(task, "no_response");
+      this.expireExecution(task);
+      return;
+    }
+    const nonce = randomUUID();
+    const decision = {
+      nonce,
+      softDeadlineAt,
+      deadlineAt: softDeadlineAt + EXECUTION_DECISION_WINDOW_MS,
+    };
+    task.executionDecision = decision;
+    this.armExecutionTimer(task);
+    this.traceProgressDecision(task, {
+      stage: "request",
+      decisionAtMs: decisionStart,
+      softDeadlineAtMs: softDeadlineAt,
+      decisionDeadlineAtMs: decision.deadlineAt,
+    });
+    const reservation = this.options.store
+      .listReservations(task.input.environmentId)
+      .find((row) => row.claimToken === task.input.attemptId && row.jobId === task.input.jobId);
+    const session = this.findSession(task.input.environmentId, task.input.attemptId);
+    const channel = session?.channel;
+    const hello = session?.hello;
+    if (
+      !reservation ||
+      !session ||
+      !channel ||
+      !hello ||
+      reservation.descriptorDigest !== task.digest ||
+      reservation.agentIncarnation !== hello.agentIncarnation ||
+      (reservation.agentId !== null && reservation.agentId !== hello.agentId) ||
+      (reservation.state !== "RUNNING" && reservation.state !== "UNRESOLVED") ||
+      this.isCheckingRequeue(task.input.attemptId) ||
+      this.validationTask(reservation) !== task
+    )
+      return;
+    const request: ReviewStatusRequestMessage = {
+      version: 1,
+      type: "status_request",
+      attemptId: task.input.attemptId,
+      descriptorDigest: task.digest,
+      agentIncarnation: hello.agentIncarnation,
+      nonce,
+    };
+    const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
+    void channel.send(request, signal).catch(() => {});
+  }
+  private handleStatusResponse(session: Session, task: Attempt, message: ReviewStatusResponseMessage): void {
+    const decision = task.executionDecision;
+    if (
+      !decision ||
+      decision.responseHandled ||
+      task.settled ||
+      task.executionExpired ||
+      task.abort.signal.aborted ||
+      this.stopped ||
+      message.attemptId !== task.input.attemptId ||
+      message.descriptorDigest !== task.digest ||
+      message.agentIncarnation !== session.hello?.agentIncarnation ||
+      message.nonce !== decision.nonce
+    )
+      return;
+    if (this.monotonicNow() >= decision.deadlineAt) {
+      this.enforceExecutionDeadline(task);
+      return;
+    }
+    decision.responseHandled = true;
+    const reasonMatchesVerdict =
+      message.verdict === "running"
+        ? message.reason === "qualifying_progress"
+        : message.verdict === "stale"
+          ? message.reason === "no_qualifying_progress"
+          : message.verdict === "terminal"
+            ? message.reason === "terminal_result"
+            : ["missing", "uncorrelatable", "producer_stale", "unreachable"].includes(message.reason);
+    const status: ReviewProgressStatus = {
+      verdict: message.verdict,
+      producerSeq: message.producerSeq,
+      milestoneSeq: message.milestoneSeq,
+      milestoneAgeMs: message.milestoneAgeMs,
+      reason: message.reason,
+      phase: message.phase,
+    };
+    const baseLog = {
+      verdict: status.verdict,
+      reason: status.reason,
+      phase: status.phase,
+      producerSeq: status.producerSeq,
+      milestoneSeq: status.milestoneSeq,
+      milestoneAgeMs: status.milestoneAgeMs,
+      decisionAtMs: this.monotonicNow(),
+      softDeadlineAtMs: decision.softDeadlineAt,
+    };
+    if (!reasonMatchesVerdict) {
+      decision.rejectionRecorded = true;
+      this.recordProgressRejection(task, "invalid_request", decision.nonce);
+      this.traceProgressDecision(task, { ...baseLog, granted: false, reason: "invalid_request" });
+      return;
+    }
+    if (message.verdict === "terminal") {
+      decision.rejectionRecorded = true;
+      this.recordProgressRejection(task, "terminal", decision.nonce);
+      this.traceProgressDecision(task, { ...baseLog, granted: false });
+      return;
+    }
+    if (message.verdict !== "running") {
+      decision.rejectionRecorded = true;
+      this.recordProgressRejection(task, message.verdict, decision.nonce);
+      this.traceProgressDecision(task, { ...baseLog, granted: false });
+      this.expireExecution(task);
+      return;
+    }
+    const softDeadlineMs = Math.floor(
+      task.executionSoftWallDeadlineMs ?? Date.now() + (decision.softDeadlineAt - this.monotonicNow()),
+    );
+    const decisionNowMs = this.executionDecisionNowMs(decision, softDeadlineMs);
+    const liveRejection = this.extensionLiveRejection(task, session, message);
+    if (liveRejection !== undefined) {
+      this.rejectExecutionDecision(task, decision, liveRejection, baseLog, decisionNowMs);
+      return;
+    }
+    const grantId = sha256Hex(
+      canonicalizeJson({
+        attemptId: task.input.attemptId,
+        descriptorDigest: task.digest,
+        agentIncarnation: message.agentIncarnation,
+        nonce: decision.nonce,
+      }),
+    );
+    const authorizeExtension = task.input.authorizeExtension;
+    if (authorizeExtension === undefined) {
+      this.recordExtensionGrantDecision(
+        session,
+        task,
+        message,
+        decision,
+        softDeadlineMs,
+        decisionNowMs,
+        grantId,
+        baseLog,
+      );
+      return;
+    }
+    const binding = {
+      attachment: session.attachment,
+      channel: session.channel,
+      agentId: session.hello?.agentId,
+      agentIncarnation: session.hello?.agentIncarnation,
+    };
+    const authorizationAbort = new AbortController();
+    decision.authorizationAbort = authorizationAbort;
+    const stopHandler = (): void => {
+      if (task.executionDecision !== decision || decision.rejectionRecorded) return;
+      decision.rejectionRecorded = true;
+      decision.authorizationAbort?.abort();
+      const nowMs = this.executionDecisionNowMs(decision, softDeadlineMs);
+      this.recordProgressRejection(task, "stopped", decision.nonce, nowMs);
+      this.traceProgressDecision(task, { ...baseLog, granted: false, reason: "stopped" });
+    };
+    task.input.signal.addEventListener("abort", stopHandler, { once: true });
+    task.abort.signal.addEventListener("abort", stopHandler, { once: true });
+    session.abort.signal.addEventListener("abort", stopHandler, { once: true });
+    const signal = AbortSignal.any([
+      task.input.signal,
+      task.abort.signal,
+      session.abort.signal,
+      authorizationAbort.signal,
+    ]);
+    void (async () => {
+      let outcome: LocalExtensionDecision = "unknown";
+      try {
+        outcome = await authorizeExtension({
+          attemptId: message.attemptId,
+          descriptorDigest: task.digest,
+          agentIncarnation: message.agentIncarnation,
+          nonce: decision.nonce,
+          softDeadlineMs,
+          decisionNowMs,
+          progress: status,
+          signal,
+        });
+      } catch {
+        outcome = "unknown";
+      } finally {
+        task.input.signal.removeEventListener("abort", stopHandler);
+        task.abort.signal.removeEventListener("abort", stopHandler);
+        session.abort.signal.removeEventListener("abort", stopHandler);
+      }
+      if (task.executionDecision !== decision || task.settled || task.executionExpired) return;
+      if (decision.rejectionRecorded || authorizationAbort.signal.aborted) return;
+      if (this.stopped) {
+        this.rejectExecutionDecision(task, decision, "stopped", baseLog, decisionNowMs);
+        return;
+      }
+      if (task.input.signal.aborted || task.abort.signal.aborted) {
+        this.rejectExecutionDecision(task, decision, "stopped", baseLog, decisionNowMs);
+        return;
+      }
+      const afterAwaitNowMs = this.executionDecisionNowMs(decision, softDeadlineMs);
+      if (
+        this.monotonicNow() >= decision.deadlineAt ||
+        afterAwaitNowMs > softDeadlineMs + EXECUTION_DECISION_WINDOW_MS
+      ) {
+        this.rejectExecutionDecision(task, decision, "expired_decision_window", baseLog, afterAwaitNowMs);
+        return;
+      }
+      if (outcome !== "granted") {
+        this.rejectExecutionDecision(task, decision, this.extensionRejectionReason(outcome), baseLog, afterAwaitNowMs);
+        return;
+      }
+      if (
+        session.channel !== binding.channel ||
+        session.attachment !== binding.attachment ||
+        session.hello?.agentId !== binding.agentId ||
+        session.hello?.agentIncarnation !== binding.agentIncarnation
+      ) {
+        this.rejectExecutionDecision(task, decision, "identity_conflict", baseLog, afterAwaitNowMs);
+        return;
+      }
+      const afterRejection = this.extensionLiveRejection(task, session, message, binding);
+      if (afterRejection !== undefined) {
+        this.rejectExecutionDecision(task, decision, afterRejection, baseLog, afterAwaitNowMs);
+        return;
+      }
+      this.recordExtensionGrantDecision(
+        session,
+        task,
+        message,
+        decision,
+        softDeadlineMs,
+        afterAwaitNowMs,
+        grantId,
+        baseLog,
+      );
+    })().catch(() => {
+      if (task.executionDecision !== decision || task.settled || task.executionExpired) return;
+      if (decision.rejectionRecorded || authorizationAbort.signal.aborted) return;
+      this.rejectExecutionDecision(
+        task,
+        decision,
+        "unknown",
+        baseLog,
+        this.executionDecisionNowMs(decision, softDeadlineMs),
+      );
+    });
+  }
+  private executionDecisionNowMs(decision: NonNullable<Attempt["executionDecision"]>, softDeadlineMs: number): number {
+    return Math.max(softDeadlineMs, Math.floor(softDeadlineMs + (this.monotonicNow() - decision.softDeadlineAt)));
+  }
+  private extensionRejectionReason(reason: unknown): ReviewExtensionRejectionReason {
+    return typeof reason === "string" && (REVIEW_EXTENSION_REJECTION_REASONS as readonly string[]).includes(reason)
+      ? (reason as ReviewExtensionRejectionReason)
+      : "unknown";
+  }
+  private extensionLiveRejection(
+    task: Attempt,
+    session: Session,
+    message: ReviewStatusResponseMessage,
+    binding?: {
+      readonly attachment: number | undefined;
+      readonly channel: ComputeAgentChannel | undefined;
+      readonly agentId: string | undefined;
+      readonly agentIncarnation: string | undefined;
+    },
+  ): ReviewExtensionRejectionReason | undefined {
+    const reservation = this.options.store
+      .listReservations(task.input.environmentId)
+      .find((row) => row.claimToken === task.input.attemptId && row.jobId === task.input.jobId);
+    const hasCurrentClaim = this.options.hasCurrentClaim(task.input.jobId, task.input.attemptId);
+    if (!hasCurrentClaim) return "superseded";
+    if (!this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)) return "lease_expired";
+    const bindingMatches =
+      binding === undefined ||
+      (session.channel === binding.channel &&
+        session.attachment === binding.attachment &&
+        session.hello?.agentId === binding.agentId &&
+        session.hello?.agentIncarnation === binding.agentIncarnation);
+    const live =
+      bindingMatches &&
+      reservation !== undefined &&
+      reservation.state === "RUNNING" &&
+      reservation.descriptorDigest === task.digest &&
+      reservation.agentIncarnation === message.agentIncarnation &&
+      (reservation.agentId === null || reservation.agentId === session.hello?.agentId) &&
+      this.validationTask(reservation) === task &&
+      !this.isCheckingRequeue(task.input.attemptId) &&
+      !task.input.signal.aborted &&
+      !task.abort.signal.aborted;
+    if (live) return undefined;
+    if (!bindingMatches) return "identity_conflict";
+    return reservation?.state === "RUNNING" &&
+      reservation.descriptorDigest === task.digest &&
+      reservation.agentIncarnation === message.agentIncarnation
+      ? "not_live"
+      : "identity_conflict";
+  }
+  private rejectExecutionDecision(
+    task: Attempt,
+    decision: NonNullable<Attempt["executionDecision"]>,
+    reason: ReviewExtensionRejectionReason,
+    baseLog: Readonly<Record<string, unknown>>,
+    decisionNowMs: number,
+  ): void {
+    if (task.executionDecision !== decision || decision.rejectionRecorded) return;
+    const normalized = this.extensionRejectionReason(reason);
+    decision.rejectionRecorded = true;
+    decision.authorizationAbort?.abort();
+    this.recordProgressRejection(task, normalized, decision.nonce, decisionNowMs);
+    this.traceProgressDecision(task, { ...baseLog, granted: false, reason: normalized });
+    if (normalized !== "terminal") this.expireExecution(task);
+  }
+  private recordExtensionGrantDecision(
+    session: Session,
+    task: Attempt,
+    message: ReviewStatusResponseMessage,
+    decision: NonNullable<Attempt["executionDecision"]>,
+    softDeadlineMs: number,
+    decisionNowMs: number,
+    grantId: string,
+    baseLog: Readonly<Record<string, unknown>>,
+  ): void {
+    const nowMs = Math.floor(decisionNowMs);
+    let record: ReviewExtensionGrantRecord | null = null;
+    try {
+      record =
+        this.options.recordExecutionExtension?.({
+          jobId: task.input.jobId,
+          claimToken: task.input.attemptId,
+          attemptId: task.input.attemptId,
+          descriptorDigest: task.digest,
+          agentIncarnation: message.agentIncarnation,
+          nonce: decision.nonce,
+          producerSeq: message.producerSeq,
+          milestoneSeq: message.milestoneSeq,
+          grantId,
+          softDeadlineMs,
+          extensionMs: REVIEW_PROGRESS_EXTENSION_MS,
+          now: nowMs,
+        }) ?? null;
+    } catch {
+      this.traceAttemptFailure(task, "other_failure");
+    }
+    if (!record) {
+      const stored = this.options.readExecutionDecision?.(task.input.jobId, task.input.attemptId);
+      const reason = stored?.status === "rejected" ? this.extensionRejectionReason(stored.reason) : "unknown";
+      decision.rejectionRecorded = true;
+      if (stored?.status !== "rejected") this.recordProgressRejection(task, reason, decision.nonce, nowMs);
+      this.traceProgressDecision(task, { ...baseLog, granted: false, reason });
+      if (reason !== "terminal") this.expireExecution(task);
+      return;
+    }
+    if (
+      record.grantId !== grantId ||
+      record.producerSeq !== message.producerSeq ||
+      record.milestoneSeq !== message.milestoneSeq ||
+      record.extensionMs !== REVIEW_PROGRESS_EXTENSION_MS ||
+      record.descriptorDigest !== task.digest ||
+      record.agentIncarnation !== message.agentIncarnation ||
+      record.nonce !== decision.nonce
+    ) {
+      this.traceProgressDecision(task, { ...baseLog, granted: false, reason: "grant_record_conflict" });
+      return;
+    }
+    const hardDeadlineAt = decision.softDeadlineAt + REVIEW_PROGRESS_EXTENSION_MS;
+    delete task.executionDecision;
+    task.executionExtension = {
+      nonce: decision.nonce,
+      producerSeq: message.producerSeq,
+      milestoneSeq: message.milestoneSeq,
+      grantId,
+      extensionMs: REVIEW_PROGRESS_EXTENSION_MS,
+      softDeadlineAt: decision.softDeadlineAt,
+      hardDeadlineAt,
+      acknowledged: false,
+      grantAttachment: session.attachment,
+    };
+    this.armExecutionTimer(task);
+    this.traceProgressDecision(task, {
+      ...baseLog,
+      granted: true,
+      extensionMs: REVIEW_PROGRESS_EXTENSION_MS,
+      hardDeadlineAtMs: hardDeadlineAt,
+    });
+    const channel = session.channel;
+    if (!channel || session.hello?.agentIncarnation !== message.agentIncarnation) return;
+    const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
+    void channel.send(this.extensionGrantMessage(task, task.executionExtension), signal).catch(() => {});
+  }
+  private extensionGrantMessage(task: Attempt, grant: Attempt["executionExtension"]): ReviewExtensionGrantMessage {
+    if (!grant) throw new Error("Missing execution extension grant");
+    return {
+      version: 1,
+      type: "extension_grant",
+      attemptId: task.input.attemptId,
+      descriptorDigest: task.digest,
+      agentIncarnation: task.input.agentIncarnation,
+      nonce: grant.nonce,
+      producerSeq: grant.producerSeq,
+      milestoneSeq: grant.milestoneSeq,
+      grantId: grant.grantId,
+      extensionMs: REVIEW_PROGRESS_EXTENSION_MS,
+    };
+  }
+  private reconcileExecutionExtension(
+    session: Session,
+    task: Attempt,
+    inventory: ReviewInventoryExtensionGrant | undefined,
+  ): true | false | "cancel" {
+    const channel = session.channel;
+    const hello = session.hello;
+    if (!channel || !hello) return false;
+    const extension = task.executionExtension;
+    if (inventory !== undefined) {
+      if (
+        inventory.attemptId !== task.input.attemptId ||
+        inventory.descriptorDigest !== task.digest ||
+        inventory.agentIncarnation !== hello.agentIncarnation
+      )
+        throw new Error("Reconciliation extension grant conflicts with attempt identity");
+      if (!extension) {
+        const stored = this.options.readExecutionExtension?.(task.input.jobId, task.input.attemptId);
+        if (
+          !stored ||
+          stored.jobId !== task.input.jobId ||
+          stored.claimToken !== task.input.attemptId ||
+          stored.attemptId !== task.input.attemptId ||
+          stored.descriptorDigest !== task.digest ||
+          stored.agentIncarnation !== hello.agentIncarnation ||
+          stored.nonce !== inventory.nonce ||
+          stored.producerSeq !== inventory.producerSeq ||
+          stored.milestoneSeq !== inventory.milestoneSeq ||
+          stored.grantId !== inventory.grantId ||
+          stored.extensionMs !== REVIEW_PROGRESS_EXTENSION_MS ||
+          inventory.extensionMs !== stored.extensionMs
+        )
+          throw new Error("Reconciliation extension grant has no matching durable decision");
+        // The controller cannot reconstruct the original monotonic soft origin
+        // across a restart; preserve the existing cancellation/drain path.
+        this.options.logAttemptEvent?.("compute_attempt_extension_state_lost", {
+          attemptId: task.input.attemptId,
+          environmentId: task.input.environmentId,
+          grantId: stored.grantId,
+        });
+        return "cancel";
+      }
+      if (
+        inventory.nonce !== extension.nonce ||
+        inventory.producerSeq !== extension.producerSeq ||
+        inventory.milestoneSeq !== extension.milestoneSeq ||
+        inventory.grantId !== extension.grantId ||
+        inventory.extensionMs !== extension.extensionMs
+      )
+        throw new Error("Reconciliation extension grant conflicts with durable decision");
+      if (!extension.acknowledged) {
+        extension.acknowledged = true;
+        this.options.logAttemptEvent?.("compute_attempt_extension_ack", {
+          attemptId: task.input.attemptId,
+          environmentId: task.input.environmentId,
+          grantId: extension.grantId,
+          source: "reconcile",
+        });
+      }
+      return true;
+    }
+    if (!extension) return true;
+    if (extension.grantAttachment === session.attachment) return true;
+    extension.grantAttachment = session.attachment;
+    const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
+    void channel.send(this.extensionGrantMessage(task, extension), signal).catch(() => {});
+    return true;
+  }
+  private handleExtensionAck(session: Session, task: Attempt, message: ReviewExtensionAckMessage): void {
+    const grant = task.executionExtension;
+    if (
+      !grant ||
+      task.settled ||
+      message.attemptId !== task.input.attemptId ||
+      message.descriptorDigest !== task.digest ||
+      message.agentIncarnation !== session.hello?.agentIncarnation ||
+      message.nonce !== grant.nonce ||
+      message.producerSeq !== grant.producerSeq ||
+      message.milestoneSeq !== grant.milestoneSeq ||
+      message.grantId !== grant.grantId ||
+      message.extensionMs !== grant.extensionMs
+    )
+      return;
+    if (grant.acknowledged) return;
+    grant.acknowledged = true;
+    this.options.logAttemptEvent?.("compute_attempt_extension_ack", {
+      attemptId: task.input.attemptId,
+      environmentId: task.input.environmentId,
+      grantId: grant.grantId,
+      acknowledgedAtMs: this.monotonicNow(),
+    });
+  }
+  private recordProgressRejection(
+    task: Attempt,
+    reason: ReviewExtensionRejectionReason,
+    nonce?: string,
+    now?: number,
+  ): void {
+    try {
+      this.options.recordExecutionExtensionRejection?.({
+        jobId: task.input.jobId,
+        claimToken: task.input.attemptId,
+        attemptId: task.input.attemptId,
+        descriptorDigest: task.digest,
+        agentIncarnation: task.input.agentIncarnation,
+        ...(nonce === undefined ? {} : { nonce }),
+        ...(now === undefined ? {} : { now: Math.floor(now) }),
+        reason,
+      });
+    } catch {
+      this.traceAttemptFailure(task, "other_failure");
+    }
+  }
+  private traceProgressDecision(task: Attempt, fields: Readonly<Record<string, unknown>>): void {
+    this.options.logAttemptEvent?.("compute_attempt_progress_decision", {
+      attemptId: task.input.attemptId,
+      environmentId: task.input.environmentId,
+      ...fields,
+    });
+  }
   private expireExecution(task: Attempt): void {
     if (task.settled) return;
     task.executionExpired = true;
+    task.executionDecision?.authorizationAbort?.abort();
+    this.clearExecutionTimer(task);
     task.input.onExecutionExpired?.();
     if (task.settled || task.abort.signal.aborted) return;
     this.retireAttempt(task, "attempt_deadline");
@@ -2757,7 +3462,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (state === "running" || (clock && !task.executionClock)) this.tracePhase(session, task, "running", state);
     if (!clock || task.executionClock) return;
     task.executionClock = clock;
-    task.input.onExecutionAdmitted?.(this.remainingMs(task));
+    const remaining = this.remainingMs(task);
+    this.recordExecutionClock(task, clock);
+    task.input.onExecutionAdmitted?.(remaining);
+    if (state === "running" && !task.settled) this.armExecutionTimer(task);
     const pending = task.pendingResult;
     delete task.pendingResult;
     if (pending && !this.stopped && pending.session.channel === pending.channel && !task.settled)

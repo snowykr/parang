@@ -34,6 +34,10 @@ export interface RepositoryConfig {
   readonly reviewConfigId?: string;
   /** Current controller policy identity, computed by the application. */
   readonly policyDigest?: string;
+  /** Durable CI admission generation; increments only on false -> true strengthening. */
+  readonly ciEnforcementGeneration?: number;
+  /** Durable CI policy revision; increments on each require-passed-CI transition. */
+  readonly ciPolicyRevision?: number;
 }
 
 /** CI admission is fail-closed for legacy durable records and omitted policy. */

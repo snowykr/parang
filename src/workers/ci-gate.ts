@@ -1,3 +1,4 @@
+import { requiresPassedCi } from "../config/types.js";
 import type { PullRequestIntentProjectionV1 } from "../github-user/pr-intent.js";
 import { StructuredLogger } from "../observability/logger.js";
 import {
@@ -5,13 +6,16 @@ import {
   descriptionIdentityIsCurrent,
   makeDescriptionSnapshotKey,
   type Repositories,
+  RepositoryPausedError,
   type ReviewIdentity,
   type ReviewJob,
 } from "../storage/repositories.js";
-import type {
-  CompletedReviewObservation,
-  WaitingMergeabilityAuthority,
-  WaitingMergeabilityObservation,
+import {
+  type CiProofFields,
+  type CompletedReviewObservation,
+  optionalCiFingerprint,
+  type WaitingMergeabilityAuthority,
+  type WaitingMergeabilityObservation,
 } from "../storage/repository-types.js";
 
 export interface CiCheckFailure {
@@ -20,7 +24,7 @@ export interface CiCheckFailure {
   readonly bucket: string;
   readonly link?: string;
 }
-export interface CiObservation {
+export interface CiObservation extends Partial<CiProofFields> {
   /** Conservative time before the authenticated CI read; display freshness only. */
   readonly displayCiObservedAt?: string;
   /** Display only: covers the unchanged-failure backoff and a delayed refresh. */
@@ -40,6 +44,8 @@ export interface CiObservation {
   readonly pullRequestNumber: number;
   readonly headSha: string;
   readonly status: CiStatus;
+  /** Explicit observation kind; `pr-only` read no checks (CI Off or manual authority). Omitted is a CI read. */
+  readonly ciObservationKind?: "pr-only";
   /** True only when GitHub reports an exact-head Check Run as in progress. */
   readonly running?: boolean;
   /** Display-only: the head's workflows await maintainer approval. Never CI or admission authority. */
@@ -113,6 +119,16 @@ export function persistWaitingMergeability(
   }
 }
 
+/** Top-level proof metadata present on an observation; absence stays absence for legacy reads. */
+export function ciProofMetadata(observation: Partial<CiProofFields>): Partial<CiProofFields> {
+  return {
+    ...(observation.ciEvaluatorVersion === undefined ? {} : { ciEvaluatorVersion: observation.ciEvaluatorVersion }),
+    ...(observation.rollupState === undefined ? {} : { rollupState: observation.rollupState }),
+    ...(observation.ciPolicyResult === undefined ? {} : { ciPolicyResult: observation.ciPolicyResult }),
+    ...(observation.ciActivity === undefined ? {} : { ciActivity: observation.ciActivity }),
+  };
+}
+
 /** Display-only names stored with the snapshot, in the same cursor-checked write. */
 export function failedCheckNames(observation: Pick<CiObservation, "failedChecks">): {
   readonly failedCheckNames?: readonly string[];
@@ -127,6 +143,7 @@ export function persistCiObservationSnapshot(
   repositories: Repositories,
   observation: CiObservation,
 ): string | undefined {
+  if (isPrOnlyCiObservation(observation)) return undefined;
   const result = repositories.recordCiSnapshotIfCurrent({
     repositoryId: observation.repositoryId,
     pullRequestNumber: observation.pullRequestNumber,
@@ -137,11 +154,16 @@ export function persistCiObservationSnapshot(
     ciApprovalWaiting: observation.ciApprovalWaiting === true,
     ...failedCheckNames(observation),
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
+    ...ciProofMetadata(observation),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
   });
   if (result !== undefined) persistWaitingMergeability(repositories, observation);
   return result;
+}
+
+export function isPrOnlyCiObservation(observation: Pick<CiObservation, "ciObservationKind">): boolean {
+  return observation.ciObservationKind === "pr-only";
 }
 
 export interface CiObservationProcessingOutcome {
@@ -166,6 +188,13 @@ export function processCiObservation(
   )
     throw new TypeError("current base SHA and review policy identity are required");
 
+  const observedRepository = repositories.getRepository(observation.repositoryId);
+  const prOnly =
+    isPrOnlyCiObservation(observation) ||
+    (observedRepository !== undefined &&
+      !requiresPassedCi(observedRepository) &&
+      observation.status === "PENDING" &&
+      observation.running !== true);
   if (
     observation.status !== "CANCELLED" &&
     carriesDescriptionIdentity &&
@@ -175,8 +204,8 @@ export function processCiObservation(
       observation.observedDescriptionDigest === undefined ||
       observation.projectionDigest === undefined ||
       observation.intentProjection === undefined ||
-      observation.ciFingerprint === undefined ||
-      !/^[0-9a-f]{64}$/i.test(observation.ciFingerprint) ||
+      (!prOnly && observation.ciFingerprint === undefined) ||
+      (observation.ciFingerprint !== undefined && !/^[0-9a-f]{64}$/i.test(observation.ciFingerprint)) ||
       (observation.reviewRequestAt !== undefined && observation.reviewRequestAt.length === 0) ||
       !descriptionIdentityIsCurrent({
         observedDescriptionDigest: observation.observedDescriptionDigest,
@@ -210,6 +239,10 @@ export function processCiObservation(
     (requestAuthority === "auto_self"
       ? request?.requestEpoch
       : (observation.reviewRequestAt ?? request?.requestEpoch ?? request?.requestedAt));
+  const prOnlyFingerprint =
+    prOnly && observation.baseSha !== undefined
+      ? optionalCiFingerprint(observation.headSha, observation.baseSha)
+      : undefined;
   const identity: ReviewIdentity | undefined =
     observation.baseSha === undefined || observation.reviewConfigId === undefined
       ? undefined
@@ -224,7 +257,9 @@ export function processCiObservation(
           ...(observation.autoSelfReviewHost === undefined
             ? {}
             : { autoSelfReviewHost: observation.autoSelfReviewHost }),
-          ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
+          ...((prOnlyFingerprint ?? observation.ciFingerprint) === undefined
+            ? {}
+            : { ciFingerprint: prOnlyFingerprint ?? observation.ciFingerprint }),
           ...(observation.observedDescriptionDigest === undefined
             ? {}
             : { observedDescriptionDigest: observation.observedDescriptionDigest }),
@@ -240,7 +275,8 @@ export function processCiObservation(
         requestEpoch,
       )
     ) {
-      persistCiObservationSnapshot(repositories, observation);
+      if (prOnly) persistWaitingMergeability(repositories, observation);
+      else persistCiObservationSnapshot(repositories, observation);
       return { job: null };
     }
     if (carriesDescriptionIdentity && (typeof requestEpoch !== "string" || requestEpoch.length === 0))
@@ -262,6 +298,75 @@ export function processCiObservation(
           projection: observation.intentProjection,
         }
       : undefined;
+  if (prOnly && observation.status !== "CANCELLED") {
+    // PR-only evidence never writes a CI snapshot, never manufactures a pass,
+    // and cannot admit under a policy that was re-strengthened meanwhile.
+    if (observation.status === "PASSED" || observation.running === true) return { job: null };
+    const stored = repositories.getRepository(observation.repositoryId);
+    if (!stored || stored.managed === false) return { job: null };
+    const enabled = repositories.getEnabledRepository(observation.repositoryId);
+    if (
+      !enabled &&
+      requestAuthority !== "manual" &&
+      repositories.getActiveReviewJobForHead(
+        observation.repositoryId,
+        observation.pullRequestNumber,
+        observation.headSha,
+      ) === undefined
+    )
+      return { job: null };
+    if (requestAuthority !== "manual" && requiresPassedCi(stored)) return { job: null };
+    if (
+      observation.reviewConfigId !== undefined &&
+      stored.reviewConfigId !== undefined &&
+      observation.reviewConfigId !== stored.reviewConfigId
+    )
+      return { job: null };
+    if (
+      observation.policyDigest !== undefined &&
+      stored.policyDigest !== undefined &&
+      observation.policyDigest !== stored.policyDigest
+    )
+      return { job: null };
+    if (identity === undefined || prOnlyFingerprint === undefined) return { job: null };
+    if (requestAuthority !== "manual") {
+      const activeRequest = repositories
+        .listOpenReviewRequests(observation.repositoryId)
+        .find(
+          (candidate) =>
+            candidate.pullRequestNumber === observation.pullRequestNumber &&
+            candidate.headSha.toLowerCase() === observation.headSha.toLowerCase(),
+        );
+      const activeJob = repositories.getActiveReviewJobForHead(
+        observation.repositoryId,
+        observation.pullRequestNumber,
+        observation.headSha,
+      );
+      if (activeRequest === undefined && activeJob === undefined) return { job: null };
+    }
+    let job: ReviewJob | null = null;
+    let paused = false;
+    try {
+      job = repositories.withManagedRepository(observation.repositoryId, () => {
+        if (descriptionSnapshot !== undefined) repositories.insertOrGetReviewDescriptionSnapshot(descriptionSnapshot);
+        return repositories.enqueueReviewForPassedHead(
+          observation.repositoryId,
+          observation.pullRequestNumber,
+          observation.headSha,
+          { ...identity, ciFingerprint: prOnlyFingerprint },
+          undefined,
+          false,
+          0,
+          requestAuthority,
+        );
+      });
+    } catch (error) {
+      if (error instanceof RepositoryPausedError) paused = true;
+      else throw error;
+    }
+    if (!paused) persistWaitingMergeability(repositories, observation);
+    return { job };
+  }
   const result = repositories.recordCiObservationWithAuthority({
     repositoryId: observation.repositoryId,
     pullRequestNumber: observation.pullRequestNumber,
@@ -274,6 +379,7 @@ export function processCiObservation(
     ciApprovalWaiting: observation.ciApprovalWaiting === true,
     ...failedCheckNames(observation),
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
+    ...ciProofMetadata(observation),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
     ...(descriptionSnapshot === undefined ? {} : { descriptionSnapshot }),
