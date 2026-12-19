@@ -8705,6 +8705,45 @@ test("relaxing require passed CI wakes waiting requests across repositories with
   }
 }, 30_000);
 
+test("relaxation wakeup completes at its high-water mark with newer active requests present", async () => {
+  const database = new ParangDatabase(":memory:");
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    seedRepositories(repositories, [{ ...policyTestRepository, requirePassedCi: true }]);
+    seedPolicyWakeupWaiting(repositories, policyTestRepository, [1, 2, 3, 4]);
+    const reads = new Map<string, number>();
+    stop = startControlPlaneLifecycle(repositories, policyWakeupRuntime(reads));
+    await stop.startupReady;
+    reads.clear();
+    expect(await relaxRepositoryPolicy(repositories, policyTestRepository.id)).toBe(false);
+    seedPolicyWakeupWaiting(repositories, policyTestRepository, [5, 6, 7, 8]);
+    const wakeupCount = () =>
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM repository_policy_wakeups_v1").get()
+        ?.count ?? -1;
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && reads.size < 4) await Bun.sleep(10);
+    expect([...reads.keys()].sort()).toEqual(
+      [1, 2, 3, 4].map((number) => `${policyTestRepository.id}:${number}`).sort(),
+    );
+    const completionDeadline = Date.now() + 3_000;
+    while (Date.now() < completionDeadline && wakeupCount() > 0) await Bun.sleep(10);
+    expect(wakeupCount()).toBe(0);
+    expect(
+      database.sqlite
+        .query<{ pull_request_number: number }, []>(
+          "SELECT pull_request_number FROM review_jobs ORDER BY pull_request_number",
+        )
+        .all()
+        .map((row) => row.pull_request_number),
+    ).toEqual([1, 2, 3, 4]);
+  } finally {
+    await stop?.();
+    database.close();
+  }
+}, 30_000);
+
 test("daemon restart resumes a persisted relaxation wakeup for backed-off waiting requests", async () => {
   const directory = mkdtempSync(join(tmpdir(), "parang-policy-wakeup-"));
   const path = join(directory, "state.sqlite");
