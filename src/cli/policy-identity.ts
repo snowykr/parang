@@ -17,6 +17,14 @@ export interface PolicyRepositoryIdentityV1 {
   readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
+  /**
+   * Durable CI admission generation, incremented only on false -> true
+   * strengthening. A pure true -> false relaxation keeps it, so admitted work
+   * keeps its execution identity (a deliberate change from #90).
+   */
+  readonly ciEnforcementGeneration?: number;
+  /** Durable CI policy revision; only signals a completed relaxation at generation 0. */
+  readonly ciPolicyRevision?: number;
 }
 
 /**
@@ -26,6 +34,18 @@ export interface PolicyRepositoryIdentityV1 {
  */
 export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, githubHost: string): string {
   const policyBinding = gjcReviewPolicyBinding();
+  const generation = repository.ciEnforcementGeneration ?? 0;
+  const policyRevision = repository.ciPolicyRevision ?? 0;
+  // Keep the pre-generation field shape for generation 0 so an existing
+  // repository keeps its durable identity across an upgrade. At generation 0 a
+  // nonzero policy revision can only record a true -> false relaxation; keep
+  // the legacy true shape there so relaxation alone never rotates live work.
+  // Strengthening increments the generation and hashes that generation instead
+  // of the live switch, keeping both directions stable at that generation.
+  const enforcement =
+    generation > 0
+      ? { ciEnforcementGeneration: generation }
+      : { requirePassedCi: policyRevision > 0 || repository.requirePassedCi !== false };
   return sha256Hex(
     canonicalizeJson({
       repository: {
@@ -39,7 +59,7 @@ export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, git
         enabled: true,
         // autoSelfReview is scheduling-only: never hash it or revoke/requeue admitted work on a toggle.
         // prNotices only controls PR comments, so it is not hashed either.
-        requirePassedCi: repository.requirePassedCi !== false,
+        ...enforcement,
         requiredCiChecks: repository.requiredCiChecks ?? [],
         ciSource: repository.ciSource ?? "rest_check_runs",
         // Reject evidence from older selectors or unguarded buffered-refresh persistence.

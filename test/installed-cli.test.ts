@@ -14,6 +14,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { testTls } from "./fixtures/tls.js";
 
@@ -95,8 +96,9 @@ test("isolated user-prefix executable supports every command outside the checkou
       isDraft: false,
       mergeable: "MERGEABLE",
     }),
-    getPullRequestChecks: async () => [{ name: "CI", bucket: "pass", state: "SUCCESS" }],
-    getPullRequestGraphQlChecks: async () => [{ name: "CI", bucket: "pass", state: "SUCCESS" }],
+    getPullRequestChecks: async () => ciRollupChecks("SUCCESS", [{ name: "CI", bucket: "pass", state: "SUCCESS" }]),
+    getPullRequestGraphQlChecks: async () =>
+      ciRollupChecks("SUCCESS", [{ name: "CI", bucket: "pass", state: "SUCCESS" }]),
     createPullRequestWebhook: async () => {
       throw new Error("Private provider failure must not escape");
     },

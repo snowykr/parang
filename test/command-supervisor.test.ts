@@ -79,6 +79,7 @@ async function fixture() {
     name: "widget",
     defaultBranch: "main",
     enabled: true,
+    requirePassedCi: false,
   };
   const repository = {
     ...settings,

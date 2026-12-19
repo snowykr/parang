@@ -24,7 +24,7 @@ import { ReviewIngressDispatcher, ReviewIngressQueueRefused } from "../ingress/d
 import { manualGitHubReviewIntent, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../runtime/production.js";
-import { ciAuthorizationFingerprint, ciStatus } from "../runtime/production-command.js";
+import { evaluateCi } from "../runtime/production-command.js";
 import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import type {
   LegacyPublicationPublisherAttestationCandidateV2,
@@ -35,7 +35,7 @@ import type {
   RetryReviewOutcome,
 } from "../storage/repository-types.js";
 import { RepositoryPausedError } from "../storage/repository-types.js";
-import { persistCiObservationSnapshot } from "../workers/ci-gate.js";
+import { ciProofMetadata, persistCiObservationSnapshot } from "../workers/ci-gate.js";
 import { policyReviewConfigId } from "./policy-identity.js";
 
 export interface RepositoryHostBindingCliApi {
@@ -53,7 +53,12 @@ export interface RepositoryHostBindingCliApi {
   ): Promise<LegacyRepositoryHostBindingV1> | LegacyRepositoryHostBindingV1;
 }
 
+import type { CiInspector } from "../control/protocol.js";
+import { collectPullRequestRollup } from "../github-user/gh-gateway-pr.js";
+import { inspectQueuedCheck } from "../github-user/queued-check-inspection.js";
+
 export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
+  readonly inspectCi?: CiInspector;
   /** Void adapters support new repositories only; production returns the durable policy. */
   add(repository: RepositoryConfig): Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
   addFromSlug?(
@@ -195,8 +200,17 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const createPullRequestWebhook = options.gateway.createPullRequestWebhook;
   const removePullRequestWebhooks = options.gateway.removePullRequestWebhooks;
   const githubHost = configuredGitHubHost(options.config) ?? "github.com";
+  const policyGeneration = (
+    repository: RepositoryInput | RepositoryConfig,
+  ): Pick<RepositoryConfig, "ciEnforcementGeneration" | "ciPolicyRevision"> => ({
+    ...(repository.ciEnforcementGeneration === undefined
+      ? {}
+      : { ciEnforcementGeneration: repository.ciEnforcementGeneration }),
+    ...(repository.ciPolicyRevision === undefined ? {} : { ciPolicyRevision: repository.ciPolicyRevision }),
+  });
   const policy = (repository: RepositoryInput | RepositoryConfig): RepositoryConfig => ({
     ...policyRepository(repository),
+    ...policyGeneration(repository),
     reviewConfigId: policyReviewConfigId(repository, githubHost),
     policyDigest: gjcReviewPolicyDigest(),
   });
@@ -284,86 +298,127 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             closed = true;
             return undefined;
           }
-          if (
-            repository.ciSource === "graphql_status_check_rollup" &&
-            options.gateway.getPullRequestGraphQlChecks === undefined
-          )
-            throw new Error("Explicit GraphQL CI source is unavailable");
-          const observeChecks = async (target: typeof pr, expectedHeadSha: string) => {
+          const policyState = (candidate: RepositoryInput | RepositoryConfig) => ({
+            requirePassedCi: requiresPassedCi(candidate),
+            requiredCiChecks: candidate.requiredCiChecks ?? [],
+            ciSource: candidate.ciSource ?? "rest_check_runs",
+            reviewConfigId: candidate.reviewConfigId,
+            policyDigest: candidate.policyDigest,
+          });
+          const samePolicy = (left: ReturnType<typeof policyState>, right: ReturnType<typeof policyState>): boolean =>
+            left.requirePassedCi === right.requirePassedCi &&
+            left.ciSource === right.ciSource &&
+            left.reviewConfigId === right.reviewConfigId &&
+            left.policyDigest === right.policyDigest &&
+            left.requiredCiChecks.length === right.requiredCiChecks.length &&
+            left.requiredCiChecks.every((value, index) => value === right.requiredCiChecks[index]);
+          let coherent: Awaited<ReturnType<NonNullable<GhGateway["getCoherentPullRequestObservation"]>>> | undefined;
+          const baseRepository = policyRepository(repository);
+          let readRepository: RepositoryConfig = baseRepository;
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            const currentPolicy = options.repositories.getRepository(repository.id) ?? repository;
+            const candidateRepository: RepositoryConfig = {
+              ...baseRepository,
+              requirePassedCi: requiresPassedCi(currentPolicy),
+              requiredCiChecks: currentPolicy.requiredCiChecks ?? [],
+              ciSource: currentPolicy.ciSource ?? "rest_check_runs",
+              ...(currentPolicy.reviewConfigId === undefined ? {} : { reviewConfigId: currentPolicy.reviewConfigId }),
+              ...(currentPolicy.policyDigest === undefined ? {} : { policyDigest: currentPolicy.policyDigest }),
+            };
+            const state = policyState(candidateRepository);
+            // Operator retries are manual authority: always observe CI so the
+            // running/failed evidence and its policy identity are persisted.
+            if (
+              candidateRepository.ciSource === "graphql_status_check_rollup" &&
+              options.gateway.getPullRequestGraphQlChecks === undefined
+            )
+              throw new Error("Explicit GraphQL CI source is unavailable");
+            const observeChecks = async (target: typeof pr, expectedHeadSha: string) => {
+              assertManagement();
+              const checks =
+                candidateRepository.ciSource === "graphql_status_check_rollup"
+                  ? await options.gateway.getPullRequestGraphQlChecks!(target, expectedHeadSha)
+                  : await (options.gateway.getPullRequestRestChecks?.(target, expectedHeadSha) ??
+                      options.gateway.getPullRequestChecks(target, expectedHeadSha));
+              assertManagement();
+              return checks;
+            };
+            const readCoherent = async () => {
+              if (options.gateway.getCoherentPullRequestObservation === undefined) {
+                if (typeof initial.title !== "string" || typeof initial.body !== "string")
+                  throw new Error("Pull request title and body are required for coherent observation");
+                const description = createDescriptionObservationV1({ title: initial.title, body: initial.body });
+                const checks = await observeChecks(pr, initial.headRefOid);
+                const confirmed = await options.gateway.getPullRequest(pr);
+                if (
+                  confirmed.headRefOid.toLowerCase() !== initial.headRefOid.toLowerCase() ||
+                  confirmed.baseRefOid.toLowerCase() !== initial.baseRefOid.toLowerCase() ||
+                  confirmed.state !== initial.state ||
+                  confirmed.isDraft !== initial.isDraft ||
+                  typeof confirmed.title !== "string" ||
+                  typeof confirmed.body !== "string"
+                )
+                  throw new Error("Pull request changed while observing CI");
+                const confirmedDescription = createDescriptionObservationV1({
+                  title: confirmed.title,
+                  body: confirmed.body,
+                });
+                if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
+                  throw new Error("Pull request description changed while observing CI");
+                return {
+                  pullRequest: confirmed,
+                  checks,
+                  description,
+                  ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
+                };
+              }
+              return await options.gateway.getCoherentPullRequestObservation!(
+                pr,
+                initial.headRefOid,
+                observeChecks,
+                assertManagement,
+              );
+            };
+            let candidate: typeof coherent;
+            try {
+              candidate = await readCoherent();
+            } catch (error) {
+              assertManagement();
+              const after = options.repositories.getRepository(repository.id) ?? candidateRepository;
+              if (!samePolicy(state, policyState(after))) continue;
+              throw error;
+            }
             assertManagement();
-            const checks =
-              repository.ciSource === "graphql_status_check_rollup"
-                ? await options.gateway.getPullRequestGraphQlChecks!(target, expectedHeadSha)
-                : await (options.gateway.getPullRequestRestChecks?.(target, expectedHeadSha) ??
-                    options.gateway.getPullRequestChecks(target, expectedHeadSha));
-            assertManagement();
-            return checks;
-          };
-          const coherent =
-            options.gateway.getCoherentPullRequestObservation === undefined
-              ? await (async () => {
-                  if (typeof initial.title !== "string" || typeof initial.body !== "string")
-                    throw new Error("Pull request title and body are required for coherent observation");
-                  const description = createDescriptionObservationV1({ title: initial.title, body: initial.body });
-                  const checks = await observeChecks(pr, initial.headRefOid);
-                  const confirmed = await options.gateway.getPullRequest(pr);
-                  if (
-                    confirmed.headRefOid.toLowerCase() !== initial.headRefOid.toLowerCase() ||
-                    confirmed.baseRefOid.toLowerCase() !== initial.baseRefOid.toLowerCase() ||
-                    confirmed.state !== initial.state ||
-                    confirmed.isDraft !== initial.isDraft ||
-                    typeof confirmed.title !== "string" ||
-                    typeof confirmed.body !== "string"
-                  )
-                    throw new Error("Pull request changed while observing CI");
-                  const confirmedDescription = createDescriptionObservationV1({
-                    title: confirmed.title,
-                    body: confirmed.body,
-                  });
-                  if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
-                    throw new Error("Pull request description changed while observing CI");
-                  return {
-                    pullRequest: confirmed,
-                    checks,
-                    description,
-                    ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
-                  };
-                })()
-              : await options.gateway.getCoherentPullRequestObservation(
-                  pr,
-                  initial.headRefOid,
-                  observeChecks,
-                  assertManagement,
-                );
-          assertManagement();
+            const after = options.repositories.getRepository(repository.id) ?? candidateRepository;
+            if (!samePolicy(state, policyState(after))) continue;
+            coherent = candidate;
+            readRepository = candidateRepository;
+            break;
+          }
+          if (coherent === undefined) return undefined;
           const pullRequest = coherent.pullRequest;
           const checks = coherent.checks;
           if (pullRequest.state !== "OPEN") {
             closed = true;
             return undefined;
           }
-          // Required CI is not consulted: this is the operator's explicit,
-          // manual-authority request, which the claim does not hold for CI.
-          const status = ciStatus(repository, checks);
-          resolvedCiFingerprint = ciAuthorizationFingerprint(
-            repository,
-            pullRequest.headRefOid,
-            pullRequest.baseRefOid,
-            checks,
-          );
+          // CI cannot deny manual authority, but still records the observed policy result.
+          const ci = evaluateCi(readRepository, pullRequest.headRefOid, pullRequest.baseRefOid, checks);
+          resolvedCiFingerprint = ci.ciFingerprint;
           const observation = {
             repositoryId: repository.id,
             pullRequestNumber: request.pullRequestNumber,
             headSha: pullRequest.headRefOid,
             baseSha: pullRequest.baseRefOid,
-            reviewConfigId: repository.reviewConfigId,
+            reviewConfigId: readRepository.reviewConfigId ?? repository.reviewConfigId,
             policyDigest,
-            status,
+            status: ci.status,
             ciSnapshotCursor,
             displayCiObservedAt,
-            running: checks.some((check) => check.running === true),
+            running: ci.running,
             ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
             ciFingerprint: resolvedCiFingerprint,
+            ...ciProofMetadata(ci),
             observedDescriptionDigest: coherent.description.observedDescriptionDigest,
             projectionDigest: coherent.description.projection.projectionDigest,
             intentProjection: coherent.description.projection,
@@ -418,6 +473,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         const current = options.repositories.getRepository(request.repositoryId);
         if (!current || current.managed === false || current.managementRevision !== request.managementRevision)
           throw new RepositoryPausedError(request.repositoryId);
+        if (current.reviewConfigId !== undefined && current.reviewConfigId !== request.presetId)
+          throw new ReviewIngressQueueRefused();
         const enqueue = () =>
           options.repositories.enqueueReviewForPassedHead(
             request.repositoryId,
@@ -847,9 +904,22 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           );
         }
         if (patch.useWebhook === true && !parsed.enabled) throw automaticReviewsOffWebhook();
+        const previousGeneration = policyGeneration(current);
+        const currentRequiresCi = requiresPassedCi(current);
+        const nextRequiresCi = requiresPassedCi(parsed);
+        const ciEnforcementGeneration =
+          !currentRequiresCi && nextRequiresCi
+            ? (previousGeneration.ciEnforcementGeneration ?? 0) + 1
+            : (previousGeneration.ciEnforcementGeneration ?? 0);
+        const ciPolicyRevision =
+          currentRequiresCi === nextRequiresCi
+            ? (previousGeneration.ciPolicyRevision ?? 0)
+            : (previousGeneration.ciPolicyRevision ?? 0) + 1;
+        const nextGeneration = { ciEnforcementGeneration, ciPolicyRevision };
+        const nextIdentity = { ...parsed, ...nextGeneration };
         return {
-          input: { ...current, ...parsed },
-          nextReviewConfigId: policyReviewConfigId(parsed, githubHost),
+          input: { ...current, ...parsed, ...nextGeneration },
+          nextReviewConfigId: policyReviewConfigId(nextIdentity, githubHost),
           webhookIntent,
         };
       });
@@ -925,6 +995,27 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     },
     status(id?: string): unknown {
       return { repositories: options.repositories.repositoryStatus(id) };
+    },
+    async inspectCi(request) {
+      const { repository, pullRequestNumber, headSha } = request;
+      if (repository.host !== githubHost) throw new Error("GitHub inspection host mismatch");
+      const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+      const { gateway } = options;
+      return inspectQueuedCheck(
+        request,
+        async () => {
+          const observation = await collectPullRequestRollup(gateway.run, pr, headSha);
+          const latest = await gateway.getPullRequest(pr);
+          if (
+            latest.state !== "OPEN" ||
+            latest.headRefOid !== observation.head ||
+            latest.baseRefOid !== observation.base
+          )
+            throw new Error("Pull request changed during CI inspection");
+          return observation;
+        },
+        async (path) => parseJson((await gateway.run(["api", path, "--method", "GET"])).stdout),
+      );
     },
     retryReview,
   };

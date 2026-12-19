@@ -14,6 +14,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { publishReview } from "../src/workers/publication.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const headSha = "a".repeat(40);
@@ -99,6 +100,7 @@ function setupPublicationAuthority(repositories: Repositories, authority: "assig
       ciFingerprint,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     },
     false,
     false,
@@ -880,6 +882,7 @@ for (const [visibility, ingress] of [
           ciFingerprint,
           observedDescriptionDigest: observed.observedDescriptionDigest,
           projectionDigest: observed.projection.projectionDigest,
+          ...ciProof("SUCCESS", "SATISFIED"),
         };
         if (ingress === "generic CI") {
           // Poll/startup observations do not invoke the edited-webhook reconciler.

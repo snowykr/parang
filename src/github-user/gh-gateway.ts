@@ -2,9 +2,12 @@ import { createIssueComment, type IssueComment, listIssueComments, updateIssueCo
 import { object, parseGitHubUserJson, parseJson, string } from "./gh-gateway-json.js";
 import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
 import {
+  type CiRefreshReadOptions,
   type CoherentPullRequestObservation,
+  copyPullRequestChecksObservation,
   getCoherentPullRequestObservation,
   getPullRequest,
+  getPullRequestCiRefreshObservation,
   getPullRequestCommitMessages,
   getPullRequestCommitShas,
   getPullRequestGraphQlChecks,
@@ -120,6 +123,12 @@ export interface GhGateway {
     onBaseRead?: (baseSha: string) => void,
     onHeadRead?: (headSha: string) => void,
   ): Promise<CoherentPullRequestObservation>;
+  /** Completes a single-head control refresh after the opening view has revoked stale display evidence. */
+  getPullRequestCiRefreshObservation?(
+    pr: PullRequestRef,
+    expectedHeadSha: string,
+    options: CiRefreshReadOptions,
+  ): Promise<CoherentPullRequestObservation>;
   /**
    * With `reuseNegativeDiagnostics`, a failed check run this gateway already read
    * in full without a needs-human marker, at the same ID and completion time, is
@@ -165,7 +174,7 @@ export interface GhGateway {
   getExactHeadObservations?(
     pr: PullRequestRef,
     headSha: string,
-  ): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
+  ): Promise<Readonly<{ pullRequest: PullRequestData; checks: PullRequestChecksObservation }>>;
   preflightFormalReview?(pr: PullRequestRef): Promise<void>;
   /** POSTs an issue comment on the pull request; returns its id. */
   createIssueComment?(pr: PullRequestRef, body: string): Promise<number>;
@@ -313,6 +322,15 @@ export function createGhGateway(
         throw error;
       }
     },
+    async getPullRequestCiRefreshObservation(pr, expectedHeadSha, options) {
+      try {
+        return await getPullRequestCiRefreshObservation(run, pr, expectedHeadSha, options, negativeCheckDiagnostics);
+      } catch (error) {
+        const blocked = await tripGate(error);
+        if (blocked) throw blocked;
+        throw error;
+      }
+    },
     async getPullRequestChecks(pr, expectedHeadSha, onHeadRead): Promise<PullRequestChecksObservation> {
       try {
         return await getPullRequestRestChecks(run, pr, expectedHeadSha, undefined, false, onHeadRead);
@@ -405,7 +423,7 @@ export function createGhGateway(
     const after = await gateway.getPullRequest(pr);
     if (after.headRefOid.toLowerCase() !== headSha.toLowerCase())
       throw new Error("Pull request head changed while observing CI");
-    return Object.freeze({ pullRequest: after, checks: Object.freeze([...checks]) });
+    return Object.freeze({ pullRequest: after, checks: copyPullRequestChecksObservation(checks) });
   };
   return gateway;
 }

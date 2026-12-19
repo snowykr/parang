@@ -3,6 +3,7 @@ import type { DashboardJob } from "../http/dashboard.js";
 import type {
   DashboardCancellationTarget,
   DashboardReviewExecution,
+  PublicationPrePostDisposition,
   PublicReviewState,
   QueuedWaitReason,
 } from "../storage/repository-types.js";
@@ -83,6 +84,8 @@ export type ControlReviewJob = Omit<DashboardJob, "pullRequestUrl"> & {
     readonly state: string;
     readonly target: string | null;
     readonly verdict: string;
+    /** Present only for a validated native review pair before any POST boundary. */
+    readonly prePostDisposition?: PublicationPrePostDisposition;
   };
 };
 export interface ControlReviewFilter {
@@ -100,6 +103,13 @@ export type ControlObservedHead =
       readonly source: "request_observation" | "ci_observation" | "accepted_job";
     }
   | { readonly sha: null; readonly observedAt: string; readonly source: "ambiguous" };
+/** Inspection-only proof that the local review request stayed visible and unchanged during a read. */
+export interface ControlReviewRequestVisibility {
+  readonly active: boolean;
+  /** The exact head of the local request, even when a newer CI observation supplies the observed head. */
+  readonly headSha: string;
+  readonly generation: string;
+}
 export interface ControlReviewReader {
   repository(
     host: string,
@@ -109,6 +119,8 @@ export interface ControlReviewReader {
   list(filter: ControlReviewFilter): readonly ControlReviewJob[];
   get(jobId: string): ControlReviewJob | undefined;
   observedHead(repositoryId: string, pullRequestNumber: number): ControlObservedHead | null;
+  /** Optional for non-database readers; the SQLite reader supplies the inspection visibility fence. */
+  inspectionRequestVisibility?(repositoryId: string, pullRequestNumber: number): ControlReviewRequestVisibility | null;
   /** Every durable attempt, newest start first, through the sanitized dashboard Reviews projection. */
   attempts(filter: ControlReviewAttemptFilter): readonly DashboardReviewExecution[];
 }
@@ -118,6 +130,42 @@ export interface ControlReviewAttemptFilter {
   readonly limit: number;
   readonly offset: number;
 }
+
+/** The bounded local identity passed to an explicit `review.status --inspect-ci` read-only GitHub check. */
+export interface CiInspectionRequest {
+  readonly repository: {
+    readonly id: string;
+    readonly host: string;
+    readonly owner: string;
+    readonly name: string;
+  };
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string | null;
+  readonly observedAt: string;
+}
+
+/** One bounded diagnostic, or unknown when GitHub could not confirm the queued-check explanation. */
+export type CiInspection =
+  | {
+      readonly status: "confirmed";
+      readonly reason: "queued_check_in_successful_actions_attempt";
+      readonly check: { readonly name: string; readonly link: string | null };
+      readonly workflowRunLink: string | null;
+      readonly observedAt: string;
+      readonly message: string;
+    }
+  | {
+      readonly status: "unknown";
+      readonly reason: null;
+      readonly check: null;
+      readonly workflowRunLink: null;
+      readonly observedAt: string;
+      readonly message: null;
+    };
+
+/** Explicit, read-only CI inspection capability injected into the control service. */
+export type CiInspector = (request: CiInspectionRequest) => Promise<CiInspection>;
 
 /** The attempt history page bounds of `review.attempts`. */
 export const reviewAttemptsDefaultLimit = 200;

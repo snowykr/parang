@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { sha256Hex } from "../src/contracts/canonical.js";
-import { ComputeAgentChannel } from "../src/runtime/compute-agent-channel.js";
+import { COMPUTE_REQUIRED_CAPABILITIES, ComputeAgentChannel } from "../src/runtime/compute-agent-channel.js";
 import type { ComputeSshSession } from "../src/runtime/compute-ssh.js";
 import {
   encodeReviewAgentFrame,
@@ -108,6 +108,11 @@ test("aborted writes release callers without releasing in-flight capacity or det
   expect(writes.map((message) => message.type)).toEqual(["direct_prepare", "cancel", "direct_prepare"]);
   expect(closeCount).toBe(0);
   await channel.close();
+});
+
+test("required capabilities include the review progress extension protocol", () => {
+  expect(COMPUTE_REQUIRED_CAPABILITIES).toContain("review_progress_extension_v1");
+  expect(new Set(COMPUTE_REQUIRED_CAPABILITIES).size).toBe(COMPUTE_REQUIRED_CAPABILITIES.length);
 });
 
 test("pre-aborted sends never enter the transport", async () => {

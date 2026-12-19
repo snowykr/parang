@@ -6,12 +6,7 @@ import { DEFAULT_GJC_PRESET, resolveValidatedGjcPreset } from "../src/config/gjc
 import { ConfigError, githubApiHost, loadConfigText, parseConfig, parseRepository } from "../src/config/load.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { validateConfiguredGjcPreset } from "../src/runtime/gjc-profiles.js";
-import {
-  bunCommandRunner,
-  ciProofPassed,
-  ciStatus,
-  isReviewGeneratedCheck,
-} from "../src/runtime/production-command.js";
+import { bunCommandRunner, evaluateCi, isReviewGeneratedCheck } from "../src/runtime/production-command.js";
 import { makeAutoSelfReviewEpoch } from "../src/storage/repository-types.js";
 
 test("GJC has one global preset and rejects per-axis execution selectors", () => {
@@ -243,21 +238,35 @@ test("auto-self epochs reject incomplete principal and exact-head evidence", () 
   }
 });
 
-test("required CI proof rejects absent or duplicate required checks while optional gating checks remain mandatory", () => {
+test("GitHub's verdict and configured named-check policy are independent, fingerprinted evidence", () => {
   const policy = { requirePassedCi: true, requiredCiChecks: ["unit"] };
   const passing = { name: "unit", state: "SUCCESS", bucket: "pass" };
-  expect(ciProofPassed(policy, [])).toBeFalse();
-  expect(ciStatus(policy, [])).toBe("PENDING");
-  expect(ciProofPassed(policy, [passing, { name: "optional", state: "SUCCESS", bucket: "pass" }])).toBeTrue();
-  expect(ciProofPassed(policy, [passing, { name: "optional", state: "PENDING", bucket: "pending" }])).toBeFalse();
-  expect(ciStatus(policy, [passing, { name: "optional", state: "PENDING", bucket: "pending" }])).toBe("PENDING");
-  expect(ciProofPassed(policy, [passing, passing])).toBeFalse();
-  expect(ciStatus(policy, [passing, passing])).toBe("PENDING");
-  expect(
-    ciProofPassed(policy, [passing, { name: "platform-not-applicable", state: "SKIPPED", bucket: "skipping" }]),
-  ).toBeTrue();
-  expect(ciStatus(policy, [passing, { name: "informational", state: "NEUTRAL", bucket: "skipping" }])).toBe("PASSED");
-  expect(ciProofPassed({ requirePassedCi: true, requiredCiChecks: [] }, [])).toBeFalse();
+  const observed = (
+    rollupState: import("../src/storage/repository-types.js").CiRollupState,
+    checks: (typeof passing)[] = [passing],
+  ) => evaluateCi(policy, "a".repeat(40), "b".repeat(40), Object.assign(checks, { rollupState }));
+  expect(() => evaluateCi(policy, "a".repeat(40), "b".repeat(40), [passing])).toThrow("rollup");
+  expect(observed("SUCCESS", [])).toMatchObject({ status: "PENDING", ciPolicyResult: "NO_EVIDENCE" });
+  expect(observed("SUCCESS", [{ ...passing, name: "other" }])).toMatchObject({
+    status: "PENDING",
+    ciPolicyResult: "MISSING",
+  });
+  expect(observed("SUCCESS", [passing, passing])).toMatchObject({ status: "PENDING", ciPolicyResult: "DUPLICATE" });
+  expect(observed("SUCCESS", [{ ...passing, state: "CANCELLED", bucket: "cancel" }])).toMatchObject({
+    status: "PENDING",
+    ciPolicyResult: "UNSATISFIED",
+  });
+  for (const state of ["SKIPPED", "NEUTRAL"])
+    expect(observed("SUCCESS", [{ ...passing, state, bucket: "skipping" }]).status).toBe("PASSED");
+  const checks = [passing, { name: "optional", state: "CANCELLED", bucket: "cancel" }];
+  expect(observed("SUCCESS", checks).status).toBe("PASSED");
+  expect(observed("PENDING", checks).status).toBe("PENDING");
+  expect(observed("ERROR", checks).status).toBe("FAILED");
+  expect(observed(null, []).status).toBe("PENDING");
+  const fingerprints = (["SUCCESS", "FAILURE", "PENDING", "EXPECTED", "ERROR"] as const).map(
+    (state) => observed(state).ciFingerprint,
+  );
+  expect(new Set(fingerprints).size).toBe(fingerprints.length);
 });
 
 test("needs-human CI checks are excluded from review authorization", () => {
@@ -265,8 +274,16 @@ test("needs-human CI checks are excluded from review authorization", () => {
   const passing = { name: "unit", state: "SUCCESS", bucket: "pass" };
   const approvalWaiting = { name: "PR contract bootstrap", state: "FAILURE", bucket: "fail", needsHuman: true };
   const exactHeadApproval = { name: "Validate exact-head PR contract", state: "FAILURE", bucket: "fail" };
-  expect(ciProofPassed(policy, [passing, approvalWaiting, exactHeadApproval])).toBeFalse();
-  expect(ciStatus(policy, [passing, approvalWaiting, exactHeadApproval])).toBe("FAILED");
+  const checks = Object.assign([passing, approvalWaiting, exactHeadApproval], { rollupState: "FAILURE" as const });
+  expect(evaluateCi(policy, "a".repeat(40), "b".repeat(40), checks).status).toBe("FAILED");
+  expect(
+    evaluateCi(
+      policy,
+      "a".repeat(40),
+      "b".repeat(40),
+      Object.assign([approvalWaiting], { rollupState: "SUCCESS" as const }),
+    ),
+  ).toMatchObject({ status: "PENDING", ciPolicyResult: "NO_EVIDENCE" });
   expect(isReviewGeneratedCheck(approvalWaiting)).toBeTrue();
   expect(isReviewGeneratedCheck(exactHeadApproval)).toBeTrue();
   expect(isReviewGeneratedCheck(passing)).toBeFalse();

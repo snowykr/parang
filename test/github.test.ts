@@ -224,6 +224,7 @@ test("GitHub account IDs require canonical positive decimal numeric source token
 
 function rollupResponse(
   contexts: readonly Record<string, unknown>[] | null,
+  rollupState: "SUCCESS" | "FAILURE" | "ERROR" | "PENDING" | "EXPECTED",
   commitOid = HEAD_SHA,
   headRefOid = HEAD_SHA,
 ): string {
@@ -243,6 +244,7 @@ function rollupResponse(
                     contexts === null
                       ? null
                       : {
+                          state: rollupState,
                           contexts: {
                             pageInfo: { hasNextPage: false, endCursor: null },
                             nodes: contexts.map((context, index) =>
@@ -322,27 +324,30 @@ test("routine pull request checks use the PR rollup and selected failed-run diag
     if (input.args[1] === "graphql")
       return {
         exitCode: 0,
-        stdout: rollupResponse([
-          {
-            __typename: "CheckRun",
-            databaseId: 123,
-            name: "unit",
-            status: "COMPLETED",
-            conclusion: "FAILURE",
-            detailsUrl: "https://ci/unit",
-            checkSuite: null,
-          },
-          {
-            __typename: "CheckRun",
-            databaseId: 124,
-            name: "lint",
-            startedAt: "2026-08-31T08:00:01Z",
-            status: "IN_PROGRESS",
-            conclusion: null,
-            detailsUrl: "https://ci/lint",
-            checkSuite: null,
-          },
-        ]),
+        stdout: rollupResponse(
+          [
+            {
+              __typename: "CheckRun",
+              databaseId: 123,
+              name: "unit",
+              status: "COMPLETED",
+              conclusion: "FAILURE",
+              detailsUrl: "https://ci/unit",
+              checkSuite: null,
+            },
+            {
+              __typename: "CheckRun",
+              databaseId: 124,
+              name: "lint",
+              startedAt: "2026-08-31T08:00:01Z",
+              status: "IN_PROGRESS",
+              conclusion: null,
+              detailsUrl: "https://ci/lint",
+              checkSuite: null,
+            },
+          ],
+          "FAILURE",
+        ),
         stderr: "",
       };
     if (input.args[1] === "repos/acme/widget/check-runs/123")
@@ -499,7 +504,10 @@ test("pull request checks are parsed from the GraphQL status-check rollup", asyn
     if (input.args[0] === "api" && input.args[1] === "graphql")
       return {
         exitCode: 0,
-        stdout: rollupResponse([{ __typename: "StatusContext", context: "Test", state: "PENDING", targetUrl: null }]),
+        stdout: rollupResponse(
+          [{ __typename: "StatusContext", context: "Test", state: "PENDING", targetUrl: null }],
+          "PENDING",
+        ),
         stderr: "",
       };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
@@ -635,7 +643,7 @@ test("a rollup with no contexts is treated as an empty check list", async () => 
     if (input.args[0] === "pr" && input.args[1] === "view")
       return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
     if (input.args[0] === "api" && input.args[1] === "graphql")
-      return { exitCode: 0, stdout: rollupResponse(null), stderr: "" };
+      return { exitCode: 0, stdout: rollupResponse(null, "SUCCESS"), stderr: "" };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
 
@@ -654,32 +662,35 @@ test("all non-completed GraphQL check runs are marked running", async () => {
     if (input.args[0] === "api" && input.args[1] === "graphql")
       return {
         exitCode: 0,
-        stdout: rollupResponse([
-          {
-            __typename: "CheckRun",
-            name: "running",
-            status: "IN_PROGRESS",
-            conclusion: null,
-            detailsUrl: null,
-            checkSuite: null,
-          },
-          {
-            __typename: "CheckRun",
-            name: "queued",
-            status: "QUEUED",
-            conclusion: null,
-            detailsUrl: null,
-            checkSuite: null,
-          },
-          {
-            __typename: "CheckRun",
-            name: "waiting",
-            status: "WAITING",
-            conclusion: null,
-            detailsUrl: null,
-            checkSuite: null,
-          },
-        ]),
+        stdout: rollupResponse(
+          [
+            {
+              __typename: "CheckRun",
+              name: "running",
+              status: "IN_PROGRESS",
+              conclusion: null,
+              detailsUrl: null,
+              checkSuite: null,
+            },
+            {
+              __typename: "CheckRun",
+              name: "queued",
+              status: "QUEUED",
+              conclusion: null,
+              detailsUrl: null,
+              checkSuite: null,
+            },
+            {
+              __typename: "CheckRun",
+              name: "waiting",
+              status: "WAITING",
+              conclusion: null,
+              detailsUrl: null,
+              checkSuite: null,
+            },
+          ],
+          "PENDING",
+        ),
         stderr: "",
       };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
@@ -701,16 +712,19 @@ test("stale check runs in the current rollup do not remain running", async () =>
     if (input.args[0] === "api" && input.args[1] === "graphql")
       return {
         exitCode: 0,
-        stdout: rollupResponse([
-          {
-            __typename: "CheckRun",
-            name: "stale",
-            status: "COMPLETED",
-            conclusion: "STALE",
-            detailsUrl: null,
-            checkSuite: null,
-          },
-        ]),
+        stdout: rollupResponse(
+          [
+            {
+              __typename: "CheckRun",
+              name: "stale",
+              status: "COMPLETED",
+              conclusion: "STALE",
+              detailsUrl: null,
+              checkSuite: null,
+            },
+          ],
+          "FAILURE",
+        ),
         stderr: "",
       };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
@@ -727,16 +741,19 @@ test("completed rollup failures remain reviewable when passed-CI policy is disab
     if (input.args[0] === "api" && input.args[1] === "graphql")
       return {
         exitCode: 0,
-        stdout: rollupResponse([
-          {
-            __typename: "CheckRun",
-            name: "failure",
-            status: "COMPLETED",
-            conclusion: "FAILURE",
-            detailsUrl: "https://ci.example/failure",
-            checkSuite: null,
-          },
-        ]),
+        stdout: rollupResponse(
+          [
+            {
+              __typename: "CheckRun",
+              name: "failure",
+              status: "COMPLETED",
+              conclusion: "FAILURE",
+              detailsUrl: "https://ci.example/failure",
+              checkSuite: null,
+            },
+          ],
+          "FAILURE",
+        ),
         stderr: "",
       };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
@@ -775,6 +792,7 @@ test("status-check rollup contexts are paginated from the pinned commit", async 
                         id: "commit-id",
                         oid: HEAD_SHA,
                         statusCheckRollup: {
+                          state: "FAILURE",
                           contexts: {
                             pageInfo: { hasNextPage: true, endCursor: "cursor-1" },
                             nodes: [
@@ -802,6 +820,7 @@ test("status-check rollup contexts are paginated from the pinned commit", async 
             node: {
               oid: HEAD_SHA,
               statusCheckRollup: {
+                state: "FAILURE",
                 contexts: {
                   pageInfo: { hasNextPage: false, endCursor: null },
                   nodes: [{ __typename: "StatusContext", context: "second", state: "FAILURE", targetUrl: null }],
@@ -835,7 +854,7 @@ test("GraphQL rollup errors and head mismatches fail closed", async () => {
 
   const mismatch = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
-    stdout: rollupResponse([], "b".repeat(40)),
+    stdout: rollupResponse([], "SUCCESS", "b".repeat(40)),
     stderr: "",
   }));
   await expect(mismatch.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow(

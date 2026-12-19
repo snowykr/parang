@@ -15,6 +15,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
@@ -316,6 +317,7 @@ function queueOneReview(repositories: Repositories): string {
     defaultBranch: "main",
     enabled: true,
     githubHost: "github.com",
+    requirePassedCi: true,
   };
   seedRepositories(repositories, [repository]);
   const job = repositories.recordCiAndEnqueue("widget", 7, "a".repeat(40), "PASSED", undefined, {
@@ -324,6 +326,7 @@ function queueOneReview(repositories: Repositories): string {
     policyDigest: gjcReviewPolicyDigest(),
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
+    ...ciProof("SUCCESS", "SATISFIED"),
   });
   if (!job) throw new Error("expected a queued review");
   return job.id;

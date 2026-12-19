@@ -42,6 +42,11 @@ const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = sha256Hex("notice-storage-config");
 const policyDigest = sha256Hex("notice-storage-policy");
+const ciProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
 const publisher: CheckoutPolicyNoticePublisher = {
   publisherUserId: "1234",
   publisherHost: "github.com",
@@ -149,19 +154,22 @@ function fixture(authority: "assignment" | "manual" = "assignment", path = ":mem
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
     };
+    const status = options.status ?? "PASSED";
+    const observationPolicy =
+      status === "PASSED" ? { reviewConfigId, policyDigest, ...ciProof } : { reviewConfigId, policyDigest };
     const enqueue = () =>
       repositories.recordCiAndEnqueue(
         repositoryId,
         pr,
         head,
-        options.status ?? "PASSED",
+        status,
         undefined,
         identity,
         false,
         options.retry === true,
         0,
         identity.ciFingerprint,
-        identity,
+        observationPolicy,
         options.retry ? "manual" : authority,
       );
     if (options.retry) {
@@ -593,7 +601,7 @@ describe("checkout-policy notice atomic admission", () => {
   });
 
   test("migration 99 preserves 98 and does not backfill genuine historical blocks or generic failures", () => {
-    expect(SCHEMA_VERSION).toBe(121);
+    expect(SCHEMA_VERSION).toBe(124);
     const migration98 = migrations.find((migration) => migration.version === 98);
     const migration99 = migrations.find((migration) => migration.version === 99);
     expect(migration98?.sql).toContain("CREATE TABLE review_checkout_policy_blocks_v1");
@@ -808,15 +816,27 @@ describe("checkout-policy notice normal-review request epoch isolation", () => {
   }
 
   function rediscover(f: ReturnType<typeof fixture>, job: LiveJob, requestEpoch: string) {
-    return f.repositories.recordCiAndEnqueue(repositoryId, pr, headSha, "PASSED", undefined, {
-      baseSha,
-      reviewConfigId,
-      policyDigest,
-      requestEpoch,
-      ciFingerprint: sha256Hex("changed CI must not bypass answered or unresolved publication"),
-      observedDescriptionDigest: job.observedDescriptionDigest,
-      projectionDigest: job.projectionDigest,
-    });
+    return f.repositories.recordCiAndEnqueue(
+      repositoryId,
+      pr,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        baseSha,
+        reviewConfigId,
+        policyDigest,
+        requestEpoch,
+        ciFingerprint: sha256Hex("changed CI must not bypass answered or unresolved publication"),
+        observedDescriptionDigest: job.observedDescriptionDigest,
+        projectionDigest: job.projectionDigest,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      { reviewConfigId, policyDigest, ...ciProof },
+    );
   }
 
   for (const target of ["formal_review", "pr_comment"] as const) {
