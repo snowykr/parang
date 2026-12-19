@@ -3424,13 +3424,13 @@ export class RepositoryWork extends RepositoryLifecycle {
    */
   recordReviewExtensionGrant(input: ReviewExtensionGrantInput): ReviewExtensionGrantRecord | null {
     const enteredAtMonotonicMs = performance.now();
-    const enteredAtWallMs = Date.now();
     return this.database.transaction(() => {
       if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+      const suppliedNowMs = input.now;
       const elapsedSinceEntryMs = (): number =>
-        Math.max(0, Math.floor(performance.now() - enteredAtMonotonicMs), Date.now() - enteredAtWallMs);
-      const suppliedNowMs = input.now ?? enteredAtWallMs;
-      const nowMs = suppliedNowMs + elapsedSinceEntryMs();
+        typeof suppliedNowMs === "number" ? Math.max(0, Math.floor(performance.now() - enteredAtMonotonicMs)) : 0;
+      const nowMs =
+        typeof suppliedNowMs === "number" ? suppliedNowMs + elapsedSinceEntryMs() : (suppliedNowMs ?? Date.now());
       const valid =
         reviewExtensionIdentity(input.jobId) &&
         reviewExtensionIdentity(input.claimToken) &&
@@ -3552,7 +3552,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           return null;
         }
       }
-      const decisionNowMs = suppliedNowMs + elapsedSinceEntryMs();
+      const decisionNowMs = typeof suppliedNowMs === "number" ? suppliedNowMs + elapsedSinceEntryMs() : nowMs;
       if (decisionNowMs < clock.deadline_ms) return null;
       if (decisionNowMs >= clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
         this.recordReviewExtensionDecisionRejection(
