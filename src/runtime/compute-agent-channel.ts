@@ -13,6 +13,7 @@ export const COMPUTE_REQUIRED_CAPABILITIES = [
   "operator-requeue-v1",
   "execution-clock-v1",
   "direct-source-v1",
+  "review_progress_extension_v1",
 ] as const;
 export function computeRuntimeDigest(runtimeVersion: string, sdkVersion: string): string {
   return sha256Hex(canonicalizeJson({ runtimeVersion, sdkVersion }));

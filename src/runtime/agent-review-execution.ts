@@ -28,6 +28,7 @@ import {
   type ReviewAgentDrainReceipt,
   type ReviewAgentResult,
   type ReviewAttemptDescriptor,
+  type ReviewProgressStatus,
   reviewAttemptDescriptorDigest,
   reviewResultRejectionDiagnostic,
 } from "./review-agent-protocol.js";
@@ -44,6 +45,8 @@ export interface AgentReviewExecutionInput {
   readonly retainResult?: (result: ReviewAgentResult) => void;
   /** Commit attributable operator cancellation after native custody has drained. */
   readonly retainOperatorStopped?: (proof: ReviewAgentDrainProof) => void;
+  /** Exact-attempt host progress checker registration/cleanup; synchronous and side-effect free. */
+  readonly registerProgressCheck?: (check: (() => ReviewProgressStatus) | undefined) => void;
 }
 export interface AgentReviewExecutionOutput {
   readonly result: ReviewAgentResult | null;
@@ -970,7 +973,13 @@ export function createAgentReviewExecutor(options: {
         [...owner.checks].some((alive) => alive())
       );
     },
-    execute: async ({ descriptor, signal: callerSignal, retainResult, retainOperatorStopped }) => {
+    execute: async ({
+      descriptor,
+      signal: callerSignal,
+      retainResult,
+      retainOperatorStopped,
+      registerProgressCheck,
+    }) => {
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const disk = diskGuard(callerSignal);
       const { signal } = disk;
@@ -1038,54 +1047,68 @@ export function createAgentReviewExecutor(options: {
           diagnostics.stage("session");
         } catch {}
         analysisStarted = true;
-        await runGjcReviewSession({
-          runner,
-          cwd: checkout,
-          agentDir: options.agentDir,
-          preset: descriptor.preset,
-          pullRequestUrl: descriptor.pullRequestUrl,
-          headSha: descriptor.headSha,
-          baseSha: descriptor.baseSha,
-          readonlyContext: descriptor.admittedContext,
-          environment: cleanEnvironment,
-          signal,
-          temporaryRoot: join(options.runtimeRoot, "tmp"),
-          ...observation,
-          diagnostics: {
-            executionPath: diagnostics.executionPath,
-            closeWithoutResult: () => {
-              analysisClosedWithoutResult = true;
+        let progressCheckRegistered = false;
+        try {
+          await runGjcReviewSession({
+            runner,
+            cwd: checkout,
+            agentDir: options.agentDir,
+            preset: descriptor.preset,
+            pullRequestUrl: descriptor.pullRequestUrl,
+            headSha: descriptor.headSha,
+            baseSha: descriptor.baseSha,
+            readonlyContext: descriptor.admittedContext,
+            environment: cleanEnvironment,
+            signal,
+            temporaryRoot: join(options.runtimeRoot, "tmp"),
+            ...observation,
+            ...(registerProgressCheck === undefined
+              ? {}
+              : {
+                  onProgressCheckReady: (check: () => ReviewProgressStatus) => {
+                    if (signal.aborted) return;
+                    progressCheckRegistered = true;
+                    registerProgressCheck(check);
+                  },
+                }),
+            diagnostics: {
+              executionPath: diagnostics.executionPath,
+              closeWithoutResult: () => {
+                analysisClosedWithoutResult = true;
+              },
+              retainTerminalAnalysis: (text) => {
+                if (Buffer.byteLength(text) > descriptor.limits.outputBytes)
+                  throw new GjcReviewSessionExitError("Terminal analysis exceeds admitted output budget");
+                const fd = openSync(
+                  join(options.runtimeRoot, "diagnostics", `${descriptor.attemptId}.analysis.json`),
+                  constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+                  0o600,
+                );
+                try {
+                  writeFileSync(fd, JSON.stringify({ descriptorDigest, analysis: text }));
+                  fsyncSync(fd);
+                } finally {
+                  closeSync(fd);
+                }
+                const directory = openSync(
+                  join(options.runtimeRoot, "diagnostics"),
+                  constants.O_RDONLY | constants.O_DIRECTORY,
+                );
+                try {
+                  fsyncSync(directory);
+                } finally {
+                  closeSync(directory);
+                }
+                diagnostics!.captureResult(text);
+                analysis = text;
+              },
+              rejectTerminalResult: (reason, observedBytes, declaredBytes) =>
+                diagnostics!.rejectTerminalResult(reason, observedBytes, declaredBytes),
             },
-            retainTerminalAnalysis: (text) => {
-              if (Buffer.byteLength(text) > descriptor.limits.outputBytes)
-                throw new GjcReviewSessionExitError("Terminal analysis exceeds admitted output budget");
-              const fd = openSync(
-                join(options.runtimeRoot, "diagnostics", `${descriptor.attemptId}.analysis.json`),
-                constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-                0o600,
-              );
-              try {
-                writeFileSync(fd, JSON.stringify({ descriptorDigest, analysis: text }));
-                fsyncSync(fd);
-              } finally {
-                closeSync(fd);
-              }
-              const directory = openSync(
-                join(options.runtimeRoot, "diagnostics"),
-                constants.O_RDONLY | constants.O_DIRECTORY,
-              );
-              try {
-                fsyncSync(directory);
-              } finally {
-                closeSync(directory);
-              }
-              diagnostics!.captureResult(text);
-              analysis = text;
-            },
-            rejectTerminalResult: (reason, observedBytes, declaredBytes) =>
-              diagnostics!.rejectTerminalResult(reason, observedBytes, declaredBytes),
-          },
-        });
+          });
+        } finally {
+          if (progressCheckRegistered) registerProgressCheck?.(undefined);
+        }
         if (analysis === undefined || Buffer.byteLength(analysis) > descriptor.limits.outputBytes)
           throw new GjcReviewSessionExitError("Analysis exceeded admitted output budget or terminal payload missing");
         try {

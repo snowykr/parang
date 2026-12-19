@@ -14,6 +14,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { ciRollupChecks } from "./fixtures/ci-rollup.js";
 
 const head = (digit: string): string => digit.repeat(40);
 const repository = {
@@ -89,7 +90,7 @@ function gatewayFor(
       if (!value) throw new Error(`missing PR ${pr.number}`);
       return value;
     },
-    getPullRequestChecks: async () => [],
+    getPullRequestChecks: async () => ciRollupChecks(null, []),
     getPullRequestReviews: async (pr) => reviews.get(pr.number) ?? [],
     getPullRequestReviewRequests: async (pr) => {
       if (requestTimes.has(pr.number)) {

@@ -12,10 +12,14 @@ import {
   REVIEW_AGENT_MAX_DIAGNOSTIC_BYTES,
   REVIEW_AGENT_MAX_FRAME_BYTES,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
+  REVIEW_PROGRESS_EXTENSION_MS,
+  REVIEW_PROGRESS_REASONS,
+  REVIEW_PROGRESS_VERDICTS,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
   type ReviewAgentResult,
   type ReviewAttemptDescriptor,
+  type ReviewProgressStatus,
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
   reviewResultRejectionDiagnostic,
@@ -198,6 +202,42 @@ function messages(): ReviewAgentMessage[] {
     },
     { version: 1, type: "authorize", ...attempt, agentIncarnation: "boot-1", authorizationMs: 60_000 },
     { version: 1, type: "progress", ...attempt, message: "critic active" },
+    { version: 1, type: "status_request", ...attempt, agentIncarnation: "boot-1", nonce: "nonce-1" },
+    {
+      version: 1,
+      type: "status_response",
+      ...attempt,
+      agentIncarnation: "boot-1",
+      nonce: "nonce-1",
+      verdict: "running",
+      producerSeq: 2,
+      milestoneSeq: 1,
+      milestoneAgeMs: 500,
+      reason: "qualifying_progress",
+      phase: "tool_running",
+    },
+    {
+      version: 1,
+      type: "extension_grant",
+      ...attempt,
+      agentIncarnation: "boot-1",
+      nonce: "nonce-1",
+      producerSeq: 2,
+      milestoneSeq: 1,
+      grantId: "grant-1",
+      extensionMs: 1_800_000,
+    },
+    {
+      version: 1,
+      type: "extension_ack",
+      ...attempt,
+      agentIncarnation: "boot-1",
+      nonce: "nonce-1",
+      producerSeq: 2,
+      milestoneSeq: 1,
+      grantId: "grant-1",
+      extensionMs: 1_800_000,
+    },
     { version: 1, type: "cancel", ...attempt, reason: "stop" },
     { version: 1, type: "cancel_ack", ...attempt, state: "cancelling" },
     {
@@ -663,4 +703,205 @@ test("a valid rejection token is refused on any category except analysis_process
     }
     expect(() => parseReviewAgentResult({ ...result(), diagnostic })).toThrow();
   }
+});
+
+const PROGRESS_PHASES = [
+  "unknown",
+  "model_wait_or_stream",
+  "tool_running",
+  "awaiting_children",
+  "retry_backoff",
+  "validating_or_finalizing",
+  "terminal",
+] as const;
+
+test("progress status messages bind the exact attempt identity and enforce closed flat status fields", () => {
+  expect([...REVIEW_PROGRESS_VERDICTS]).toEqual(["running", "stale", "unknown", "terminal"]);
+  expect([...REVIEW_PROGRESS_REASONS]).toEqual([
+    "qualifying_progress",
+    "no_qualifying_progress",
+    "missing",
+    "uncorrelatable",
+    "producer_stale",
+    "unreachable",
+    "terminal_result",
+  ]);
+  const binding = {
+    attemptId: "claim-1",
+    descriptorDigest: "a".repeat(64),
+    agentIncarnation: "boot-1",
+    nonce: "nonce-1",
+  };
+  const request = { version: 1 as const, type: "status_request" as const, ...binding };
+  expect(parseReviewAgentMessage(request)).toEqual(request);
+  expect(new ReviewAgentFrameDecoder().push(encodeReviewAgentFrame(request))).toEqual([request]);
+  const valid: ReviewProgressStatus = {
+    verdict: "running",
+    producerSeq: 7,
+    milestoneSeq: 3,
+    milestoneAgeMs: 1200,
+    reason: "qualifying_progress",
+    phase: "tool_running",
+  };
+  const response = { version: 1 as const, type: "status_response" as const, ...binding, ...valid };
+  expect(parseReviewAgentMessage(response)).toEqual(response);
+  expect(new ReviewAgentFrameDecoder().push(encodeReviewAgentFrame(response))).toEqual([response]);
+  expect(parseReviewAgentMessage({ ...response, milestoneAgeMs: null })).toEqual({
+    ...response,
+    milestoneAgeMs: null,
+  });
+  for (const verdict of REVIEW_PROGRESS_VERDICTS)
+    expect(parseReviewAgentMessage({ ...response, verdict })).toEqual({ ...response, verdict });
+  for (const reason of REVIEW_PROGRESS_REASONS)
+    expect(parseReviewAgentMessage({ ...response, reason })).toEqual({ ...response, reason });
+  for (const phase of PROGRESS_PHASES)
+    expect(parseReviewAgentMessage({ ...response, phase })).toEqual({ ...response, phase });
+  for (const mutation of [
+    { verdict: "progress" },
+    { verdict: "RUNNING" },
+    { reason: "stale" },
+    { reason: "qualifying_progress " },
+    { phase: "thinking" },
+    { producerSeq: -1 },
+    { producerSeq: 0.5 },
+    { producerSeq: Number.MAX_SAFE_INTEGER + 1 },
+    { milestoneSeq: -1 },
+    { milestoneSeq: 1.5 },
+    { milestoneAgeMs: -1 },
+    { milestoneAgeMs: 1.5 },
+    { milestoneAgeMs: "1200" },
+    { nonce: "" },
+    { nonce: "nonce 1" },
+    { agentIncarnation: "" },
+    { attemptId: "claim 1" },
+    { descriptorDigest: "A".repeat(64) },
+    { extra: true },
+  ])
+    expect(() => parseReviewAgentMessage({ ...response, ...mutation })).toThrow();
+  expect(() => parseReviewAgentMessage({ ...response, version: 2 })).toThrow("version");
+  const { verdict: _verdict, ...missingVerdict } = response;
+  expect(() => parseReviewAgentMessage(missingVerdict)).toThrow("Missing or unknown protocol field");
+  const { nonce: _nonce, ...missingNonce } = request;
+  expect(() => parseReviewAgentMessage(missingNonce)).toThrow("Missing or unknown protocol field");
+  expect(() => parseReviewAgentMessage({ ...request, producerSeq: 1 })).toThrow("Missing or unknown protocol field");
+  expect(() => parseReviewAgentMessage({ ...request, nonce: "../bad" })).toThrow();
+  expect(() => parseReviewAgentMessage({ ...request, agentIncarnation: "" })).toThrow();
+});
+
+test("extension grants and ACKs bind the full request identity and exact 30-minute grant fields", () => {
+  expect(REVIEW_PROGRESS_EXTENSION_MS).toBe(1_800_000);
+  const binding = {
+    attemptId: "claim-1",
+    descriptorDigest: "a".repeat(64),
+    agentIncarnation: "boot-1",
+    nonce: "nonce-1",
+  };
+  const fields = {
+    producerSeq: 4,
+    milestoneSeq: 2,
+    grantId: "grant-1",
+    extensionMs: REVIEW_PROGRESS_EXTENSION_MS,
+  } as const;
+  const grant = { version: 1 as const, type: "extension_grant" as const, ...binding, ...fields };
+  const ack = { version: 1 as const, type: "extension_ack" as const, ...binding, ...fields };
+  for (const message of [grant, ack]) {
+    expect(parseReviewAgentMessage(message)).toEqual(message);
+    expect(new ReviewAgentFrameDecoder().push(encodeReviewAgentFrame(message))).toEqual([message]);
+    for (const mutation of [
+      { extensionMs: 1_799_999 },
+      { extensionMs: 1_800_001 },
+      { extensionMs: "1800000" },
+      { producerSeq: -1 },
+      { producerSeq: 2.5 },
+      { producerSeq: Number.MAX_SAFE_INTEGER + 1 },
+      { milestoneSeq: -1 },
+      { grantId: "" },
+      { grantId: "grant 1" },
+      { nonce: "" },
+      { nonce: "nonce:with space" },
+      { agentIncarnation: "" },
+      { attemptId: "" },
+      { descriptorDigest: "a".repeat(63) },
+      { extra: true },
+    ])
+      expect(() => parseReviewAgentMessage({ ...message, ...mutation })).toThrow();
+    const { extensionMs: _extensionMs, ...missingExtension } = message;
+    expect(() => parseReviewAgentMessage(missingExtension)).toThrow("Missing or unknown protocol field");
+    const { nonce: _nonce, ...missingNonce } = message;
+    expect(() => parseReviewAgentMessage(missingNonce)).toThrow("Missing or unknown protocol field");
+    expect(() => parseReviewAgentMessage({ ...message, version: 2 })).toThrow("version");
+  }
+});
+
+test("inventory entries carry only an exact matching applied extension grant", () => {
+  const attempt = { attemptId: "claim-1", descriptorDigest: "a".repeat(64) };
+  const grant = {
+    ...attempt,
+    agentIncarnation: "boot-1",
+    nonce: "nonce-1",
+    producerSeq: 4,
+    milestoneSeq: 2,
+    grantId: "grant-1",
+    extensionMs: REVIEW_PROGRESS_EXTENSION_MS,
+  } as const;
+  const entry = { ...attempt, state: "running", resultDigest: null, extensionGrant: grant } as const;
+  const ack = { version: 1, type: "reconcile_ack", attempts: [entry] } as const;
+  expect(parseReviewAgentMessage(ack)).toEqual(ack);
+  expect(new ReviewAgentFrameDecoder().push(encodeReviewAgentFrame(ack))).toEqual([ack]);
+  const bare = {
+    version: 1,
+    type: "reconcile_ack",
+    attempts: [{ ...attempt, state: "running", resultDigest: null }],
+  } as const;
+  expect(parseReviewAgentMessage(bare)).toEqual(bare);
+  for (const mutation of [
+    { attemptId: "other" },
+    { descriptorDigest: "b".repeat(64) },
+    { agentIncarnation: "" },
+    { nonce: "" },
+    { producerSeq: -1 },
+    { milestoneSeq: 1.5 },
+    { grantId: "grant 1" },
+    { extensionMs: 1_800_001 },
+    { extensionMs: null },
+    { version: 1 },
+    { type: "extension_grant" },
+    { extra: true },
+  ])
+    expect(() =>
+      parseReviewAgentMessage({ ...ack, attempts: [{ ...entry, extensionGrant: { ...grant, ...mutation } }] }),
+    ).toThrow();
+  const { grantId: _grantId, ...missingGrantId } = grant;
+  expect(() => parseReviewAgentMessage({ ...ack, attempts: [{ ...entry, extensionGrant: missingGrantId }] })).toThrow(
+    "Missing or unknown protocol field",
+  );
+  expect(() => parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [attempt] })).not.toThrow();
+  expect(() =>
+    parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [{ ...attempt, extensionGrant: grant }] }),
+  ).toThrow();
+});
+
+test("hello capabilities reject duplicates and malformed identifiers including the progress extension capability", () => {
+  const hello = {
+    version: 1 as const,
+    type: "hello" as const,
+    environmentId: "ssh-1",
+    agentId: "agent-1",
+    agentIncarnation: "boot-1",
+    runtimeVersion: "0.5.7+linux",
+    sdkVersion: "0.23.0",
+    policyDigest: "d".repeat(64),
+    presets: ["review-luna"],
+    capabilities: ["ready", "review_progress_extension_v1"],
+  };
+  expect(parseReviewAgentMessage(hello)).toEqual(hello);
+  expect(() =>
+    parseReviewAgentMessage({
+      ...hello,
+      capabilities: ["review_progress_extension_v1", "review_progress_extension_v1"],
+    }),
+  ).toThrow("Duplicate");
+  expect(() =>
+    parseReviewAgentMessage({ ...hello, capabilities: ["review_progress_extension_v1", "bad capability"] }),
+  ).toThrow();
 });

@@ -1,10 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import {
   nativeAnalysisDigest,
@@ -26,6 +28,8 @@ import {
   discoverComputeSshEntrypoint,
 } from "../src/runtime/compute-ssh.js";
 import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import {
   type RemoteReviewComputeInput,
   type RemoteReviewDelivery,
@@ -62,11 +66,20 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { startPreparedAttempt } from "./fixtures/review-agent-attempt.js";
+import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
 
 const policyDigest = "a".repeat(64);
 const descriptorDigest = "b".repeat(64);
+type ExecutionClockRecord = NonNullable<ReturnType<NonNullable<ComputeSessionManagerOptions["startExecutionClock"]>>>;
+type ExtensionGrantRecord = NonNullable<
+  ReturnType<NonNullable<ComputeSessionManagerOptions["recordExecutionExtension"]>>
+>;
+type ExtensionRejectionInput = Parameters<
+  NonNullable<ComputeSessionManagerOptions["recordExecutionExtensionRejection"]>
+>[0];
 const result = {
   category: "analysis_completed" as const,
   analysis: '{"untrusted":true}',
@@ -129,6 +142,66 @@ class RegistryFixture {
   probes: ComputeProbeRequest[] = [];
   accepted = new Map<string, RemoteReviewDelivery & { claimToken: string; agentId: string | null }>();
   negatives = new Map<string, Parameters<ComputeSessionManagerOptions["recordNegativeResult"]>[0]>();
+  executionClocks = new Map<string, ExecutionClockRecord>();
+  extensionGrants = new Map<string, ExtensionGrantRecord>();
+  extensionRejections: ExtensionRejectionInput[] = [];
+  recordExecutionClock(input: Parameters<NonNullable<ComputeSessionManagerOptions["startExecutionClock"]>>[0]) {
+    const existing = this.executionClocks.get(input.claimToken);
+    if (existing) return existing;
+    const record: ExecutionClockRecord = {
+      claimToken: input.claimToken,
+      jobId: input.jobId,
+      attempt: 1,
+      environmentId: "remote",
+      descriptorDigest: input.descriptorDigest,
+      agentIncarnation: input.agentIncarnation,
+      startedAtMs: input.startedAtMs,
+      durationMs: input.durationMs,
+      deadlineMs: input.startedAtMs + input.durationMs,
+    };
+    this.executionClocks.set(input.claimToken, record);
+    return record;
+  }
+  recordExtensionGrant(input: Parameters<NonNullable<ComputeSessionManagerOptions["recordExecutionExtension"]>>[0]) {
+    const existing = this.extensionGrants.get(input.claimToken);
+    if (existing) {
+      return existing.descriptorDigest === input.descriptorDigest &&
+        existing.agentIncarnation === input.agentIncarnation &&
+        existing.nonce === input.nonce &&
+        existing.producerSeq === input.producerSeq &&
+        existing.milestoneSeq === input.milestoneSeq &&
+        existing.grantId === input.grantId &&
+        existing.softDeadlineMs === input.softDeadlineMs &&
+        existing.extensionMs === input.extensionMs
+        ? existing
+        : null;
+    }
+    const record: ExtensionGrantRecord = {
+      jobId: input.jobId,
+      claimToken: input.claimToken,
+      attemptId: input.attemptId,
+      descriptorDigest: input.descriptorDigest,
+      agentIncarnation: input.agentIncarnation,
+      nonce: input.nonce,
+      producerSeq: input.producerSeq,
+      milestoneSeq: input.milestoneSeq,
+      grantId: input.grantId,
+      extensionMs: input.extensionMs,
+      softDeadlineMs: input.softDeadlineMs,
+      extensionDeadlineMs: input.softDeadlineMs + input.extensionMs,
+      grantedAtMs: input.softDeadlineMs + 1,
+    };
+    this.extensionGrants.set(input.claimToken, record);
+    return record;
+  }
+  readExtensionGrant(jobId: string, claimToken: string) {
+    const record = this.extensionGrants.get(claimToken);
+    return record && record.jobId === jobId ? record : null;
+  }
+  recordExtensionRejection(input: ExtensionRejectionInput) {
+    this.extensionRejections.push(input);
+    return true;
+  }
   recordNegative(receipt: Parameters<ComputeSessionManagerOptions["recordNegativeResult"]>[0]) {
     const existing = this.negatives.get(receipt.claimToken);
     if (existing) return JSON.stringify(existing) === JSON.stringify(receipt);
@@ -411,6 +484,11 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
     recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
     readOrphanResult: (token) => repositories.readOrphanComputeResult(token),
     recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
+    startExecutionClock: (input) => repositories.startReviewExecutionClock(input),
+    recordExecutionExtension: (input) => repositories.recordReviewExtensionGrant(input),
+    readExecutionExtension: (jobId, claimToken) => repositories.getReviewExtensionGrant(jobId, claimToken),
+    readExecutionDecision: (jobId, claimToken) => repositories.getReviewExtensionDecision(jobId, claimToken),
+    recordExecutionExtensionRejection: (input) => repositories.recordReviewExtensionRejection(input),
   };
 }
 
@@ -2720,6 +2798,7 @@ test.skipIf(process.platform !== "linux").each([
     const ciId = repositories.recordCiSnapshot("repo", 1, "1".repeat(40), "PASSED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     const ci = database.sqlite
       .query<{ authorization_fingerprint: string }, [string]>(
@@ -2903,6 +2982,7 @@ test.skipIf(process.platform !== "linux")(
     const ciId = repositories.recordCiSnapshot("repo", 1, "1".repeat(40), "PASSED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     const { fingerprint } = database.sqlite
       .query<{ fingerprint: string }, [string]>(
@@ -3102,6 +3182,10 @@ function fixture(
       heartbeats.push(token);
       return "renewed";
     },
+    startExecutionClock: (input) => registry.recordExecutionClock(input),
+    recordExecutionExtension: (input) => registry.recordExtensionGrant(input),
+    readExecutionExtension: (jobId, token) => registry.readExtensionGrant(jobId, token),
+    recordExecutionExtensionRejection: (input) => registry.recordExtensionRejection(input),
     resolveEndpoint: async (endpoint) => endpoint,
     probeLanding: async () => ({ landing: input.landing ?? native, unavailableDistributions: [] }),
     connect: async (config) => {
@@ -9396,6 +9480,22 @@ async function divergedExecution(
                 },
           ),
         });
+      if (message.type === "status_request") {
+        transport.emit({
+          version: 1,
+          type: "status_response",
+          attemptId: message.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          agentIncarnation: message.agentIncarnation,
+          nonce: message.nonce,
+          verdict: "stale",
+          producerSeq: 1,
+          milestoneSeq: 1,
+          milestoneAgeMs: null,
+          reason: "no_qualifying_progress",
+          phase: "unknown",
+        });
+      }
       if (message.type === "direct_prepare") {
         clock += prepareMs;
         transport.emit({
@@ -9662,6 +9762,1439 @@ for (const variant of ["expired", "missing", "wrong-duration"] as const) {
     }
   });
 }
+
+type SoftDeadlineVerdict = "running" | "stale" | "unknown" | "terminal";
+type SoftDeadlineStatusRequest = {
+  readonly version: 1;
+  readonly type: "status_request";
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly nonce: string;
+};
+type SoftDeadlineExtensionGrant = {
+  readonly version: 1;
+  readonly type: "extension_grant";
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly agentIncarnation: string;
+  readonly nonce: string;
+  readonly producerSeq: number;
+  readonly milestoneSeq: number;
+  readonly grantId: string;
+  readonly extensionMs: 1_800_000;
+};
+type SoftDeadlineInventoryGrant = Omit<SoftDeadlineExtensionGrant, "version" | "type">;
+type SoftDeadlineTimerEntry = {
+  readonly handle: { unref: () => unknown };
+  readonly due: number;
+  readonly callback: (...args: unknown[]) => void;
+  readonly args: unknown[];
+};
+
+async function softDeadlineWait(condition: () => boolean, timeoutMs = 500): Promise<boolean> {
+  const started = Date.now();
+  while (!condition()) {
+    if (Date.now() - started >= timeoutMs) return false;
+    await Bun.sleep(2);
+  }
+  return true;
+}
+
+async function softDeadlineExecution(
+  input: {
+    readonly executionTimeoutMs?: number;
+    readonly acknowledgeExtension?: boolean;
+    readonly logAttemptEvent?: ComputeSessionManagerOptions["logAttemptEvent"];
+    readonly onStatusRequest?: (
+      request: SoftDeadlineStatusRequest,
+      respond: (verdict: SoftDeadlineVerdict) => void,
+    ) => void;
+  } = {},
+) {
+  const softMs = input.executionTimeoutMs ?? 3_600_000;
+  let clock = 1_000;
+  const offset = 1_700_000_000_000;
+  let requestDigest = "";
+  let softDeadlineAt: number | undefined;
+  let executionClock: { startedAtMs: number; durationMs: number; deadlineMs: number } | undefined;
+  const statusRequests: SoftDeadlineStatusRequest[] = [];
+  const extensionGrants: SoftDeadlineExtensionGrant[] = [];
+  const appliedGrants = new Map<string, SoftDeadlineInventoryGrant>();
+  let expired = 0;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = new Map<unknown, SoftDeadlineTimerEntry>();
+  const flush = async (): Promise<void> => {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    await Bun.sleep(2);
+  };
+  const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 15_000) {
+      const handle: { unref: () => unknown; ref: () => unknown } = { unref: () => handle, ref: () => handle };
+      timers.set(handle, { handle, due: clock + milliseconds, callback, args });
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(((handle: unknown) => {
+    if (timers.delete(handle)) return;
+    originalClearTimeout(handle as ReturnType<typeof setTimeout>);
+  }) as typeof clearTimeout);
+  const respondOn = (transport: TransportFixture, request: SoftDeadlineStatusRequest, verdict: SoftDeadlineVerdict) => {
+    transport.emit({
+      version: 1,
+      type: "status_response",
+      attemptId: request.attemptId,
+      descriptorDigest: request.descriptorDigest,
+      agentIncarnation: request.agentIncarnation,
+      nonce: request.nonce,
+      verdict,
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: verdict === "running" ? 1_000 : null,
+      reason:
+        verdict === "running"
+          ? "qualifying_progress"
+          : verdict === "stale"
+            ? "no_qualifying_progress"
+            : verdict === "terminal"
+              ? "terminal_result"
+              : "missing",
+      phase: verdict === "running" ? "awaiting_children" : verdict === "terminal" ? "terminal" : "unknown",
+    });
+  };
+  const f = fixture({
+    hello: { ...hello, clockSampleMs: offset + clock },
+    options: {
+      monotonicNow: () => clock,
+      responseTimeoutMs: 500,
+      livenessTimeoutMs: 500,
+      reconnectBaseMs: 1,
+      reconnectMaxMs: 2,
+      random: () => 0.5,
+      ...(input.logAttemptEvent === undefined ? {} : { logAttemptEvent: input.logAttemptEvent }),
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((attempt) => ({
+            ...attempt,
+            state: executionClock === undefined ? ("preparing" as const) : ("running" as const),
+            resultDigest: null,
+            ...(executionClock === undefined ? {} : { executionClock }),
+            ...(appliedGrants.has(attempt.attemptId) ? { extensionGrant: appliedGrants.get(attempt.attemptId)! } : {}),
+          })),
+        });
+      if (message.type === "direct_prepare")
+        transport.emit({
+          version: 1,
+          type: "direct_ready",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+        });
+      if (message.type === "direct_start") {
+        requestDigest = message.descriptorDigest;
+        executionClock = {
+          startedAtMs: offset + clock,
+          durationMs: softMs,
+          deadlineMs: offset + clock + softMs,
+        };
+        transport.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: requestDigest,
+          state: "running",
+          executionClock,
+        });
+      }
+      const type = (message as { type: string }).type;
+      if (type === "status_request") {
+        const request = message as unknown as SoftDeadlineStatusRequest;
+        statusRequests.push(request);
+        input.onStatusRequest?.(request, (verdict) => respondOn(transport, request, verdict));
+      } else if (type === "extension_grant") {
+        const grant = message as unknown as SoftDeadlineExtensionGrant;
+        extensionGrants.push(grant);
+        const applied: SoftDeadlineInventoryGrant = {
+          attemptId: grant.attemptId,
+          descriptorDigest: grant.descriptorDigest,
+          agentIncarnation: grant.agentIncarnation,
+          nonce: grant.nonce,
+          producerSeq: grant.producerSeq,
+          milestoneSeq: grant.milestoneSeq,
+          grantId: grant.grantId,
+          extensionMs: grant.extensionMs,
+        };
+        appliedGrants.set(grant.attemptId, applied);
+        if (input.acknowledgeExtension === false) return;
+        transport.emit({
+          version: 1,
+          type: "extension_ack",
+          ...applied,
+        });
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const abort = new AbortController();
+  const completion = f.manager
+    .execute({
+      ...computeInput(await evidence(), abort.signal),
+      executionTimeoutMs: softMs,
+      onExecutionAdmitted: (remaining) => {
+        softDeadlineAt ??= clock + remaining;
+      },
+      onExecutionExpired: () => {
+        expired += 1;
+      },
+    })
+    .catch((error: unknown) => error);
+  await until(
+    () =>
+      executionClock !== undefined && f.registry.reservations[0]!.state === "RUNNING" && softDeadlineAt !== undefined,
+  );
+  await flush();
+  const fireDue = async (): Promise<void> => {
+    for (;;) {
+      const next = [...timers.values()]
+        .filter((entry) => entry.due <= clock)
+        .sort((left, right) => left.due - right.due)[0];
+      if (next === undefined) break;
+      timers.delete(next.handle);
+      next.callback(...next.args);
+      await flush();
+    }
+  };
+  const skipReconcile = () => {
+    const { sessions } = f.manager as unknown as { sessions: Map<string, { lastReconcile: number }> };
+    for (const session of sessions.values()) session.lastReconcile = performance.now();
+  };
+  const advance = async (milliseconds: number, poll = true): Promise<void> => {
+    if (milliseconds < 0) throw new Error("Fake deadline clock cannot move backwards");
+    clock += milliseconds;
+    await flush();
+    await fireDue();
+    if (poll) {
+      skipReconcile();
+      await f.manager.poll();
+      await flush();
+      await fireDue();
+    }
+    await flush();
+  };
+  const advanceTo = async (target: number, poll = true): Promise<void> => {
+    if (target < clock) throw new Error("Fake deadline clock cannot move backwards");
+    await advance(target - clock, poll);
+  };
+  const setClockWithoutFiringTimers = async (target: number): Promise<void> => {
+    if (target < clock) throw new Error("Fake deadline clock cannot move backwards");
+    clock = target;
+    await flush();
+  };
+  return {
+    ...f,
+    abort,
+    completion,
+    statusRequests,
+    extensionGrants,
+    flush,
+    advance,
+    advanceTo,
+    setClockWithoutFiringTimers,
+    pendingTimerDueTimes: () => [...timers.values()].map((entry) => entry.due),
+    clock: () => clock,
+    softDeadlineAt: () => {
+      if (softDeadlineAt === undefined) throw new Error("Execution was not admitted");
+      return softDeadlineAt;
+    },
+    deliveryDigest: () => requestDigest,
+    expired: () => expired,
+    cancels: () =>
+      f.transports
+        .flatMap((transport) => transport.messages)
+        .filter((message) => (message as { type: string }).type === "cancel"),
+    messageTypes: () =>
+      f.transports.flatMap((transport) => transport.messages.map((message) => (message as { type: string }).type)),
+    respond: (verdict: SoftDeadlineVerdict, request = statusRequests.at(-1)) => {
+      if (request === undefined) throw new Error("No outstanding status request");
+      respondOn(f.transports[0]!, request, verdict);
+    },
+    deliverResult: () => {
+      f.transports[0]!.emit({
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest: requestDigest,
+        agentIncarnation: "incarnation",
+        result,
+        resultDigest: reviewAgentResultDigest(result),
+      });
+    },
+    dispose: async () => {
+      try {
+        await f.manager.stop().catch(() => {});
+        await flush();
+      } finally {
+        clearTimeoutSpy.mockRestore();
+        setTimeoutSpy.mockRestore();
+      }
+    },
+  };
+}
+
+test("#268 an SSH soft-deadline decision holds before abort, grants one extension, and hard-stops at the exact 90-minute limit", async () => {
+  const run = await softDeadlineExecution({ onStatusRequest: () => {} });
+  try {
+    let settled = false;
+    void run.completion.then(() => {
+      settled = true;
+    });
+    const soft = run.softDeadlineAt();
+    const hard = soft + 30 * 60_000;
+    await run.advanceTo(soft - 1);
+    expect(run.statusRequests).toHaveLength(0);
+    expect(run.cancels()).toHaveLength(0);
+    expect(run.expired()).toBe(0);
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    expect(run.statusRequests[0]).toMatchObject({
+      attemptId: "attempt",
+      descriptorDigest: run.deliveryDigest(),
+      agentIncarnation: "incarnation",
+    });
+    expect(run.statusRequests[0]!.nonce).toBeTruthy();
+    expect(run.cancels()).toHaveLength(0);
+    expect(run.expired()).toBe(0);
+    expect(settled).toBeFalse();
+    await run.advance(10_000, false);
+    expect(run.cancels()).toHaveLength(0);
+    expect(run.expired()).toBe(0);
+    expect(settled).toBeFalse();
+    expect(run.extensionGrants).toHaveLength(0);
+    run.respond("running");
+    expect(await softDeadlineWait(() => run.extensionGrants.length === 1)).toBeTrue();
+    expect(run.extensionGrants[0]).toMatchObject({
+      attemptId: "attempt",
+      descriptorDigest: run.deliveryDigest(),
+      agentIncarnation: "incarnation",
+    });
+    run.respond("running");
+    await run.flush();
+    await Bun.sleep(10);
+    expect(run.extensionGrants).toHaveLength(1);
+    await run.advanceTo(hard - 1, false);
+    expect(run.cancels()).toHaveLength(0);
+    expect(run.expired()).toBe(0);
+    expect(settled).toBeFalse();
+    await run.advanceTo(hard);
+    expect(await softDeadlineWait(() => run.cancels().length > 0 || run.expired() > 0)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    expect(run.extensionGrants).toHaveLength(1);
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(settled).toBeTrue();
+  } finally {
+    await run.dispose();
+  }
+});
+
+test.each([
+  "stale",
+  "unknown",
+] as const)("#268 an SSH %s soft-deadline verdict cancels without extending", async (verdict) => {
+  const run = await softDeadlineExecution({ onStatusRequest: (_request, respond) => respond(verdict) });
+  try {
+    let settled = false;
+    void run.completion.then(() => {
+      settled = true;
+    });
+    const soft = run.softDeadlineAt();
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    await run.flush();
+    await Bun.sleep(10);
+    expect(run.extensionGrants).toHaveLength(0);
+    await run.advanceTo(soft + 15_000);
+    expect(run.extensionGrants).toHaveLength(0);
+    expect(run.cancels().length + run.expired()).toBeGreaterThan(0);
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(run.statusRequests).toHaveLength(1);
+    expect(settled).toBeTrue();
+  } finally {
+    await run.dispose();
+  }
+});
+
+test("#268 an unknown SSH soft-deadline check cancels exactly at the 15-second decision boundary", async () => {
+  const run = await softDeadlineExecution({ onStatusRequest: () => {} });
+  try {
+    let settled = false;
+    void run.completion.then(() => {
+      settled = true;
+    });
+    const soft = run.softDeadlineAt();
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    expect(run.cancels()).toHaveLength(0);
+    await run.advanceTo(soft + 15_000 - 1);
+    expect(run.cancels()).toHaveLength(0);
+    expect(run.expired()).toBe(0);
+    expect(settled).toBeFalse();
+    await run.advanceTo(soft + 15_000);
+    expect(await softDeadlineWait(() => run.cancels().length > 0 || run.expired() > 0)).toBeTrue();
+    expect(run.extensionGrants).toHaveLength(0);
+    expect(run.statusRequests).toHaveLength(1);
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(settled).toBeTrue();
+  } finally {
+    await run.dispose();
+  }
+});
+
+test("#268 Stop racing an SSH soft-deadline decision wins over a late running verdict", async () => {
+  const run = await softDeadlineExecution({ onStatusRequest: () => {} });
+  try {
+    let settled = false;
+    void run.completion.then(() => {
+      settled = true;
+    });
+    const soft = run.softDeadlineAt();
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    expect(settled).toBeFalse();
+    run.abort.abort();
+    expect(await softDeadlineWait(() => settled)).toBeTrue();
+    run.respond("running");
+    await run.flush();
+    await run.advanceTo(soft + 30 * 60_000);
+    expect(run.extensionGrants).toHaveLength(0);
+    expect(run.statusRequests).toHaveLength(1);
+    expect(run.messageTypes().filter((type) => type === "direct_start")).toHaveLength(1);
+    const outcome = await run.completion;
+    expect(outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(String((outcome as Error).message)).toContain("cancelled");
+  } finally {
+    await run.dispose();
+  }
+});
+
+test("#268 a terminal SSH result during the soft-deadline decision completes normally and is never extended", async () => {
+  const run = await softDeadlineExecution({ onStatusRequest: () => {} });
+  try {
+    const soft = run.softDeadlineAt();
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    expect(run.cancels()).toHaveLength(0);
+    run.deliverResult();
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).toMatchObject({ kind: "analysis_completed" });
+    expect(run.extensionGrants).toHaveLength(0);
+    expect(run.cancels()).toHaveLength(0);
+    expect(run.expired()).toBe(0);
+    run.respond("running");
+    await run.flush();
+    await run.advanceTo(soft + 30 * 60_000);
+    expect(run.extensionGrants).toHaveLength(0);
+    expect(run.statusRequests).toHaveLength(1);
+    expect(run.messageTypes().filter((type) => type === "direct_start")).toHaveLength(1);
+  } finally {
+    await run.dispose();
+  }
+});
+
+test("#419 writer-lock wait across extension decision cutoff must not persist or adopt a late grant without resident ack", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-grant-cutoff-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const repositories = seedControllerAttempt(database, descriptorDigest, false);
+  const initialNow = Date.now();
+  database.sqlite
+    .query("UPDATE repositories SET review_config_id=?,policy_digest=? WHERE id='repo'")
+    .run("c".repeat(64), policyDigest);
+  database.sqlite
+    .query("UPDATE review_jobs SET policy_digest=?,lease_expires_at=? WHERE id='job'")
+    .run(policyDigest, new Date(initialNow + 10 * 60_000).toISOString());
+  database.sqlite.exec(`UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL,
+      configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native')`);
+  const softMs = 3_600_000;
+  const decisionWindowMs = 15_000;
+  const decisionMarginMs = 100;
+  const holdLockMs = 750;
+  let frozenNow = initialNow + 1_000;
+  let live = false;
+  let liveOrigin = 0;
+  const currentNow = (): number => frozenNow + (live ? Math.floor(performance.now() - liveOrigin) : 0);
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = new Map<unknown, SoftDeadlineTimerEntry>();
+  const flush = async (): Promise<void> => {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    await Bun.sleep(2);
+  };
+  const clockSpy = spyOn(Date, "now").mockImplementation(currentNow);
+  const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 15_000) {
+      const handle: { unref: () => unknown; ref: () => unknown } = { unref: () => handle, ref: () => handle };
+      timers.set(handle, { handle, due: currentNow() + milliseconds, callback, args });
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(((handle: unknown) => {
+    if (timers.delete(handle)) return;
+    originalClearTimeout(handle as ReturnType<typeof setTimeout>);
+  }) as typeof clearTimeout);
+  let executionClock: { startedAtMs: number; durationMs: number; deadlineMs: number } | undefined;
+  let admittedSoftDeadlineAt: number | undefined;
+  let expired = 0;
+  let residentLateRejections = 0;
+  let extensionAcks = 0;
+  let lockResult:
+    | {
+        readonly inputNow: number;
+        readonly softDeadlineMs: number;
+        readonly waitedMs: number;
+        readonly afterNow: number;
+      }
+    | undefined;
+  const statusRequests: Extract<ReviewAgentMessage, { type: "status_request" }>[] = [];
+  const extensionGrants: Extract<ReviewAgentMessage, { type: "extension_grant" }>[] = [];
+  const progressEvents: Readonly<Record<string, unknown>>[] = [];
+  const abort = new AbortController();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let sessionFixture: ReturnType<typeof fixture> | undefined;
+  try {
+    const source = await evidence();
+    const f = fixture({
+      hello: { ...hello, clockSampleMs: currentNow() },
+      options: {
+        ...controllerCallbacks(repositories),
+        monotonicNow: currentNow,
+        responseTimeoutMs: 2_000,
+        livenessTimeoutMs: 30_000,
+        reconnectBaseMs: 1,
+        reconnectMaxMs: 2,
+        random: () => 0.5,
+        logAttemptEvent: (event, fields) => {
+          if (event === "compute_attempt_progress_decision") progressEvents.push(fields);
+        },
+        recordExecutionExtension: (input) => {
+          const inputNow = input.now!;
+          const waitStartedAt = performance.now();
+          liveOrigin = performance.now();
+          live = true;
+          const record = repositories.recordReviewExtensionGrant(input);
+          const waitedMs = performance.now() - waitStartedAt;
+          const afterNow = currentNow();
+          frozenNow = afterNow;
+          live = false;
+          lockResult = {
+            inputNow,
+            softDeadlineMs: input.softDeadlineMs,
+            waitedMs,
+            afterNow,
+          };
+          return record;
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((attempt) => ({
+              ...attempt,
+              state: executionClock === undefined ? ("preparing" as const) : ("running" as const),
+              resultDigest: null,
+              ...(executionClock === undefined ? {} : { executionClock }),
+            })),
+          });
+        if (message.type === "direct_prepare")
+          transport.emit({
+            version: 1,
+            type: "direct_ready",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+          });
+        if (message.type === "direct_start") {
+          const startedAtMs = currentNow();
+          executionClock = { startedAtMs, durationMs: softMs, deadlineMs: startedAtMs + softMs };
+          transport.emit({
+            version: 1,
+            type: "start_ack",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            state: "running",
+            executionClock,
+          });
+        }
+        if (message.type === "status_request") statusRequests.push(message);
+        if (message.type === "extension_grant") {
+          extensionGrants.push(message);
+          if (admittedSoftDeadlineAt !== undefined && currentNow() > admittedSoftDeadlineAt + decisionWindowMs) {
+            residentLateRejections += 1;
+            return;
+          }
+          extensionAcks += 1;
+          transport.emit({
+            version: 1,
+            type: "extension_ack",
+            attemptId: message.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            agentIncarnation: message.agentIncarnation,
+            nonce: message.nonce,
+            producerSeq: message.producerSeq,
+            milestoneSeq: message.milestoneSeq,
+            grantId: message.grantId,
+            extensionMs: message.extensionMs,
+          });
+        }
+      },
+    });
+    sessionFixture = f;
+    await f.manager.poll();
+    await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+    const completion = f.manager
+      .execute({
+        ...computeInput(source, abort.signal),
+        executionTimeoutMs: softMs,
+        onExecutionAdmitted: (remaining) => {
+          admittedSoftDeadlineAt ??= currentNow() + remaining;
+        },
+        onExecutionExpired: () => {
+          expired += 1;
+        },
+      })
+      .catch((error: unknown) => error);
+    void completion;
+    await until(
+      () =>
+        executionClock !== undefined &&
+        repositories.computeEnvironments.listReservations("remote")[0]?.state === "RUNNING" &&
+        admittedSoftDeadlineAt !== undefined,
+    );
+    await flush();
+    const soft = admittedSoftDeadlineAt!;
+    const fireDue = async (): Promise<void> => {
+      for (;;) {
+        const next = [...timers.values()]
+          .filter((entry) => entry.due <= currentNow())
+          .sort((left, right) => left.due - right.due)[0];
+        if (next === undefined) break;
+        timers.delete(next.handle);
+        next.callback(...next.args);
+        await flush();
+      }
+    };
+    frozenNow = soft;
+    await flush();
+    await fireDue();
+    await flush();
+    await until(() => statusRequests.length === 1);
+    const lockedScript = `
+const { Database } = await import("bun:sqlite");
+const db = new Database(process.env.DB_PATH);
+db.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;");
+console.log("locked");
+await Bun.sleep(Number(process.env.HOLD_MS));
+db.exec("ROLLBACK");
+db.close();
+`;
+    child = Bun.spawn([process.execPath, "-e", lockedScript], {
+      env: { ...process.env, DB_PATH: path, HOLD_MS: String(holdLockMs) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stdout = child.stdout;
+    if (stdout === undefined || typeof stdout === "number") throw new Error("writer-lock stdout unavailable");
+    const reader = stdout.getReader();
+    const decoder = new TextDecoder();
+    let lockedOutput = "";
+    while (!lockedOutput.includes("\n")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      if (chunk.value !== undefined) lockedOutput += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(lockedOutput).toContain("locked");
+    frozenNow = soft + decisionWindowMs - decisionMarginMs;
+    const request = statusRequests[0]!;
+    f.transports[0]!.emit({
+      version: 1,
+      type: "status_response",
+      attemptId: request.attemptId,
+      descriptorDigest: request.descriptorDigest,
+      agentIncarnation: request.agentIncarnation,
+      nonce: request.nonce,
+      verdict: "running",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 1_000,
+      reason: "qualifying_progress",
+      phase: "awaiting_children",
+    });
+    await until(() => lockResult !== undefined);
+    await until(() => progressEvents.some((event) => "granted" in event));
+    await flush();
+    const settledLock = lockResult!;
+    expect(settledLock.inputNow).toBeLessThanOrEqual(settledLock.softDeadlineMs + decisionWindowMs);
+    expect(settledLock.waitedMs).toBeGreaterThan(decisionMarginMs);
+    expect(settledLock.inputNow + Math.ceil(settledLock.waitedMs)).toBeGreaterThan(
+      settledLock.softDeadlineMs + decisionWindowMs,
+    );
+    expect(settledLock.afterNow).toBeGreaterThan(soft + decisionWindowMs);
+    expect(repositories.getReviewExtensionDecision("job", "attempt")).toEqual({
+      status: "rejected",
+      reason: "expired_decision_window",
+    });
+    expect(repositories.getReviewExtensionGrant("job", "attempt")).toBeNull();
+    expect(extensionGrants).toHaveLength(0);
+    expect(residentLateRejections).toBe(0);
+    expect(extensionAcks).toBe(0);
+    expect(progressEvents.some((event) => event.granted === true)).toBeFalse();
+    expect([...timers.values()].some((entry) => entry.due === soft + 30 * 60_000)).toBeFalse();
+    expect(expired).toBe(1);
+  } finally {
+    abort.abort();
+    if (sessionFixture !== undefined) await sessionFixture.manager.stop().catch(() => {});
+    await flush().catch(() => {});
+    clearTimeoutSpy.mockRestore();
+    setTimeoutSpy.mockRestore();
+    if (child !== undefined && child.exitCode === null) child.kill("SIGKILL");
+    if (child !== undefined) await child.exited.catch(() => {});
+    clockSpy.mockRestore();
+    database.close();
+  }
+}, 15_000);
+
+test("#420 forward wall-clock jump during writer-lock wait cannot expire an in-window monotonic extension at the decision cutoff", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-wall-jump-cutoff-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const repositories = seedControllerAttempt(database, descriptorDigest, false);
+  const initialNow = Date.now();
+  database.sqlite
+    .query("UPDATE repositories SET review_config_id=?,policy_digest=? WHERE id='repo'")
+    .run("c".repeat(64), policyDigest);
+  database.sqlite
+    .query("UPDATE review_jobs SET policy_digest=?,lease_expires_at=? WHERE id='job'")
+    .run(policyDigest, new Date(initialNow + 10 * 60_000).toISOString());
+  database.sqlite.exec(`UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL,
+      configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native')`);
+  const softMs = 3_600_000;
+  const decisionWindowMs = 15_000;
+  const inWindowOffsetMs = 5_000;
+  const waitMarginMs = 100;
+  const holdLockMs = 750;
+  const wallForwardJumpDelayMs = waitMarginMs;
+  const wallForwardJumpMs = decisionWindowMs;
+  let frozenMonotonicMs = initialNow + 1_000;
+  let monotonicLive = false;
+  let monotonicOrigin = 0;
+  const currentMonotonic = (): number =>
+    frozenMonotonicMs + (monotonicLive ? Math.floor(performance.now() - monotonicOrigin) : 0);
+  let frozenWallMs = initialNow + 1_000;
+  let wallLive = false;
+  let wallOrigin = 0;
+  let wallForwardJumpStartedAt: number | undefined;
+  const wallNow = (): number => {
+    const at = performance.now();
+    const wall = frozenWallMs + (wallLive ? Math.floor(at - wallOrigin) : 0);
+    return wallForwardJumpStartedAt !== undefined && at - wallForwardJumpStartedAt >= wallForwardJumpDelayMs
+      ? wall + wallForwardJumpMs
+      : wall;
+  };
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = new Map<unknown, SoftDeadlineTimerEntry>();
+  const flush = async (): Promise<void> => {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    await Bun.sleep(2);
+  };
+  const clockSpy = spyOn(Date, "now").mockImplementation(wallNow);
+  const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 15_000) {
+      const handle: { unref: () => unknown; ref: () => unknown } = { unref: () => handle, ref: () => handle };
+      timers.set(handle, { handle, due: currentMonotonic() + milliseconds, callback, args });
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(((handle: unknown) => {
+    if (timers.delete(handle)) return;
+    originalClearTimeout(handle as ReturnType<typeof setTimeout>);
+  }) as typeof clearTimeout);
+  let executionClock: { startedAtMs: number; durationMs: number; deadlineMs: number } | undefined;
+  let admittedSoftDeadlineAt: number | undefined;
+  let expired = 0;
+  let residentLateRejections = 0;
+  let extensionAcks = 0;
+  let lockResult:
+    | {
+        readonly inputNow: number;
+        readonly softDeadlineMs: number;
+        readonly waitedMs: number;
+        readonly wallBeforeWaitMs: number;
+        readonly wallAfterMs: number;
+        readonly monotonicAfterMs: number;
+      }
+    | undefined;
+  const statusRequests: Extract<ReviewAgentMessage, { type: "status_request" }>[] = [];
+  const extensionGrants: Extract<ReviewAgentMessage, { type: "extension_grant" }>[] = [];
+  const progressEvents: Readonly<Record<string, unknown>>[] = [];
+  const ackEvents: Readonly<Record<string, unknown>>[] = [];
+  const abort = new AbortController();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let sessionFixture: ReturnType<typeof fixture> | undefined;
+  try {
+    const source = await evidence();
+    const f = fixture({
+      hello: { ...hello, clockSampleMs: currentMonotonic() },
+      options: {
+        ...controllerCallbacks(repositories),
+        monotonicNow: currentMonotonic,
+        responseTimeoutMs: 2_000,
+        livenessTimeoutMs: 30_000,
+        reconnectBaseMs: 1,
+        reconnectMaxMs: 2,
+        random: () => 0.5,
+        logAttemptEvent: (event, fields) => {
+          if (event === "compute_attempt_progress_decision") progressEvents.push(fields);
+          if (event === "compute_attempt_extension_ack") ackEvents.push(fields);
+        },
+        recordExecutionExtension: (input) => {
+          const inputNow = input.now!;
+          const waitStartedAt = performance.now();
+          const wallBeforeWaitMs = Date.now();
+          monotonicOrigin = performance.now();
+          monotonicLive = true;
+          wallOrigin = performance.now();
+          wallLive = true;
+          wallForwardJumpStartedAt = performance.now();
+          const record = repositories.recordReviewExtensionGrant(input);
+          const waitedMs = performance.now() - waitStartedAt;
+          const monotonicAfterMs = currentMonotonic();
+          const wallAfterMs = wallNow();
+          wallForwardJumpStartedAt = undefined;
+          monotonicLive = false;
+          wallLive = false;
+          frozenMonotonicMs = monotonicAfterMs;
+          frozenWallMs = wallAfterMs;
+          lockResult = {
+            inputNow,
+            softDeadlineMs: input.softDeadlineMs,
+            waitedMs,
+            wallBeforeWaitMs,
+            wallAfterMs,
+            monotonicAfterMs,
+          };
+          return record;
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((attempt) => ({
+              ...attempt,
+              state: executionClock === undefined ? ("preparing" as const) : ("running" as const),
+              resultDigest: null,
+              ...(executionClock === undefined ? {} : { executionClock }),
+            })),
+          });
+        if (message.type === "direct_prepare")
+          transport.emit({
+            version: 1,
+            type: "direct_ready",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+          });
+        if (message.type === "direct_start") {
+          const startedAtMs = currentMonotonic();
+          executionClock = { startedAtMs, durationMs: softMs, deadlineMs: startedAtMs + softMs };
+          transport.emit({
+            version: 1,
+            type: "start_ack",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            state: "running",
+            executionClock,
+          });
+        }
+        if (message.type === "status_request") statusRequests.push(message);
+        if (message.type === "extension_grant") {
+          extensionGrants.push(message);
+          if (admittedSoftDeadlineAt !== undefined && currentMonotonic() > admittedSoftDeadlineAt + decisionWindowMs) {
+            residentLateRejections += 1;
+            return;
+          }
+          extensionAcks += 1;
+          transport.emit({
+            version: 1,
+            type: "extension_ack",
+            attemptId: message.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            agentIncarnation: message.agentIncarnation,
+            nonce: message.nonce,
+            producerSeq: message.producerSeq,
+            milestoneSeq: message.milestoneSeq,
+            grantId: message.grantId,
+            extensionMs: message.extensionMs,
+          });
+        }
+      },
+    });
+    sessionFixture = f;
+    await f.manager.poll();
+    await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+    const completion = f.manager
+      .execute({
+        ...computeInput(source, abort.signal),
+        executionTimeoutMs: softMs,
+        onExecutionAdmitted: (remaining) => {
+          admittedSoftDeadlineAt ??= currentMonotonic() + remaining;
+        },
+        onExecutionExpired: () => {
+          expired += 1;
+        },
+      })
+      .catch((error: unknown) => error);
+    void completion;
+    await until(
+      () =>
+        executionClock !== undefined &&
+        repositories.computeEnvironments.listReservations("remote")[0]?.state === "RUNNING" &&
+        admittedSoftDeadlineAt !== undefined,
+    );
+    await flush();
+    const soft = admittedSoftDeadlineAt!;
+    const fireDue = async (): Promise<void> => {
+      for (;;) {
+        const next = [...timers.values()]
+          .filter((entry) => entry.due <= currentMonotonic())
+          .sort((left, right) => left.due - right.due)[0];
+        if (next === undefined) break;
+        timers.delete(next.handle);
+        next.callback(...next.args);
+        await flush();
+      }
+    };
+    frozenMonotonicMs = soft;
+    frozenWallMs = soft;
+    await flush();
+    await fireDue();
+    await flush();
+    await until(() => statusRequests.length === 1);
+    const lockedScript = `
+const { Database } = await import("bun:sqlite");
+const db = new Database(process.env.DB_PATH);
+db.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;");
+console.log("locked");
+await Bun.sleep(Number(process.env.HOLD_MS));
+db.exec("ROLLBACK");
+db.close();
+`;
+    child = Bun.spawn([process.execPath, "-e", lockedScript], {
+      env: { ...process.env, DB_PATH: path, HOLD_MS: String(holdLockMs) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stdout = child.stdout;
+    if (stdout === undefined || typeof stdout === "number") throw new Error("writer-lock stdout unavailable");
+    const reader = stdout.getReader();
+    const decoder = new TextDecoder();
+    let lockedOutput = "";
+    while (!lockedOutput.includes("\n")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      if (chunk.value !== undefined) lockedOutput += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(lockedOutput).toContain("locked");
+    frozenMonotonicMs = soft + inWindowOffsetMs;
+    frozenWallMs = soft + inWindowOffsetMs;
+    const request = statusRequests[0]!;
+    f.transports[0]!.emit({
+      version: 1,
+      type: "status_response",
+      attemptId: request.attemptId,
+      descriptorDigest: request.descriptorDigest,
+      agentIncarnation: request.agentIncarnation,
+      nonce: request.nonce,
+      verdict: "running",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 1_000,
+      reason: "qualifying_progress",
+      phase: "awaiting_children",
+    });
+    await until(() => lockResult !== undefined);
+    await until(
+      () => ackEvents.length > 0 || repositories.getReviewExtensionDecision("job", "attempt")?.status === "rejected",
+    );
+    await flush();
+    const settledLock = lockResult!;
+    expect(settledLock.inputNow).toBeGreaterThanOrEqual(soft);
+    expect(settledLock.inputNow).toBeLessThan(soft + decisionWindowMs);
+    expect(settledLock.waitedMs).toBeGreaterThan(waitMarginMs);
+    expect(settledLock.inputNow + Math.ceil(settledLock.waitedMs)).toBeLessThan(soft + decisionWindowMs);
+    expect(settledLock.monotonicAfterMs).toBeGreaterThan(settledLock.inputNow);
+    expect(settledLock.monotonicAfterMs).toBeLessThan(soft + decisionWindowMs);
+    expect(settledLock.wallBeforeWaitMs).toBeLessThan(soft + decisionWindowMs);
+    expect(settledLock.wallAfterMs).toBeGreaterThan(soft + decisionWindowMs);
+    expect(repositories.getReviewExtensionDecision("job", "attempt")).toMatchObject({ status: "granted" });
+    expect(repositories.getReviewExtensionGrant("job", "attempt")).toMatchObject({
+      jobId: "job",
+      claimToken: "attempt",
+      agentIncarnation: "incarnation",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      extensionMs: 30 * 60_000,
+      softDeadlineMs: soft,
+      extensionDeadlineMs: soft + 30 * 60_000,
+      grantedAtMs: settledLock.inputNow,
+    });
+    expect(extensionGrants).toHaveLength(1);
+    expect(extensionAcks).toBe(1);
+    expect(ackEvents).toHaveLength(1);
+    expect(residentLateRejections).toBe(0);
+    expect(expired).toBe(0);
+    expect(progressEvents.some((event) => event.granted === true)).toBeTrue();
+    expect(progressEvents.some((event) => event.granted === false)).toBeFalse();
+    expect([...timers.values()].some((entry) => entry.due === soft + 30 * 60_000)).toBeTrue();
+  } finally {
+    abort.abort();
+    if (sessionFixture !== undefined) await sessionFixture.manager.stop().catch(() => {});
+    await flush().catch(() => {});
+    clearTimeoutSpy.mockRestore();
+    setTimeoutSpy.mockRestore();
+    if (child !== undefined && child.exitCode === null) child.kill("SIGKILL");
+    if (child !== undefined) await child.exited.catch(() => {});
+    clockSpy.mockRestore();
+    database.close();
+  }
+}, 15_000);
+
+test.each([
+  "at",
+  "after",
+] as const)("#420 a late extension ACK %s the decision cutoff is rejected before the overdue timer callback", async (when) => {
+  const cutoffOffsetMs = when === "at" ? 0 : 1;
+  const ackEvents: Readonly<Record<string, unknown>>[] = [];
+  const run = await softDeadlineExecution({
+    onStatusRequest: () => {},
+    acknowledgeExtension: false,
+    logAttemptEvent: (event, fields) => {
+      if (event === "compute_attempt_extension_ack") ackEvents.push(fields);
+    },
+  });
+  try {
+    let settled = false;
+    void run.completion.then(() => {
+      settled = true;
+    });
+    const soft = run.softDeadlineAt();
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    expect(run.extensionGrants).toHaveLength(0);
+    run.respond("running");
+    expect(await softDeadlineWait(() => run.extensionGrants.length === 1)).toBeTrue();
+    const grant = run.extensionGrants[0]!;
+    await run.flush();
+    expect(run.expired()).toBe(0);
+    expect(run.pendingTimerDueTimes()).toContain(soft + 15_000);
+    expect(run.pendingTimerDueTimes()).not.toContain(soft + 30 * 60_000);
+    await run.setClockWithoutFiringTimers(soft + 15_000 + cutoffOffsetMs);
+    expect(run.pendingTimerDueTimes()).toContain(soft + 15_000);
+    run.transports[0]!.emit({
+      version: 1,
+      type: "extension_ack",
+      attemptId: grant.attemptId,
+      descriptorDigest: grant.descriptorDigest,
+      agentIncarnation: grant.agentIncarnation,
+      nonce: grant.nonce,
+      producerSeq: grant.producerSeq,
+      milestoneSeq: grant.milestoneSeq,
+      grantId: grant.grantId,
+      extensionMs: grant.extensionMs,
+    });
+    await run.flush();
+    expect(ackEvents).toHaveLength(0);
+    expect(run.expired()).toBe(1);
+    expect(run.pendingTimerDueTimes()).not.toContain(soft + 30 * 60_000);
+    expect(run.pendingTimerDueTimes()).toHaveLength(0);
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(settled).toBeTrue();
+  } finally {
+    await run.dispose();
+  }
+});
+
+test("#268 exact regression: SSH extension rejects upstream head drift with unchanged storage and no rerun", async () => {
+  const database = new ParangDatabase(":memory:");
+  let manager: ComputeSessionManager | undefined;
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  let pending: Promise<unknown> | undefined;
+  let claimToken: string | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const source = await evidence();
+    const sourceHead = source.graph.headSha;
+    const sourceBase = source.graph.baseSha;
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "parang-ssh-extension-regression-"));
+    roots.push(workspaceRoot);
+    const description = createDescriptionObservationV1({ title: "Review fixture", body: "Review body" });
+    const pullRequest = {
+      number: 1,
+      headRefOid: sourceHead,
+      baseRefOid: sourceBase,
+      baseRefName: "main",
+      title: "Review fixture",
+      body: "Review body",
+      authorLogin: "contributor",
+      requestedReviewers: ["reviewer"],
+      state: "OPEN" as const,
+      isDraft: false,
+      mergeable: "MERGEABLE" as const,
+    };
+    const configured = {
+      id: "repo-exact",
+      provider: "github" as const,
+      externalId: "owner/repo",
+      owner: "owner",
+      name: "repo",
+      defaultBranch: "main",
+      githubHost: "github.com",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
+      policyDigest: gjcReviewPolicyDigest(),
+      requirePassedCi: false,
+    };
+    repositories.upsertRepository(configured);
+    setLocalLaneLimit(repositories, 0);
+    let environment = repositories.computeEnvironments.add({
+      label: "Exact remote",
+      laneLimit: 1,
+      connection: { host: "worker.example", entrypoint: "/opt/parang/bin/parang" },
+    });
+    const encoded = Buffer.concat([
+      Buffer.from([0, 0, 0, 11]),
+      Buffer.from("ssh-ed25519"),
+      Buffer.from([0, 0, 0, 32]),
+      Buffer.alloc(32, 7),
+    ]);
+    const key = {
+      publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+      fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+    };
+    expect(
+      repositories.computeEnvironments.recordHostKeyCandidate(environment.id, environment.revision, key),
+    ).toBeTrue();
+    environment = repositories.computeEnvironments.approveHostKey(
+      environment.id,
+      environment.revision,
+      key.fingerprint,
+    );
+    expect(
+      repositories.computeEnvironments.recordObservation(environment.id, {
+        configurationRevision: environment.revision,
+        agentIncarnation: "incarnation",
+        status: "ready",
+        ready: true,
+        compatible: true,
+        reconciled: true,
+        heartbeatAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    ).toBeTrue();
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 1,
+      headSha: sourceHead,
+      baseSha: sourceBase,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    repositories.recordCiSnapshot(configured.id, 1, sourceHead, "PASSED");
+    const requestEpoch = new Date().toISOString();
+    const identity = {
+      id: "job-exact",
+      repositoryId: configured.id,
+      pullRequestNumber: 1,
+      headSha: sourceHead,
+      baseSha: sourceBase,
+      reviewConfigId: configured.reviewConfigId,
+      state: "RUNNING" as const,
+      priority: 0,
+      requestedAt: "2026-09-03T00:00:00.000Z",
+      evidenceEpoch: "e".repeat(64),
+      requestEpoch,
+      policyDigest: configured.policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      requestAuthority: "manual" as const,
+      claimToken: "claim-exact",
+    };
+    const queued = repositories.enqueueReviewForPassedHead(
+      configured.id,
+      1,
+      sourceHead,
+      identity,
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    if (queued === null) throw new Error("Expected the remote regression job to be admitted");
+    const job = repositories.claimNextReviewJob();
+    if (
+      job === null ||
+      job.claimToken === undefined ||
+      job.environmentId !== environment.id ||
+      job.environmentIncarnation !== "incarnation" ||
+      job.policyDigest === undefined
+    )
+      throw new Error("Expected a claimed remote regression job");
+    claimToken = job.claimToken;
+    const transports: TransportFixture[] = [];
+    const statusRequests: Extract<ReviewAgentMessage, { type: "status_request" }>[] = [];
+    const extensionGrants: Extract<ReviewAgentMessage, { type: "extension_grant" }>[] = [];
+    let directStarts = 0;
+    const helloForJob = {
+      ...hello,
+      environmentId: environment.id,
+      agentIncarnation: job.environmentIncarnation,
+      policyDigest: job.policyDigest,
+    };
+    const sessionManager = new ComputeSessionManager({
+      ...controllerCallbacks(repositories),
+      store: repositories.computeEnvironments,
+      policyDigest: job.policyDigest,
+      runtimeVersion: "test-runtime",
+      readPreset: async () => "review-luna",
+      hasLiveClaim: (jobId, token) => repositories.hasLiveReviewClaim(jobId, token),
+      hasCurrentClaim: (jobId, token) => repositories.hasCurrentReviewClaim(jobId, token),
+      heartbeat: (jobId, token, evidence) => repositories.heartbeatRemoteReviewJob(jobId, token, evidence),
+      readAcceptedResult: (token) => repositories.readAcceptedComputeResult(token),
+      readNegativeResult: (token) => repositories.readNegativeComputeResult(token),
+      recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
+      cancelUnrestoredAttempt: (jobId, token) => repositories.cancelUnrestoredComputeAttempt(jobId, token),
+      convergeRemoteReviewDrain: (proof, phase) => repositories.convergeRemoteReviewDrain(proof, phase),
+      readOrphanResult: (token) => repositories.readOrphanComputeResult(token),
+      recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
+      custody: new RemoteWorktreeCustody(database),
+      monotonicNow: () => Date.now(),
+      resolveEndpoint: async (endpoint) => endpoint,
+      probeLanding: async () => ({ landing: native, unavailableDistributions: [] }),
+      connect: async () => {
+        const transport = new TransportFixture((message, transport) => {
+          if (message.type === "reconcile")
+            transport.emit({
+              version: 1,
+              type: "reconcile_ack",
+              attempts: message.attempts.map((attempt) => ({
+                ...attempt,
+                state: "preparing" as const,
+                resultDigest: null,
+              })),
+            });
+          if (message.type === "direct_prepare")
+            transport.emit({
+              version: 1,
+              type: "direct_ready",
+              attemptId: message.descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+            });
+          if (message.type === "direct_start") {
+            directStarts += 1;
+            const durationMs = message.descriptor.limits.timeoutMs;
+            const startedAtMs = Date.now();
+            transport.emit({
+              version: 1,
+              type: "start_ack",
+              attemptId: message.descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+              state: "running",
+              executionClock: { startedAtMs, durationMs, deadlineMs: startedAtMs + durationMs },
+            });
+          }
+          if (message.type === "status_request") statusRequests.push(message);
+          if (message.type === "extension_grant") {
+            extensionGrants.push(message);
+            transport.emit({
+              version: 1,
+              type: "extension_ack",
+              attemptId: message.attemptId,
+              descriptorDigest: message.descriptorDigest,
+              agentIncarnation: message.agentIncarnation,
+              nonce: message.nonce,
+              producerSeq: message.producerSeq,
+              milestoneSeq: message.milestoneSeq,
+              grantId: message.grantId,
+              extensionMs: message.extensionMs,
+            });
+          }
+        });
+        transports.push(transport);
+        queueMicrotask(() => transport.emit({ clockSampleMs: Date.now(), ...helloForJob }));
+        return transport;
+      },
+      responseTimeoutMs: 500,
+      livenessTimeoutMs: 5_000,
+      reconnectBaseMs: 1,
+      reconnectMaxMs: 2,
+      random: () => 0.5,
+    });
+    manager = sessionManager;
+    await sessionManager.poll();
+    expect(
+      await softDeadlineWait(() => {
+        const sessions = (sessionManager as unknown as { sessions: Map<string, { ready: boolean }> }).sessions;
+        return [...sessions.values()].some((session) => session.ready);
+      }, 5_000),
+    ).toBeTrue();
+    let upstreamHead = sourceHead;
+    let upstreamReads = 0;
+    let posts = 0;
+    const gateway = {
+      verifyUser: async () => {
+        upstreamReads += 1;
+        return { login: "reviewer", id: "101" };
+      },
+      getPullRequest: async () => {
+        upstreamReads += 1;
+        return { ...pullRequest, headRefOid: upstreamHead };
+      },
+      getCoherentPullRequestObservation: async () => {
+        upstreamReads += 1;
+        return {
+          pullRequest: { ...pullRequest, headRefOid: upstreamHead },
+          checks: ciRollupChecks(null, []),
+          description,
+        };
+      },
+      getPullRequestReviews: async () => [],
+      run: async (args: readonly string[]) => {
+        if (isPullRequestSourceRead(args)) {
+          upstreamReads += 1;
+          return pullRequestSourceResponse(args, { headRefOid: upstreamHead, baseRefOid: sourceBase });
+        }
+        if (args.includes("POST")) posts += 1;
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+      },
+    } as unknown as GhGateway;
+    const workerRuntime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      remoteReviewCompute: sessionManager,
+      runner: async () => {
+        throw new Error("remote regression must not run local commands");
+      },
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+      },
+      seams: {
+        gateway,
+        prepareRemoteEvidence: async (input) => ({ ...source, attemptId: input.attemptId }),
+        createWorktree: async () => {
+          throw new Error("remote regression must not create a local checkout");
+        },
+        runReviewSession: async () => {
+          throw new Error("remote regression must not start local GJC");
+        },
+        reviewSessionTimeoutMs: 250,
+        remoteObservationIntervalMs: 60_000,
+      },
+    });
+    runtime = workerRuntime;
+    pending = workerRuntime.executeReview(job);
+    void pending.catch(() => {});
+    expect(await softDeadlineWait(() => statusRequests.length === 1, 5_000)).toBeTrue();
+    const request = statusRequests[0]!;
+    const snapshot = () => ({
+      request: database.sqlite
+        .query("SELECT * FROM review_requests WHERE repository_id=? AND pull_request_number=1")
+        .get(configured.id),
+      description: database.sqlite
+        .query(
+          "SELECT head_sha, base_sha, observed_description_digest FROM review_description_snapshots WHERE repository_id=? AND pull_request_number=1 ORDER BY observed_at DESC, rowid DESC LIMIT 1",
+        )
+        .get(configured.id),
+      job: database.sqlite.query("SELECT head_sha, base_sha, state FROM review_jobs WHERE id=?").get(job.id),
+    });
+    const before = snapshot();
+    upstreamHead = "d".repeat(40);
+    expect(snapshot()).toEqual(before);
+    const readsBefore = upstreamReads;
+    transports[0]!.emit({
+      version: 1,
+      type: "status_response",
+      attemptId: request.attemptId,
+      descriptorDigest: request.descriptorDigest,
+      agentIncarnation: request.agentIncarnation,
+      nonce: request.nonce,
+      verdict: "running",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 1_000,
+      reason: "qualifying_progress",
+      phase: "awaiting_children",
+    });
+    expect(
+      await softDeadlineWait(() => repositories.getReviewExtensionDecision(job.id, claimToken!) !== null, 3_000),
+    ).toBeTrue();
+    expect(repositories.getReviewExtensionDecision(job.id, claimToken!)).toEqual({
+      status: "rejected",
+      reason: "superseded",
+    });
+    expect(repositories.getReviewExtensionGrant(job.id, claimToken!)).toBeNull();
+    expect(extensionGrants).toHaveLength(0);
+    expect(transports[0]!.messages.some((message) => message.type === "extension_grant")).toBeFalse();
+    expect(upstreamReads).toBeGreaterThan(readsBefore);
+    expect(directStarts).toBe(1);
+    expect(snapshot()).toEqual(before);
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_runs").get()).toEqual({ count: 1 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(posts).toBe(0);
+  } finally {
+    if (claimToken !== undefined) runtime?.abortReviewJob?.(claimToken, "exact regression complete");
+    await manager?.stop().catch(() => {});
+    await runtime?.stopReviewRuntime?.().catch(() => {});
+    await pending?.catch(() => {});
+    database.close();
+  }
+}, 30_000);
 
 test("scheduling revision edits reuse the approved attachment and reconcile old attempts", async () => {
   const f = await runningAttempt();

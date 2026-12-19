@@ -21,6 +21,11 @@ const ANCHOR_MS = Date.parse(ANCHOR);
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const TOKEN = "A".repeat(24);
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
 
 function repositoryInput(id: string, externalId: string, name: string) {
   const settings = { id, provider: "github" as const, externalId, owner: "acme", name, defaultBranch: "main" };
@@ -49,13 +54,25 @@ function historyFixture() {
   setLocalLaneLimit(repositories, 4);
   const jobs = [repositoryA, repositoryB].map((repository, index): ClaimedJob => {
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7 + index, "a".repeat(40), "PASSED", undefined, {
-      baseSha: "b".repeat(40),
-      reviewConfigId: repository.reviewConfigId,
-      policyDigest: repository.policyDigest,
-      observedDescriptionDigest: "d".repeat(64),
-      projectionDigest: "e".repeat(64),
-    });
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7 + index,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      {
+        baseSha: "b".repeat(40),
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
+        observedDescriptionDigest: "d".repeat(64),
+        projectionDigest: "e".repeat(64),
+      },
+      false,
+      false,
+      0,
+      undefined,
+      { reviewConfigId: repository.reviewConfigId, policyDigest: repository.policyDigest, ...passingCiProof },
+    );
     if (!queued) throw new Error("expected queued history execution");
     const job = repositories.claimNextReviewJob();
     if (!job?.claimToken || job.id !== queued.id) throw new Error("expected claimed history execution");
@@ -463,13 +480,25 @@ test("history choices keep every repository shown on the page usable beyond the 
     );
     inputs.forEach((repository, index) => {
       repositories.upsertRepository(repository);
-      const queued = repositories.recordCiAndEnqueue(repository.id, 1, "a".repeat(40), "PASSED", undefined, {
-        baseSha: "b".repeat(40),
-        reviewConfigId: repository.reviewConfigId,
-        policyDigest: repository.policyDigest,
-        observedDescriptionDigest: "d".repeat(64),
-        projectionDigest: "e".repeat(64),
-      });
+      const queued = repositories.recordCiAndEnqueue(
+        repository.id,
+        1,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        {
+          baseSha: "b".repeat(40),
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
+          observedDescriptionDigest: "d".repeat(64),
+          projectionDigest: "e".repeat(64),
+        },
+        false,
+        false,
+        0,
+        undefined,
+        { reviewConfigId: repository.reviewConfigId, policyDigest: repository.policyDigest, ...passingCiProof },
+      );
       if (!queued) throw new Error("expected queued history execution");
       // Older attempts for repo-000..repo-199; the newest belongs to repo-200.
       insert.run(`choice-${index}`, queued.id, new Date(ANCHOR_MS - (201 - index) * 60_000).toISOString(), ANCHOR);

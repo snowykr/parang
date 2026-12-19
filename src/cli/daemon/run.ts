@@ -44,10 +44,16 @@ import { createProductionControlRuntime } from "../../runtime/production.js";
 import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
-import { RepositoryPausedError, waitingMergeabilityLifetimeMs } from "../../storage/repository-types.js";
+import {
+  optionalCiFingerprint,
+  RepositoryPausedError,
+  waitingMergeabilityLifetimeMs,
+} from "../../storage/repository-types.js";
 import { parangRevision, parangVersion } from "../../version.js";
 import {
   type CiObservation,
+  ciProofMetadata,
+  isPrOnlyCiObservation,
   persistCiObservationSnapshot,
   persistWaitingMergeability,
   processCiObservation,
@@ -357,6 +363,19 @@ export function createProductionPassedReviewDispatcher(
   return async (captured, guard) => {
     const apply = () => {
       const observation = withReviewAdmissionAuthority(repositories, captured);
+      if (isPrOnlyCiObservation(observation)) {
+        processCiObservation(repositories, observation);
+        return;
+      }
+      if (observation.status !== "PASSED" || observation.running === true) {
+        const repository = repositories.getEnabledRepository(observation.repositoryId);
+        if (!repository) {
+          persistCiObservationSnapshot(repositories, observation);
+          return;
+        }
+        processCiObservation(repositories, observation);
+        return;
+      }
       const repository = repositories.getEnabledRepository(observation.repositoryId);
       if (!repository) {
         // A repository that is off or removed admits nothing; the CI evidence of
@@ -401,10 +420,11 @@ export function createProductionPassedReviewDispatcher(
         repositoryId: observation.repositoryId,
         pullRequestNumber: observation.pullRequestNumber,
         headSha: observation.headSha,
-        status: "PASSED",
+        status: observation.status,
         ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
         ...(observation.requestAuthority === undefined ? {} : { requestAuthority: observation.requestAuthority }),
-        running: observation.running === true,
+        running: false,
+        ...ciProofMetadata(observation),
         ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
         identity: {
           baseSha: observation.baseSha,
@@ -455,6 +475,8 @@ export function createReviewIngress(
 ): ReviewIngress {
   const targets = durableGitHubTargets(repositories);
   let lastManualRequestAt = 0;
+  // The captured CI observation fingerprint follows its resolved request into admission.
+  const resolvedCiFingerprints = new WeakMap<ExactHeadReviewRequest, string>();
   const resolver: ReviewIntentResolver = {
     async resolve(intent: ReviewRequestIntent, context): Promise<ExactHeadReviewRequest | "closed" | undefined> {
       // A new explicit request can reopen a cancelled epoch. Keep this out of
@@ -577,12 +599,18 @@ export function createReviewIngress(
       )
         return undefined;
       const baseSha = observation.baseSha;
+      const prOnlyObservation = isPrOnlyCiObservation(observation);
       const retain = () =>
         repositories.withManagedRepository(repository.id, () => {
           assertManagement();
-          const ciSnapshotId = persistCiObservationSnapshot(repositories, observation);
-          // Manual admission is CI-exempt, but automatic admission requires current CI.
-          if (ciSnapshotId === undefined && intent.headSha !== undefined) return false;
+          const currentRepository = repositories.getRepository(repository.id);
+          if (!currentRepository) return false;
+          if (currentRepository.reviewConfigId !== repository.reviewConfigId) return false;
+          if (prOnlyObservation && requiresPassedCi(currentRepository)) return false;
+          const ciSnapshotId = prOnlyObservation ? undefined : persistCiObservationSnapshot(repositories, observation);
+          // Manual admission is CI-exempt, but automatic admission requires current CI when CI is required.
+          if (ciSnapshotId === undefined && intent.headSha !== undefined && requiresPassedCi(currentRepository))
+            return false;
           repositories.insertOrGetReviewDescriptionSnapshot({
             repositoryId: observation.repositoryId,
             pullRequestNumber: observation.pullRequestNumber,
@@ -602,7 +630,7 @@ export function createReviewIngress(
       const requestEpoch =
         manualRequestAt === undefined ? discovered?.requestEpoch : new Date(manualRequestAt).toISOString();
       if (!requestEpoch) return undefined;
-      return {
+      const resolved: ExactHeadReviewRequest = {
         repositoryId: repository.id,
         ...(repository.managementRevision === undefined ? {} : { managementRevision: repository.managementRevision }),
         pullRequestNumber: observation.pullRequestNumber,
@@ -619,6 +647,8 @@ export function createReviewIngress(
         projectionDigest,
         intentProjection,
       };
+      if (observation.ciFingerprint !== undefined) resolvedCiFingerprints.set(resolved, observation.ciFingerprint);
+      return resolved;
     },
   };
   return {
@@ -630,6 +660,8 @@ export function createReviewIngress(
         const current = repositories.getRepository(request.repositoryId);
         if (!current || current.managed === false || current.managementRevision !== request.managementRevision)
           throw new RepositoryPausedError(request.repositoryId);
+        if (current.reviewConfigId !== undefined && current.reviewConfigId !== request.presetId)
+          throw new ReviewIngressQueueRefused();
         if (request.requestAuthority === "assignment" && (!current.enabled || current.listed === false))
           throw new ReviewIngressQueueRefused();
         // An operator's manual request is answered by a review of this head
@@ -667,6 +699,15 @@ export function createReviewIngress(
             source: "poll",
           });
         }
+        const observedCiFingerprint = resolvedCiFingerprints.get(request);
+        // Manual admission retains its captured CI evidence identity. Automatic
+        // admission under CI Off never depends on CI and uses the PR-only identity.
+        const ciFingerprint =
+          request.requestAuthority === "manual"
+            ? observedCiFingerprint
+            : requiresPassedCi(current)
+              ? undefined
+              : optionalCiFingerprint(request.headSha, request.baseSha);
         const job = repositories.enqueueReviewForPassedHead(
           request.repositoryId,
           request.pullRequestNumber,
@@ -676,6 +717,7 @@ export function createReviewIngress(
             reviewConfigId: request.presetId,
             ...(policyDigest === undefined ? {} : { policyDigest }),
             ...(request.requestEpoch === undefined ? {} : { requestEpoch: request.requestEpoch }),
+            ...(ciFingerprint === undefined ? {} : { ciFingerprint }),
             observedDescriptionDigest: request.observedDescriptionDigest!,
             projectionDigest: request.projectionDigest!,
           },

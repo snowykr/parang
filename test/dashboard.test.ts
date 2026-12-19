@@ -63,11 +63,17 @@ const reviewDescriptionIdentity = {
   observedDescriptionDigest: "d".repeat(64),
   projectionDigest: "e".repeat(64),
 } as const;
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
 const reviewJobIdentity = (baseSha: string, repository: RepositoryConfig & { githubHost?: string }) => ({
   baseSha,
   reviewConfigId: policyReviewConfigId(repository, repository.githubHost ?? "github.com"),
   policyDigest: gjcReviewPolicyDigest(),
   ...reviewDescriptionIdentity,
+  ...passingCiProof,
 });
 function handler(overrides: Partial<DashboardControl> = {}, repositoryHost = "github.com") {
   const controls: DashboardControl = {
@@ -1156,6 +1162,117 @@ test("dashboard PR cards render four static queued status badges", async () => {
   expect(queued.querySelector(".card-actions .ui-select")).not.toBeNull();
 });
 
+function ciActivityCard(
+  number: number,
+  path: "request" | "queued",
+  activity: "queued" | "pending" | "in_progress",
+  failure = false,
+): DashboardCard {
+  const status = failure ? "FAILED" : "PENDING";
+  const rollupState = failure ? "FAILURE" : "PENDING";
+  const proof = {
+    rollupState,
+    ciPolicyResult: "SATISFIED",
+    ciEvaluatorVersion: 1,
+    ciActivity: activity,
+  };
+  const observation = {
+    status,
+    running: true,
+    requirePassedCi: true,
+    policyCurrent: true,
+    ...proof,
+  };
+  if (path === "request") {
+    return {
+      ...overviewTestIdentity(number),
+      kind: failure ? "CI_BLOCKED" : "REQUESTED_AWAITING_CI",
+      lane: failure ? "Inactive" : "Queued",
+      tag: failure ? "CI BLOCKED" : "REVIEW REQUESTED",
+      copy: failure ? "CI checks are not authorized for review." : "Review requested · awaiting CI observation.",
+      ciRunning: true,
+      ciStatus: status,
+      ...proof,
+      ciObservation: observation,
+    } as unknown as DashboardCard;
+  }
+  const gate = failure
+    ? {
+        kind: "CI_FAILED" as const,
+        tag: "CI FAILED" as const,
+        copy: "Waiting for required CI to pass; the review starts when it does.",
+        ciActivity: activity,
+      }
+    : {
+        kind: "CI_RUNNING" as const,
+        tag: "CI RUNNING" as const,
+        copy: "Waiting for CI checks to finish.",
+        ciActivity: activity,
+      };
+  return {
+    ...overviewTestIdentity(number),
+    kind: "QUEUED",
+    lane: failure ? "Inactive" : "Queued",
+    jobId: `job-${number}`,
+    gate,
+    tag: gate.tag,
+    copy: gate.copy,
+    ciRunning: true,
+    ciStatus: status,
+    ...proof,
+    ciObservation: observation,
+  } as unknown as DashboardCard;
+}
+
+const ciActivityCases = [
+  ["queued", "CI queued"],
+  ["pending", "CI pending"],
+  ["in_progress", "CI in progress"],
+] as const;
+
+test("#403 Overview renders queued, pending and in progress CI activity badges and counts", async () => {
+  const app = await createDashboardApp();
+  const cards = ciActivityCases.flatMap(([activity], index) => [
+    ciActivityCard(801 + index, "request", activity),
+    ciActivityCard(811 + index, "queued", activity),
+  ]);
+  app.client.drawCards({ ...emptyDashboardStatus, cards });
+  await app.click('#board button[aria-label="Show 1 more in Queued"]');
+  const queuedLane = [...app.document.querySelectorAll("#board .lane")].find(
+    (lane) => lane.querySelector("h3")?.textContent === "Queued",
+  );
+  expect(queuedLane?.querySelector(".lane-count")?.textContent).toBe("6");
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("6");
+  expect(app.document.querySelector("#metric-inactive")?.textContent).toBe("0");
+  for (const [index, [, badge]] of ciActivityCases.entries()) {
+    for (const number of [801 + index, 811 + index]) {
+      const card = overviewCard(app.document, "acme/overview", number);
+      expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+      expect(card.querySelector(".card-state .badge")?.textContent).toBe(badge);
+    }
+  }
+});
+
+test("#402 Overview shows CI failed instead of unfinished activity on both card paths", async () => {
+  const app = await createDashboardApp();
+  const cards = [
+    ciActivityCard(821, "request", "in_progress", true),
+    ciActivityCard(822, "queued", "in_progress", true),
+  ];
+  app.client.drawCards({ ...emptyDashboardStatus, cards });
+  const inactiveLane = [...app.document.querySelectorAll("#board .lane")].find(
+    (lane) => lane.querySelector("h3")?.textContent === "Inactive",
+  );
+  expect(inactiveLane?.querySelector(".lane-count")?.textContent).toBe("2");
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("0");
+  expect(app.document.querySelector("#metric-inactive")?.textContent).toBe("2");
+  for (const number of [821, 822]) {
+    const card = overviewCard(app.document, "acme/overview", number);
+    expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+    expect(card.querySelector(".card-state .badge")?.textContent).toBe("CI failed");
+  }
+});
+
 test("Overview omits routine queue and publication descriptions, keeping badges and retry times", async () => {
   const app = await createDashboardApp();
   const queueRetryAt = "2026-12-10T13:35:00.000Z";
@@ -1180,7 +1297,20 @@ test("Overview omits routine queue and publication descriptions, keeping badges 
         gate,
         tag: gate.tag,
         copy: gate.copy,
-        ciBypass: true as const,
+        ...(gate.kind === "CI_RUNNING"
+          ? {
+              ciObservation: {
+                status: "PENDING" as const,
+                running: true,
+                requirePassedCi: true,
+                policyCurrent: true,
+                ciEvaluatorVersion: 1 as const,
+                rollupState: "PENDING" as const,
+                ciPolicyResult: "SATISFIED" as const,
+                ciActivity: "in_progress" as const,
+              },
+            }
+          : { ciBypass: true as const }),
       },
       badge: gate.kind === "CI_RUNNING" ? "CI in progress" : "Ready",
       ...(gate.retryNotBefore === undefined ? {} : { retryAt: gate.retryNotBefore }),
@@ -1205,6 +1335,9 @@ test("Overview omits routine queue and publication descriptions, keeping badges 
         copy: "CI observed · awaiting admission.",
         ciRunning: false,
         ciStatus: "PASSED",
+        ciEvaluatorVersion: 1,
+        rollupState: "SUCCESS",
+        ciPolicyResult: "SATISFIED",
       },
       badge: "Ready",
     },
@@ -1888,6 +2021,7 @@ test("repository policy transition keeps live A visible until retirement and adm
       policyDigest: repository.policyDigest,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...passingCiProof,
     });
     markLocalReady(repositories);
     const claimed = repositories.claimNextReviewJob();
@@ -1914,6 +2048,7 @@ test("repository policy transition keeps live A visible until retirement and adm
       policyDigest: policyB,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...passingCiProof,
     });
     expect(currentB?.policyDigest).toBe(policyB);
     expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", jobId: currentB!.id }]);
@@ -1964,6 +2099,7 @@ test("a newer description leaves the running review of description A in place", 
       policyDigest: repository.policyDigest,
       observedDescriptionDigest: descriptionA.observedDescriptionDigest,
       projectionDigest: descriptionA.projection.projectionDigest,
+      ...passingCiProof,
     });
     markLocalReady(repositories);
     const claimedA = repositories.claimNextReviewJob();
@@ -1989,6 +2125,7 @@ test("a newer description leaves the running review of description A in place", 
       policyDigest: repository.policyDigest,
       observedDescriptionDigest: descriptionB.observedDescriptionDigest,
       projectionDigest: descriptionB.projection.projectionDigest,
+      ...passingCiProof,
     });
     // The claimed review is the analysis of this head; the edit does not replace it.
     expect(currentB).toMatchObject({
@@ -2053,6 +2190,7 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
       policyDigest: repository.policyDigest,
       observedDescriptionDigest: observation.observedDescriptionDigest,
       projectionDigest: observation.projection.projectionDigest,
+      ...passingCiProof,
     });
     markLocalReady(repositories);
     const committed = repositories.claimNextReviewJob();
@@ -2104,6 +2242,7 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
       reviewConfigId: repository.reviewConfigId,
       policyDigest: repository.policyDigest,
       ...reviewDescriptionIdentity,
+      ...passingCiProof,
     });
     const cancelled = repositories.claimNextReviewJob();
     if (!cancelled?.claimToken) throw new Error("expected a second claimed review job");
@@ -3368,7 +3507,7 @@ test("overview separates six active reviews from five queued retries and clears 
         isDraft: false,
         mergeable: "MERGEABLE",
       }),
-      getPullRequestChecks: async () => [],
+      getPullRequestChecks: async () => Object.assign([], { rollupState: null }),
     } as unknown as GhGateway;
     const api = createProductionRepositoryCliApi({
       config: { providers: {} },

@@ -15,6 +15,7 @@ const repositoryConfig = {
   defaultBranch: "main",
   githubHost: "github.com",
   enabled: true,
+  requirePassedCi: false,
 };
 const repository = {
   ...repositoryConfig,

@@ -19,7 +19,9 @@ import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-revi
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
 import { CommandNotStartedError, DrainedReviewAbortError, DrainedReviewBudgetError } from "./production-command.js";
+import type { ReviewProgressStatus } from "./review-agent-protocol.js";
 import { acquireReviewAuthBroker } from "./review-auth-broker.js";
+import type { ReviewProgressHost } from "./review-progress-host.js";
 import { startReviewTerminalHandoff, type TerminalHandoffRejection } from "./review-terminal-handoff.js";
 import { type SourceObservation, sourceOutcomeOf, sourcePhaseEnd, sourcePhaseStart } from "./source-observations.js";
 import { removeTreeBestEffort } from "./tree-cleanup.js";
@@ -64,6 +66,11 @@ export interface GjcReviewSessionInput {
    * checkout is being handed to the GJC runner. Must not throw or gate execution.
    */
   readonly onRunnerHandoff?: () => void;
+  /**
+   * Receives the host-side rolling progress check for this attempt once the
+   * isolated producer path is bound, before the review runner starts.
+   */
+  readonly onProgressCheckReady?: (check: () => ReviewProgressStatus) => void;
   readonly diagnostics?: {
     readonly executionPath: string;
     readonly retainTerminalAnalysis: (text: string) => void;
@@ -258,6 +265,7 @@ async function runSession(input: GjcReviewSessionInput, setupEnded?: () => void)
   const criticFile = await open(criticPath, "wx", 0o600);
   let handoff: Awaited<ReturnType<typeof startReviewTerminalHandoff>> | undefined;
   let providerView: Awaited<ReturnType<typeof buildGjcReviewSandbox>>["provider"] | undefined;
+  let progressHost: ReviewProgressHost | undefined;
   let safeToCleanup = true;
   let exitedWithoutResult = false;
   let producerEnded = false;
@@ -287,8 +295,10 @@ async function runSession(input: GjcReviewSessionInput, setupEnded?: () => void)
           input.temporaryRoot === undefined ? {} : { temporaryRoot: input.temporaryRoot },
         ),
       ...(input.diagnostics ? { executionPath: input.diagnostics.executionPath, terminalSocket: handoff!.path } : {}),
+      ...(input.onProgressCheckReady === undefined ? {} : { onProgressCheckReady: input.onProgressCheckReady }),
     });
     providerView = sandbox.provider;
+    progressHost = sandbox.progress;
     dispatchAttempted = true;
     input.onRunnerHandoff?.();
     setupEnded?.();
@@ -373,6 +383,7 @@ async function runSession(input: GjcReviewSessionInput, setupEnded?: () => void)
     if (error instanceof Error && error.name === "UndrainedCommandError") safeToCleanup = false;
     throw error;
   } finally {
+    progressHost?.stop();
     await criticFile.close().catch(() => {});
     // An unresolved physical tree retains every path it may still use. Neither
     // timeout nor transport loss authorizes teardown before positive drain.
