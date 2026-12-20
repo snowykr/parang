@@ -1856,8 +1856,17 @@ SSH resident, so switch the residents by hand together with the controller:
      files, GJC state, configuration and environment; put both roles on the
      same 0.5.9 build; start only the control plane, confirm stable startup
      (schema remains 124), then start the worker.
-6. Second verification, through the controller. Once the controller has
-   started the 0.5.9 resident, verify it with
+6. Second verification, through the controller. For enabled Local, wait until
+   `parang env show local` reports `ready` after worker startup. Local is
+   checked automatically; `env test` only accepts SSH environments. For each
+   SSH environment, enabled or disabled, read the current revision with
+   `parang env show <id>`, run `parang env test <id> <revision>`, and wait until
+   that revision's probe generation is the current one and reports `succeeded`
+   in `env show`. The test makes the controller connect to the new 0.5.9
+   resident, starting it if needed and reconciling its journal, including for a
+   disabled SSH environment with no unresolved work or replayable receipt; an
+   enabled environment must also be `ready`. Only after that success, while that
+   same 0.5.9 resident is running, verify actual readiness with
    `parang review-agent probe --readiness` from the new entrypoint and the same
    roots as step 4. This is valid readiness evidence only against that already
    running, same 0.5.9 resident. It skips the GitHub login check, reruns the
@@ -1869,19 +1878,14 @@ SSH resident, so switch the residents by hand together with the controller:
    readiness fails, the resident is left running and the fault must be recovered
    manually (fix the reported Git, disk, namespace/provider or build condition,
    or drain and stop the resident as in step 3 to switch it); the probe never
-   restarts or replaces it. For enabled Local, wait until
-   `parang env show local` reports `ready` after worker startup. Local is
-   checked automatically; `env test` only accepts SSH environments. For each
-   SSH environment, read the current revision with `parang env show <id>`, run
-   `parang env test <id> <revision>` and wait for that probe generation to
-   succeed in `env show`. An enabled environment must also be `ready`; a disabled
-   one goes offline again after the test. Do not restore lanes while an
-   environment is blocked or quarantined: an `environment_fault` quarantine
-   clears only after the pinned readiness check succeeds against the same
-   resident (`agentId` and incarnation), and a failed explicit probe schedules
-   no automatic retry. Restore the recorded enabled state and lanes with fresh
-   revisions and follow one review on Local and on each enabled SSH worker to
-   its published result.
+   restarts or replaces it. A disabled environment goes offline again after the
+   test; preserve its disabled state and do not restore lanes. Do not restore
+   lanes while an environment is blocked or quarantined: an `environment_fault`
+   quarantine clears only after the pinned readiness check succeeds against the
+   same resident (`agentId` and incarnation), and a failed explicit probe
+   schedules no automatic retry. Restore the recorded enabled state and lanes
+   with fresh revisions and follow one review on Local and on each enabled SSH
+   worker to its published result.
 
 Rollback keeps the controller, worker and every resident on one build and SDK:
 
