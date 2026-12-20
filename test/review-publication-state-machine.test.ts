@@ -5008,6 +5008,346 @@ test("a valid pre-POST pair without live or supersession corroboration falls bac
   }
 });
 
+type CompetingPrePostScope = "live_same_head" | "live_other_head";
+type CompetingLeaseCase = "expired" | "null" | "at" | "at+1ms" | "at-1ms" | "unexpired";
+type CompetingRunCase = "running" | "missing" | "cancelled" | "other-job" | "none";
+const competingJobBaseSha = "f".repeat(40);
+const competingEvidenceEpoch = "3".repeat(64);
+const competingRequestEpoch = requestEpoch;
+const competingCiFingerprint = "4".repeat(64);
+
+function setupCompetingPrePostPair(repositories: Repositories, scope: CompetingPrePostScope) {
+  const { input, owner } = nativePublication(repositories);
+  const action = repositories.materializePublicationIntentV2(input);
+  observeReviewHead(repositories, headBSha, headBRequestEpoch);
+  expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([
+    { headSha: headBSha, requestEpoch: headBRequestEpoch },
+  ]);
+  if (scope === "live_other_head") {
+    repositories.clearReviewRequest(repository.id, 7, "projection_hidden");
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+  }
+  return { action, owner };
+}
+
+function insertReviewJobFixture(
+  database: ParangDatabase,
+  input: {
+    readonly id: string;
+    readonly headSha: string;
+    readonly state: "QUEUED" | "RUNNING" | "CANCELLED";
+    readonly claimToken: string | null;
+    readonly leaseExpiresAt: string | null;
+    readonly baseSha?: string;
+  },
+) {
+  database.sqlite
+    .query(
+      `INSERT INTO review_jobs
+        (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state,
+          requested_at, evidence_epoch, request_epoch, ci_fingerprint, claim_token, lease_expires_at)
+       VALUES (?, ?, 7, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.id,
+      repository.id,
+      input.headSha,
+      input.baseSha ?? competingJobBaseSha,
+      reviewConfigId,
+      input.state,
+      requestEpoch,
+      competingEvidenceEpoch,
+      competingRequestEpoch,
+      competingCiFingerprint,
+      input.claimToken,
+      input.leaseExpiresAt,
+    );
+}
+
+function insertReviewRunFixture(
+  database: ParangDatabase,
+  input: {
+    readonly id: string;
+    readonly jobId: string;
+    readonly state: "RUNNING" | "CANCELLED";
+  },
+) {
+  database.sqlite
+    .query(
+      `INSERT INTO review_runs
+        (id, job_id, attempt, state, started_at, evidence_epoch, request_epoch, ci_fingerprint)
+       VALUES (?, ?, 1, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.id,
+      input.jobId,
+      input.state,
+      requestEpoch,
+      competingEvidenceEpoch,
+      competingRequestEpoch,
+      competingCiFingerprint,
+    );
+}
+
+function insertCompetingFixture(
+  database: ParangDatabase,
+  input: {
+    readonly jobId: string;
+    readonly headSha: string;
+    readonly state: "RUNNING" | "QUEUED";
+    readonly leaseExpiresAt: string | null;
+    readonly run: CompetingRunCase;
+  },
+) {
+  const runId = `${input.jobId}-run`;
+  const claimToken = input.run === "none" ? null : runId;
+  insertReviewJobFixture(database, {
+    id: input.jobId,
+    headSha: input.headSha,
+    state: input.state,
+    claimToken,
+    leaseExpiresAt: input.leaseExpiresAt,
+  });
+  if (input.run === "missing" || input.run === "none") return;
+  if (input.run === "other-job") {
+    const otherJobId = `${input.jobId}-other-job`;
+    insertReviewJobFixture(database, {
+      id: otherJobId,
+      headSha: input.headSha,
+      state: "CANCELLED",
+      claimToken: null,
+      leaseExpiresAt: null,
+      baseSha: "9".repeat(40),
+    });
+    insertReviewRunFixture(database, { id: runId, jobId: otherJobId, state: "RUNNING" });
+    return;
+  }
+  insertReviewRunFixture(database, {
+    id: runId,
+    jobId: input.jobId,
+    state: input.run === "cancelled" ? "CANCELLED" : "RUNNING",
+  });
+}
+
+function leaseExpiresAtFor(lease: CompetingLeaseCase, clock: number): string | null {
+  switch (lease) {
+    case "expired":
+      return new Date(clock - 60_000).toISOString();
+    case "null":
+      return null;
+    case "at":
+      return new Date(clock).toISOString();
+    case "at+1ms":
+      return new Date(clock + 1).toISOString();
+    case "at-1ms":
+      return new Date(clock - 1).toISOString();
+    case "unexpired":
+      return new Date(clock + 60_000).toISOString();
+  }
+  throw new Error(`Unhandled competing lease case: ${lease}`);
+}
+
+function expectPrePostDisposition(
+  reader: ReturnType<typeof createControlReviewReader>,
+  ownerJobId: string,
+  actionId: string,
+  expected: "SUPERSEDED_PRE_POST" | "UNKNOWN",
+) {
+  for (const projected of [
+    reader.get(ownerJobId),
+    reader.list({ repositoryId: repository.id }).find((job) => job.id === ownerJobId),
+  ]) {
+    expect(projected?.publication).toMatchObject({
+      id: actionId,
+      state: "PENDING",
+      prePostDisposition: expected,
+    });
+    if (expected === "SUPERSEDED_PRE_POST") expect(projected).not.toHaveProperty("publicationState");
+    else expect(projected).toMatchObject({ publicationState: "PENDING" });
+  }
+}
+
+function snapshotPrePostDatabase(database: ParangDatabase) {
+  return {
+    jobs: database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all(),
+    runs: database.sqlite.query("SELECT * FROM review_runs ORDER BY id").all(),
+    actions: database.sqlite.query("SELECT * FROM action_reservations ORDER BY id").all(),
+    intents: database.sqlite.query("SELECT * FROM review_publication_intents ORDER BY id").all(),
+    requests: database.sqlite.query("SELECT * FROM review_requests ORDER BY repository_id, pull_request_number").all(),
+  };
+}
+
+test("expired competing RUNNING job is not live_other_head supersession proof and classification is read-only", () => {
+  const clock = Date.now();
+  setSystemTime(clock);
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { action, owner } = setupCompetingPrePostPair(repositories, "live_other_head");
+    const competingJobId = "competing-other-head-running";
+    const expiredLease = leaseExpiresAtFor("expired", clock);
+    insertCompetingFixture(database, {
+      jobId: competingJobId,
+      headSha: headBSha,
+      state: "RUNNING",
+      leaseExpiresAt: expiredLease,
+      run: "running",
+    });
+    const before = snapshotPrePostDatabase(database);
+    const reader = createControlReviewReader(database);
+    for (let read = 0; read < 2; read += 1) {
+      expectPrePostDisposition(reader, owner.jobId, action.actionId, "UNKNOWN");
+    }
+    expect(snapshotPrePostDatabase(database)).toEqual(before);
+    expect(
+      database.sqlite.query("SELECT state, lease_expires_at FROM review_jobs WHERE id = ?").get(competingJobId),
+    ).toEqual({ state: "RUNNING", lease_expires_at: expiredLease });
+  } finally {
+    setSystemTime();
+    database.close();
+  }
+});
+
+test("expired same-head RUNNING job is not live_same_head corroboration and classification is read-only", () => {
+  const clock = Date.now();
+  setSystemTime(clock);
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { action, owner } = setupCompetingPrePostPair(repositories, "live_same_head");
+    const competingJobId = "competing-same-head-running";
+    const expiredLease = leaseExpiresAtFor("expired", clock);
+    insertCompetingFixture(database, {
+      jobId: competingJobId,
+      headSha,
+      state: "RUNNING",
+      leaseExpiresAt: expiredLease,
+      run: "running",
+    });
+    const before = snapshotPrePostDatabase(database);
+    const reader = createControlReviewReader(database);
+    for (let read = 0; read < 2; read += 1) {
+      expectPrePostDisposition(reader, owner.jobId, action.actionId, "SUPERSEDED_PRE_POST");
+    }
+    expect(snapshotPrePostDatabase(database)).toEqual(before);
+    expect(
+      database.sqlite.query("SELECT state, lease_expires_at FROM review_jobs WHERE id = ?").get(competingJobId),
+    ).toEqual({ state: "RUNNING", lease_expires_at: expiredLease });
+  } finally {
+    setSystemTime();
+    database.close();
+  }
+});
+
+const competingLivenessCases: readonly {
+  readonly label: string;
+  readonly state: "RUNNING" | "QUEUED";
+  readonly lease: CompetingLeaseCase;
+  readonly run: CompetingRunCase;
+  readonly live: boolean;
+}[] = [
+  { label: "NULL lease with RUNNING run", state: "RUNNING", lease: "null", run: "running", live: false },
+  {
+    label: "lease exactly at read time with RUNNING run",
+    state: "RUNNING",
+    lease: "at",
+    run: "running",
+    live: false,
+  },
+  {
+    label: "lease one millisecond after read time with RUNNING run",
+    state: "RUNNING",
+    lease: "at+1ms",
+    run: "running",
+    live: true,
+  },
+  {
+    label: "lease one millisecond before read time with RUNNING run",
+    state: "RUNNING",
+    lease: "at-1ms",
+    run: "running",
+    live: false,
+  },
+  {
+    label: "unexpired lease without a review run",
+    state: "RUNNING",
+    lease: "unexpired",
+    run: "missing",
+    live: false,
+  },
+  {
+    label: "unexpired lease with a cancelled review run",
+    state: "RUNNING",
+    lease: "unexpired",
+    run: "cancelled",
+    live: false,
+  },
+  {
+    label: "unexpired lease with a review run bound to another job",
+    state: "RUNNING",
+    lease: "unexpired",
+    run: "other-job",
+    live: false,
+  },
+  {
+    label: "unexpired lease without a claim token",
+    state: "RUNNING",
+    lease: "unexpired",
+    run: "none",
+    live: false,
+  },
+  {
+    label: "unexpired lease with a RUNNING review run",
+    state: "RUNNING",
+    lease: "unexpired",
+    run: "running",
+    live: true,
+  },
+  { label: "QUEUED without lease or run", state: "QUEUED", lease: "null", run: "none", live: true },
+];
+
+for (const scope of ["live_same_head", "live_other_head"] as const) {
+  for (const scenario of competingLivenessCases) {
+    const outcome =
+      scope === "live_same_head"
+        ? scenario.live
+          ? "prevents SUPERSEDED_PRE_POST"
+          : "does not prevent SUPERSEDED_PRE_POST"
+        : scenario.live
+          ? "classifies SUPERSEDED_PRE_POST"
+          : "stays UNKNOWN";
+    test(`${scope} ${scenario.label} ${outcome}`, () => {
+      const clock = Date.now();
+      setSystemTime(clock);
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const { action, owner } = setupCompetingPrePostPair(repositories, scope);
+        insertCompetingFixture(database, {
+          jobId: `competing-${scope}-${scenario.lease}-${scenario.run}`,
+          headSha: scope === "live_same_head" ? headSha : headBSha,
+          state: scenario.state,
+          leaseExpiresAt: leaseExpiresAtFor(scenario.lease, clock),
+          run: scenario.run,
+        });
+        const reader = createControlReviewReader(database);
+        const expected: "SUPERSEDED_PRE_POST" | "UNKNOWN" =
+          scope === "live_same_head"
+            ? scenario.live
+              ? "UNKNOWN"
+              : "SUPERSEDED_PRE_POST"
+            : scenario.live
+              ? "SUPERSEDED_PRE_POST"
+              : "UNKNOWN";
+        expectPrePostDisposition(reader, owner.jobId, action.actionId, expected);
+      } finally {
+        setSystemTime();
+        database.close();
+      }
+    });
+  }
+}
+
 const remoteProofTimestamp = "2026-08-29T00:00:00.000Z";
 for (const fixture of ["running", "cancelled"] as const) {
   for (const contradiction of [
