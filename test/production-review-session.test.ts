@@ -6661,6 +6661,294 @@ test.each([
   }
 });
 
+// #423: a prior RESOLVED verdict at the same head is preserved, but the
+// post-completion observation that ends the pull_request_closed seed must still
+// be recorded. Otherwise the same pull request is re-read on every pass.
+test("#423 a post-completion not_resolved observation preserves a prior RESOLVED verdict and ends terminal re-query", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, githubHost: "github.com" };
+    const job = admitNativeJob(repositories, configured);
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(job.id);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-12-18T07:00:00.000Z",
+      observedAt: "2026-12-18T07:01:00.000Z",
+    });
+    const detail = { phase: "controller", code: "pull_request_closed" };
+    repositories.cancelReviewJob(job.id, job.claimToken!, "pull_request_closed", detail, {
+      kind: "stale_request",
+      code: "pull_request_closed",
+      detail,
+      retry: "none",
+      phase: "controller",
+    });
+    database.sqlite
+      .query("UPDATE review_jobs SET requested_at = ?, finished_at = ? WHERE id = ?")
+      .run("2026-12-18T08:00:00.000Z", "2026-12-18T09:00:00.000Z", job.id);
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toContainEqual({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      inactiveCard: false,
+      finishedAt: "2026-12-18T09:00:00.000Z",
+    });
+
+    let pullRequestReads = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => {
+        pullRequestReads += 1;
+        return { ...pullRequest, state: "OPEN" };
+      },
+      getPullRequestReviews: async () => [],
+      getPullRequestReviewRequests: async () => [],
+      getPullRequestCommitShas: async () => [headSha],
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+
+    const fence = repositories.completedReviewHighWater();
+    const observations = await control.discoverCompletedReviews!(configured, "terminal_candidates");
+    const observation = observations.find((item) => item.pullRequestNumber === pullRequest.number);
+    if (!observation) throw new Error("expected a not_resolved terminal observation");
+    expect(observation).toEqual({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "not_resolved",
+    });
+    expect(repositories.recordDiscoveredCompletedReview(observation, fence)).toBeTrue();
+    expect(repositories.listOpenCompletedReviewSnapshots()).toContainEqual(
+      expect.objectContaining({
+        repositoryId: configured.id,
+        pullRequestNumber: pullRequest.number,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt: "2026-12-18T07:00:00.000Z",
+      }),
+    );
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
+
+    const readsAfterObservation = pullRequestReads;
+    await expect(control.discoverCompletedReviews!(configured, "terminal_candidates")).resolves.toEqual([]);
+    expect(pullRequestReads).toBe(readsAfterObservation);
+  } finally {
+    database.close();
+  }
+});
+
+// #423: a dismissed review observed while the pull request was still open is
+// not a closure observation. It must not exclude a non-manual
+// pull_request_closed seed from terminal recovery when the immediate closure
+// snapshot write failed.
+test.each([
+  "assignment",
+  "auto_self",
+] as const)("#423 a pre-completion dismissed snapshot does not block terminal recovery (%s)", async (requestAuthority) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, githubHost: "github.com" };
+    const job = admitNativeJob(repositories, configured);
+    database.sqlite.query("UPDATE review_jobs SET request_authority = ? WHERE id = ?").run(requestAuthority, job.id);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "dismissed",
+      observedAt: "2026-12-18T08:30:00.000Z",
+    });
+    const detail = { phase: "controller", code: "pull_request_closed" };
+    repositories.cancelReviewJob(job.id, job.claimToken!, "pull_request_closed", detail, {
+      kind: "stale_request",
+      code: "pull_request_closed",
+      detail,
+      retry: "none",
+      phase: "controller",
+    });
+    database.sqlite
+      .query("UPDATE review_jobs SET requested_at = ?, finished_at = ? WHERE id = ?")
+      .run("2026-12-18T08:00:00.000Z", "2026-12-18T09:00:00.000Z", job.id);
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toContainEqual({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      inactiveCard: false,
+      finishedAt: "2026-12-18T09:00:00.000Z",
+    });
+
+    let pullRequestReads = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => {
+        pullRequestReads += 1;
+        return { ...pullRequest, state: "MERGED" };
+      },
+      getPullRequestReviews: async () => [],
+      getPullRequestReviewRequests: async () => [],
+      getPullRequestCommitShas: async () => [headSha],
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+
+    const fence = repositories.completedReviewHighWater();
+    const observations = await control.discoverCompletedReviews!(configured, "terminal_candidates");
+    expect(pullRequestReads).toBe(1);
+    const observation = observations.find((item) => item.pullRequestNumber === pullRequest.number);
+    if (!observation) throw new Error("expected a merged terminal observation");
+    expect(observation).toEqual({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "merged",
+    });
+    expect(repositories.recordDiscoveredCompletedReview(observation, fence)).toBeTrue();
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+// #423: a not_resolved observation belongs to the head it observed. Another
+// head of the same pull request must not hide a pull_request_closed recovery
+// candidate for the job's head.
+test("#423 a not_resolved observation at a different head does not mask a pull_request_closed recovery candidate", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, githubHost: "github.com" };
+    const job = admitNativeJob(repositories, configured);
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(job.id);
+    const detail = { phase: "controller", code: "pull_request_closed" };
+    repositories.cancelReviewJob(job.id, job.claimToken!, "pull_request_closed", detail, {
+      kind: "stale_request",
+      code: "pull_request_closed",
+      detail,
+      retry: "none",
+      phase: "controller",
+    });
+    database.sqlite
+      .query("UPDATE review_jobs SET requested_at = ?, finished_at = ? WHERE id = ?")
+      .run("2026-12-18T08:00:00.000Z", "2026-12-18T09:00:00.000Z", job.id);
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toContainEqual({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      inactiveCard: false,
+      finishedAt: "2026-12-18T09:00:00.000Z",
+    });
+
+    const otherHeadSha = "d".repeat(40);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha: otherHeadSha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-12-18T07:00:00.000Z",
+      observedAt: "2026-12-18T07:01:00.000Z",
+    });
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha: otherHeadSha,
+      status: "STALE",
+      staleReason: "not_resolved",
+      observedAt: "2026-12-18T09:30:00.000Z",
+    });
+
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toContainEqual({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      inactiveCard: false,
+      finishedAt: "2026-12-18T09:00:00.000Z",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+// #423: the same not_resolved observation is read again on every discovery
+// pass. Repeated observations must not append duplicate audit entries.
+test("#423 repeated not_resolved observations for the same head record a single audit entry", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, githubHost: "github.com" };
+    const job = admitNativeJob(repositories, configured);
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(job.id);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-12-18T07:00:00.000Z",
+      observedAt: "2026-12-18T07:01:00.000Z",
+    });
+    const detail = { phase: "controller", code: "pull_request_closed" };
+    repositories.cancelReviewJob(job.id, job.claimToken!, "pull_request_closed", detail, {
+      kind: "stale_request",
+      code: "pull_request_closed",
+      detail,
+      retry: "none",
+      phase: "controller",
+    });
+    database.sqlite
+      .query("UPDATE review_jobs SET requested_at = ?, finished_at = ? WHERE id = ?")
+      .run("2026-12-18T08:00:00.000Z", "2026-12-18T09:00:00.000Z", job.id);
+
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "not_resolved",
+      observedAt: "2026-12-18T09:10:00.000Z",
+    });
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "not_resolved",
+      observedAt: "2026-12-18T09:20:00.000Z",
+    });
+
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.completed_not_resolved'")
+        .get(),
+    ).toEqual({ count: 1 });
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 test("an abort inside admission CI binds every review read and terminates its supervised child", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-authority-abort-"));
   const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);

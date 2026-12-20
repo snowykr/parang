@@ -9748,8 +9748,41 @@ export class RepositoryWork extends RepositoryLifecycle {
         current !== undefined &&
         (current.status === "RESOLVED" || current.status === "MERGED") &&
         current.head_sha.toLowerCase() === snapshot.headSha.toLowerCase()
-      )
+      ) {
+        if (snapshot.staleReason?.toLowerCase() === "not_resolved") {
+          // Preserve the prior verdict row, but keep the observation that the
+          // pull request was still open so terminal recovery can stop re-reading it.
+          // Only the exact head's non-manual closure candidates are ended, and the
+          // key names the job's ended attempt because Retry reuses the job id.
+          const observedAt = snapshot.observedAt ?? now();
+          const headSha = current.head_sha.toLowerCase();
+          const detail = canonicalizeJson({ headSha, pullRequestNumber: snapshot.pullRequestNumber, observedAt });
+          const subject = `${snapshot.pullRequestNumber}:${headSha}`;
+          const candidates = this.database.sqlite
+            .query<{ id: string; ended_at: string }, [string, number, string, string]>(
+              `SELECT jobs.id, COALESCE(jobs.finished_at, jobs.requested_at) AS ended_at
+               FROM review_jobs AS jobs
+               WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) = ?
+                 AND ${nonManualPullRequestClosedJob("jobs")}
+                 AND julianday(?) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))`,
+            )
+            .all(snapshot.repositoryId, snapshot.pullRequestNumber, headSha, observedAt);
+          for (const candidate of candidates) {
+            this.database.sqlite
+              .query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
+              VALUES (?, ?, 'review.completed_not_resolved', ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+              .run(
+                randomUUID(),
+                snapshot.repositoryId,
+                subject,
+                detail,
+                observedAt,
+                `review.completed_not_resolved:${candidate.id}:${candidate.ended_at}`,
+              );
+          }
+        }
         return current.id;
+      }
     }
     const id = randomUUID();
     this.database.sqlite
@@ -10234,8 +10267,12 @@ export class RepositoryWork extends RepositoryLifecycle {
            SELECT 1 FROM completed_review_snapshots AS terminal
            WHERE terminal.repository_id = jobs.repository_id
              AND terminal.pull_request_number = jobs.pull_request_number
-             AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed'))
+             AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix'))
+               OR (terminal.status = 'STALE' AND terminal.stale_reason = 'dismissed'
+                 AND (NOT ${nonManualPullRequestClosedJob("jobs")}
+                   OR julianday(terminal.observed_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))))
                OR (${nonManualPullRequestClosedJob("jobs")}
+                 AND lower(terminal.head_sha) = lower(jobs.head_sha)
                  AND julianday(terminal.observed_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))))
              AND julianday(terminal.observed_at) >= julianday(jobs.requested_at)
              -- A dismissed review does not end the PR: manual inactive work and checkout blocks keep their cards.
@@ -10246,6 +10283,12 @@ export class RepositoryWork extends RepositoryLifecycle {
                  AND newer.pull_request_number = terminal.pull_request_number
                  AND newer.rowid > terminal.rowid
              )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM audit_log AS observed
+           WHERE observed.reconciliation_key = 'review.completed_not_resolved:' || jobs.id || ':' || COALESCE(jobs.finished_at, jobs.requested_at)
+             AND ${nonManualPullRequestClosedJob("jobs")}
+             AND julianday(observed.created_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))
          )
        )
        SELECT candidates.repository_id, candidates.pull_request_number, candidates.head_sha, candidates.inactive_card,
