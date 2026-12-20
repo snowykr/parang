@@ -287,6 +287,17 @@ export const MAX_REVIEW_DEADLINE_MINUTES = Math.floor((2 ** 31 - 1) / 60_000);
  */
 const TERMINAL_CLOSURE_PROBE_MS = 500;
 
+/**
+ * Hard budget for recording an ended pull request's completed-review snapshot
+ * after its closure was observed. The MERGED path reads the review list, and
+ * when the viewer's latest verdict is CHANGES_REQUESTED also the pull request
+ * and its commit list, as up to three sequential GitHub reads. It is a
+ * separate signal from the closure probe so that probe cannot consume it;
+ * worker shutdown still aborts it, and it remains bounded instead of running
+ * to the 600-second command timeout while worktree custody is held.
+ */
+const TERMINAL_SNAPSHOT_BUDGET_MS = 2_000;
+
 const diagnosticShaPrefix = /^[a-f0-9]{12}$/;
 const diagnosticCorrelationKey = /^[A-Za-z0-9:._-]{1,64}$/;
 const diagnosticReason = /^[a-z0-9_]{1,64}$/;
@@ -4077,6 +4088,27 @@ async function createProductionRoleRuntime(
               // The review is aborted, so the reads allowed past it are bound to
               // the worker shutdown signal and a hard budget: they never start
               // after a shutdown and cannot hold the worktree past that budget.
+              // The closure probe and the ended-pull-request snapshot read get
+              // separate budgets so the probe cannot consume the snapshot's.
+              const terminalSnapshotGateway = (): GhGateway =>
+                boundGateway(
+                  AbortSignal.any([
+                    ...(jobSignal === undefined ? [] : [jobSignal]),
+                    AbortSignal.timeout(TERMINAL_SNAPSHOT_BUDGET_MS),
+                  ]),
+                  onUndrained,
+                  gatewayRunner,
+                );
+              if (first.kind === "closed") {
+                if (!jobSignal?.aborted)
+                  await recordEndedPullRequest(
+                    terminalSnapshotGateway(),
+                    repository,
+                    job.pullRequestNumber,
+                    first.pullRequest,
+                  );
+                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
+              }
               const terminalProbe = boundGateway(
                 AbortSignal.any([
                   ...(jobSignal === undefined ? [] : [jobSignal]),
@@ -4085,15 +4117,17 @@ async function createProductionRoleRuntime(
                 onUndrained,
                 gatewayRunner,
               );
-              if (first.kind === "closed") {
-                await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, first.pullRequest);
-                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
-              }
               // Closure the poll observed OPEN is caught here rather than by an
               // unbounded post-abort `gh pr view`.
               const afterTimeout = await terminalProbe.getPullRequest(reviewRef).catch(() => undefined);
               if (afterTimeout !== undefined && afterTimeout.state !== "OPEN") {
-                await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, afterTimeout);
+                if (!jobSignal?.aborted)
+                  await recordEndedPullRequest(
+                    terminalSnapshotGateway(),
+                    repository,
+                    job.pullRequestNumber,
+                    afterTimeout,
+                  );
                 return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
               const detail = {

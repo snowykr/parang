@@ -987,6 +987,17 @@ const manualReviewWithInactiveCard = (jobs: string): string =>
     AND (${jobs}.state = 'FAILED' OR (${jobs}.state = 'CANCELLED'
       AND COALESCE(${jobs}.completion_code, '') NOT IN (${CANCELLATIONS_WITHOUT_INACTIVE_CARD.join(", ")})))
     AND ${jobs}.rowid = ${newestAttemptRowid(`${jobs}.repository_id`, `${jobs}.pull_request_number`)})`;
+/**
+ * A non-manual review cancelled because GitHub reported its pull request closed
+ * or merged. Its immediate snapshot write is best effort, so it remains a
+ * terminal discovery seed until an observation made after it finished is
+ * recorded; any such observation ends the seed so a still-open pull request
+ * cannot be re-read forever.
+ */
+const nonManualPullRequestClosedJob = (jobs: string): string =>
+  `(${jobs}.state = 'CANCELLED'
+    AND COALESCE(${jobs}.request_authority, 'assignment') <> 'manual'
+    AND (${jobs}.completion_code = 'pull_request_closed' OR ${jobs}.error = 'pull_request_closed'))`;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
 /**
@@ -10217,12 +10228,15 @@ export class RepositoryWork extends RepositoryLifecycle {
        FROM review_jobs AS jobs
        WHERE jobs.repository_id = ?
          AND (jobs.state = 'COMPLETED' OR jobs.state = 'FAILED' OR (jobs.state = 'CANCELLED' AND jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat'))
+           OR ${nonManualPullRequestClosedJob("jobs")}
            OR ${manualReviewWithInactiveCard("jobs")} OR ${publicCheckoutPolicyBlockedJobSql("jobs")})
          AND NOT EXISTS (
            SELECT 1 FROM completed_review_snapshots AS terminal
            WHERE terminal.repository_id = jobs.repository_id
              AND terminal.pull_request_number = jobs.pull_request_number
-             AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed')))
+             AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed'))
+               OR (${nonManualPullRequestClosedJob("jobs")}
+                 AND julianday(terminal.observed_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))))
              AND julianday(terminal.observed_at) >= julianday(jobs.requested_at)
              -- A dismissed review does not end the PR: manual inactive work and checkout blocks keep their cards.
              AND NOT (terminal.stale_reason IS 'dismissed' AND (${manualReviewWithInactiveCard("jobs")} OR ${publicCheckoutPolicyBlockedJobSql("jobs")}))

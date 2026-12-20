@@ -5320,7 +5320,7 @@ const REVIEW_HELD_READ_MS = 4_000;
 const REVIEW_CUSTODY_HELD_READ_MS = 8_000;
 
 function heldReviewPullRequestJson(
-  overrides: { readonly headRefOid?: string; readonly baseRefOid?: string } = {},
+  overrides: { readonly headRefOid?: string; readonly baseRefOid?: string; readonly state?: string } = {},
 ): string {
   return JSON.stringify({
     number: pullRequest.number,
@@ -5331,7 +5331,7 @@ function heldReviewPullRequestJson(
     baseRefName: pullRequest.baseRefName,
     title: pullRequest.title,
     body: pullRequest.body,
-    state: pullRequest.state,
+    state: overrides.state ?? pullRequest.state,
     isDraft: pullRequest.isDraft,
     mergeable: pullRequest.mergeable,
   });
@@ -5383,6 +5383,7 @@ type HeldReviewReadFixture = {
   readonly root: string;
   readonly stallScript: string;
   readonly responderScript: string;
+  readonly delayedScript: string;
   readonly children: () => readonly HeldReviewChild[];
 };
 
@@ -5399,6 +5400,23 @@ async function heldReviewReadFixture(
   const root = await mkdtemp(join(tmpdir(), "parang-held-review-read-"));
   const stallScript = join(root, "held-gh-read.ts");
   const responderScript = join(root, "gh-response.ts");
+  const delayedScript = join(root, "delayed-gh-response.ts");
+  await writeFile(
+    delayedScript,
+    [
+      'import { renameSync, writeFileSync } from "node:fs";',
+      "const recordDir = process.env.PARANG_HELD_RECORD_DIR;",
+      "if (recordDir !== undefined && recordDir.length > 0) {",
+      '  const record = recordDir + "/held-" + process.pid + ".json";',
+      '  writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, parent: process.ppid }));',
+      '  renameSync(record + ".tmp", record);',
+      "}",
+      'const delayMs = Number(process.env.PARANG_GH_DELAY_MS ?? "0");',
+      "if (Number.isFinite(delayMs) && delayMs > 0) await Bun.sleep(delayMs);",
+      'process.stdout.write(process.env.PARANG_GH_STDOUT ?? "");',
+      "",
+    ].join("\n"),
+  );
   await writeFile(
     stallScript,
     [
@@ -5427,7 +5445,63 @@ async function heldReviewReadFixture(
           throw new Error(`held read record ${entry} is unreadable: ${JSON.stringify(contents)}`, { cause: error });
         }
       });
-  return { root, stallScript, responderScript, children };
+  return { root, stallScript, responderScript, delayedScript, children };
+}
+
+function ghResponseRequest(
+  request: Parameters<CommandRunner>[0],
+  fixture: HeldReviewReadFixture,
+  stdout: string,
+): Parameters<CommandRunner>[0] {
+  return {
+    ...request,
+    command: process.execPath,
+    args: [fixture.responderScript],
+    env: { ...request.env, PARANG_GH_STDOUT: stdout },
+  };
+}
+
+function delayedGhResponseRequest(
+  request: Parameters<CommandRunner>[0],
+  fixture: HeldReviewReadFixture,
+  stdout: string,
+  delayMs: number,
+  recordDirectory?: string,
+): Parameters<CommandRunner>[0] {
+  return {
+    ...request,
+    command: process.execPath,
+    args: [fixture.delayedScript],
+    env: {
+      ...request.env,
+      PARANG_GH_STDOUT: stdout,
+      PARANG_GH_DELAY_MS: String(delayMs),
+      ...(recordDirectory === undefined ? {} : { PARANG_HELD_RECORD_DIR: recordDirectory }),
+    },
+  };
+}
+
+function captureEndedPullRequestLogs() {
+  const entries: Array<Record<string, unknown>> = [];
+  const spy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    for (const arg of args) {
+      if (typeof arg !== "string") continue;
+      for (const line of arg.split("\n")) {
+        if (!line.startsWith("{")) continue;
+        try {
+          const parsed = JSON.parse(line) as {
+            readonly message?: unknown;
+            readonly fields?: Record<string, unknown>;
+          };
+          if (parsed.message === "unable to record an ended pull request" && parsed.fields !== undefined)
+            entries.push(parsed.fields);
+        } catch {
+          // Keep unrelated diagnostics on the same stderr sink out of the capture.
+        }
+      }
+    }
+  });
+  return { entries, restore: () => spy.mockRestore() };
 }
 
 async function heldReviewChildrenGone(children: readonly HeldReviewChild[], budgetMs: number): Promise<boolean> {
@@ -6039,6 +6113,553 @@ for (const scenario of ["budget", "shutdown"] as const) {
     }
   }, 15_000);
 }
+
+async function terminalClosureRuntime(input: {
+  readonly root: string;
+  readonly releaseFd: number;
+  readonly repositories: Repositories;
+  readonly prepare: (request: Parameters<CommandRunner>[0]) => Parameters<CommandRunner>[0];
+  readonly reviewSessionTimeoutMs: number;
+  readonly remoteObservationIntervalMs?: number;
+  readonly onSession?: (signal: AbortSignal | undefined) => void;
+  readonly onAborted?: () => void;
+}) {
+  return await createProductionReviewWorkerRuntime({
+    config: { providers: { github: {} } },
+    repositories: input.repositories,
+    runner: createSupervisedCommandRunner(input.releaseFd, input.prepare),
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "token",
+      PARANG_WORKSPACE_ROOT: join(input.root, "workspaces"),
+      PARANG_GJC_AGENT_DIR: join(input.root, "agent"),
+      PATH: process.env.PATH,
+    },
+    seams: {
+      reviewSessionTimeoutMs: input.reviewSessionTimeoutMs,
+      remoteObservationIntervalMs: input.remoteObservationIntervalMs ?? 60_000,
+      createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+      runReviewSession: async ({ signal }) => {
+        input.onSession?.(signal);
+        return await new Promise<never>((_resolve, reject) => {
+          const onAbort = (): void => {
+            input.onAborted?.();
+            reject(signal!.reason);
+          };
+          if (signal!.aborted) onAbort();
+          else signal!.addEventListener("abort", onAbort, { once: true });
+        });
+      },
+    },
+  });
+}
+
+// The closure probe decides that the pull request ended; the MERGED snapshot
+// read after it is a separate bounded operation. Delaying the reviews read past
+// the 500 ms closure-probe budget proves the snapshot does not share that budget
+// and no ended-pull-request TimeoutError is logged.
+test("a closure-observed MERGED snapshot is recorded when the reviews read outlasts the closure probe budget", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-terminal-merged-reviews-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const openView = heldReviewPullRequestJson();
+  const mergedView = heldReviewPullRequestJson({ state: "MERGED" });
+  const logs = captureEndedPullRequestLogs();
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    let reviewAbortedAt: number | undefined;
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") return request;
+      const args = request.args;
+      const isPullRequestView = args[0] === "pr" && args[1] === "view";
+      const isReviews = args[0] === "api" && args.some((arg) => arg.includes("/reviews?"));
+      if (isPullRequestView && sessionStarted) return ghResponseRequest(request, fixture, mergedView);
+      if (isReviews && reviewAbortedAt !== undefined) return delayedGhResponseRequest(request, fixture, "[]", 600);
+      const response = cannedHeldReadResponse(args, openView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      return ghResponseRequest(request, fixture, response);
+    };
+    const runtime = await terminalClosureRuntime({
+      root,
+      releaseFd: release.fd,
+      repositories,
+      prepare,
+      reviewSessionTimeoutMs: 5_000,
+      onSession: () => {
+        sessionStarted = true;
+      },
+      onAborted: () => {
+        reviewAbortedAt = Date.now();
+      },
+    });
+    const execution = await runtime.executeReview(job);
+    expect({
+      completion: execution.completion,
+      snapshots: database.sqlite
+        .query(
+          "SELECT head_sha, status, review_state, stale_reason, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC",
+        )
+        .all(repository.id, pullRequest.number),
+      endedErrors: logs.entries,
+    }).toEqual({
+      completion: expect.objectContaining({ kind: "stale_request", code: "pull_request_closed", retry: "none" }),
+      snapshots: [
+        { head_sha: headSha, status: "STALE", review_state: null, stale_reason: "merged", submitted_at: null },
+      ],
+      endedErrors: [],
+    });
+  } finally {
+    logs.restore();
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// The timeout branch first rechecks closure with `gh pr view`. That read is
+// allowed to consume most of its own 500 ms closure-probe budget; the MERGED
+// snapshot read that follows still needs a fresh separate budget.
+test("a timeout-branch MERGED snapshot is recorded after pr view consumes most of the closure probe budget", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-terminal-timeout-merged-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const openView = heldReviewPullRequestJson();
+  const mergedView = heldReviewPullRequestJson({ state: "MERGED" });
+  const logs = captureEndedPullRequestLogs();
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const job = admitNativeJob(repositories);
+    let reviewAbortedAt: number | undefined;
+    let terminalRecheck = false;
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") return request;
+      const args = request.args;
+      const isPullRequestView = args[0] === "pr" && args[1] === "view";
+      const isReviews = args[0] === "api" && args.some((arg) => arg.includes("/reviews?"));
+      const afterAbort = reviewAbortedAt !== undefined && Date.now() >= reviewAbortedAt;
+      if (isPullRequestView && afterAbort) {
+        terminalRecheck = true;
+        return delayedGhResponseRequest(request, fixture, mergedView, 250);
+      }
+      if (isReviews && afterAbort) return delayedGhResponseRequest(request, fixture, "[]", 300);
+      const response = cannedHeldReadResponse(args, openView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      return ghResponseRequest(request, fixture, response);
+    };
+    const runtime = await terminalClosureRuntime({
+      root,
+      releaseFd: release.fd,
+      repositories,
+      prepare,
+      reviewSessionTimeoutMs: 300,
+      remoteObservationIntervalMs: 60_000,
+      onAborted: () => {
+        reviewAbortedAt = Date.now();
+      },
+    });
+    const execution = await runtime.executeReview(job);
+    expect({
+      terminalRecheck,
+      completion: execution.completion,
+      snapshots: database.sqlite
+        .query(
+          "SELECT head_sha, status, review_state, stale_reason, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC",
+        )
+        .all(repository.id, pullRequest.number),
+      endedErrors: logs.entries,
+    }).toEqual({
+      terminalRecheck: true,
+      completion: expect.objectContaining({ kind: "stale_request", code: "pull_request_closed", retry: "none" }),
+      snapshots: [
+        { head_sha: headSha, status: "STALE", review_state: null, stale_reason: "merged", submitted_at: null },
+      ],
+      endedErrors: [],
+    });
+  } finally {
+    logs.restore();
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// A MERGED snapshot whose viewer verdict is CHANGES_REQUESTED reads reviews and
+// then the commit history sequentially. The combined path must fit the separate
+// snapshot budget instead of being cancelled by the closure probe's 500 ms.
+test("a MERGED CHANGES_REQUESTED snapshot is recorded after its sequential reviews and commit reads", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-terminal-merged-commits-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const openView = heldReviewPullRequestJson();
+  const mergedView = heldReviewPullRequestJson({ state: "MERGED" });
+  const reviewSubmittedAt = "2026-12-18T08:00:00.000Z";
+  const changesReviews = JSON.stringify([
+    [
+      {
+        id: 12345,
+        user: { login: "reviewer" },
+        state: "CHANGES_REQUESTED",
+        commit_id: headSha,
+        submitted_at: reviewSubmittedAt,
+      },
+    ],
+  ]);
+  const pullDetail = JSON.stringify({ number: pullRequest.number, commits: 1 });
+  const commitList = JSON.stringify([[{ sha: headSha, commit: { message: "final" } }]]);
+  const logs = captureEndedPullRequestLogs();
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    let reviewAbortedAt: number | undefined;
+    let commitShaReads = 0;
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") return request;
+      const args = request.args;
+      const isPullRequestView = args[0] === "pr" && args[1] === "view";
+      const isReviews = args[0] === "api" && args.some((arg) => arg.includes("/reviews?"));
+      const isPullDetail =
+        args[0] === "api" && args[1] === `repos/${repository.owner}/${repository.name}/pulls/${pullRequest.number}`;
+      const isCommits = args[0] === "api" && args.some((arg) => arg.includes("/commits?"));
+      if (isPullRequestView && sessionStarted) return ghResponseRequest(request, fixture, mergedView);
+      if (reviewAbortedAt !== undefined) {
+        if (isReviews) return delayedGhResponseRequest(request, fixture, changesReviews, 180);
+        if (isPullDetail) return delayedGhResponseRequest(request, fixture, pullDetail, 180);
+        if (isCommits) {
+          commitShaReads += 1;
+          return delayedGhResponseRequest(request, fixture, commitList, 180);
+        }
+      }
+      const response = cannedHeldReadResponse(args, openView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      return ghResponseRequest(request, fixture, response);
+    };
+    const runtime = await terminalClosureRuntime({
+      root,
+      releaseFd: release.fd,
+      repositories,
+      prepare,
+      reviewSessionTimeoutMs: 5_000,
+      onSession: () => {
+        sessionStarted = true;
+      },
+      onAborted: () => {
+        reviewAbortedAt = Date.now();
+      },
+    });
+    const execution = await runtime.executeReview(job);
+    expect({
+      commitShaReads,
+      completion: execution.completion,
+      snapshots: database.sqlite
+        .query(
+          "SELECT head_sha, status, review_state, stale_reason, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC",
+        )
+        .all(repository.id, pullRequest.number),
+      endedErrors: logs.entries,
+    }).toEqual({
+      commitShaReads: 1,
+      completion: expect.objectContaining({ kind: "stale_request", code: "pull_request_closed", retry: "none" }),
+      snapshots: [
+        {
+          head_sha: headSha,
+          status: "MERGED",
+          review_state: "CHANGES_REQUESTED",
+          stale_reason: null,
+          submitted_at: reviewSubmittedAt,
+        },
+      ],
+      endedErrors: [],
+    });
+  } finally {
+    logs.restore();
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// The CLOSED path has no verdict or commit history to observe: it stays
+// STALE/closed and issues no reviews or commit reads after termination.
+test("a CLOSED terminal pull request records STALE closed without reviews or commit reads", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-terminal-closed-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const openView = heldReviewPullRequestJson();
+  const closedView = heldReviewPullRequestJson({ state: "CLOSED" });
+  const logs = captureEndedPullRequestLogs();
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    let reviewAbortedAt: number | undefined;
+    const terminalReads: string[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") return request;
+      const args = request.args;
+      const isPullRequestView = args[0] === "pr" && args[1] === "view";
+      if (isPullRequestView && sessionStarted) return ghResponseRequest(request, fixture, closedView);
+      if (reviewAbortedAt !== undefined && Date.now() >= reviewAbortedAt) terminalReads.push(args.join(" "));
+      const response = cannedHeldReadResponse(args, openView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      return ghResponseRequest(request, fixture, response);
+    };
+    const runtime = await terminalClosureRuntime({
+      root,
+      releaseFd: release.fd,
+      repositories,
+      prepare,
+      reviewSessionTimeoutMs: 5_000,
+      onSession: () => {
+        sessionStarted = true;
+      },
+      onAborted: () => {
+        reviewAbortedAt = Date.now();
+      },
+    });
+    const execution = await runtime.executeReview(job);
+    expect({
+      terminalReads,
+      completion: execution.completion,
+      snapshots: database.sqlite
+        .query(
+          "SELECT head_sha, status, review_state, stale_reason, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC",
+        )
+        .all(repository.id, pullRequest.number),
+      endedErrors: logs.entries,
+    }).toEqual({
+      terminalReads: [],
+      completion: expect.objectContaining({ kind: "stale_request", code: "pull_request_closed", retry: "none" }),
+      snapshots: [
+        { head_sha: headSha, status: "STALE", review_state: null, stale_reason: "closed", submitted_at: null },
+      ],
+      endedErrors: [],
+    });
+  } finally {
+    logs.restore();
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// The separate snapshot budget still carries the worker shutdown signal: a
+// shutdown during the MERGED reviews read terminates the child promptly and
+// records no snapshot, and no read starts after the abort.
+test("worker shutdown during the MERGED snapshot read terminates it and records no snapshot", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-terminal-merged-shutdown-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const openView = heldReviewPullRequestJson();
+  const mergedView = heldReviewPullRequestJson({ state: "MERGED" });
+  const logs = captureEndedPullRequestLogs();
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    let reviewAbortedAt: number | undefined;
+    let probeSignal: AbortSignal | undefined;
+    let probeStartedAt: number | undefined;
+    const reads: Array<{ readonly args: string; readonly at: number }> = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") return request;
+      const args = request.args;
+      reads.push({ args: args.join(" "), at: Date.now() });
+      const isPullRequestView = args[0] === "pr" && args[1] === "view";
+      const isReviews = args[0] === "api" && args.some((arg) => arg.includes("/reviews?"));
+      if (isPullRequestView && sessionStarted) return ghResponseRequest(request, fixture, mergedView);
+      if (isReviews && reviewAbortedAt !== undefined) {
+        probeSignal = request.signal;
+        probeStartedAt = Date.now();
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+        };
+      }
+      const response = cannedHeldReadResponse(args, openView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      return ghResponseRequest(request, fixture, response);
+    };
+    const runtime = await terminalClosureRuntime({
+      root,
+      releaseFd: release.fd,
+      repositories,
+      prepare,
+      reviewSessionTimeoutMs: 5_000,
+      onSession: () => {
+        sessionStarted = true;
+      },
+      onAborted: () => {
+        reviewAbortedAt = Date.now();
+      },
+    });
+    const pending = runtime.executeReview(job);
+    const childDeadline = Date.now() + 5_000;
+    while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+    const children = fixture.children();
+    const probeLiveAtStart = probeSignal !== undefined && !probeSignal.aborted;
+    const abortAt = Date.now();
+    runtime.abortReviewJob!(job.claimToken!, "terminal snapshot shutdown");
+    const outcome = await Promise.race([
+      pending.then(
+        (execution) => ({ settled: "resolved" as const, completion: execution.completion }),
+        (error: unknown) => ({
+          settled: "rejected" as const,
+          completion: undefined,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      ),
+      Bun.sleep(3_000).then(() => ({ settled: "hung" as const, completion: undefined })),
+    ]);
+    const settledAt = Date.now();
+    const abortedName = probeSignal?.aborted ? probeSignal.reason.name : "none";
+    expect({
+      probeReadObserved: probeSignal !== undefined,
+      probeLiveAtStart,
+      abortedName,
+      bounded: probeStartedAt !== undefined && settledAt - probeStartedAt < 2_500,
+      terminated: children.length > 0 && (await heldReviewChildrenGone(children, 1_500)),
+      settled: outcome.settled,
+      completion: outcome.completion?.kind,
+      code: outcome.completion?.code,
+      afterAbort: reads.filter((read) => read.at >= abortAt).length,
+      snapshots: database.sqlite
+        .query(
+          "SELECT head_sha, status, review_state, stale_reason, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC",
+        )
+        .all(repository.id, pullRequest.number),
+    }).toEqual({
+      probeReadObserved: true,
+      probeLiveAtStart: true,
+      abortedName: "AbortError",
+      bounded: true,
+      terminated: true,
+      settled: "resolved",
+      completion: "stale_request",
+      code: "pull_request_closed",
+      afterAbort: 0,
+      snapshots: [],
+    });
+  } finally {
+    logs.restore();
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// A failed immediate write leaves a non-manual pull_request_closed job as the
+// only discovery seed. Terminal discovery must still observe that ended pull
+// request when no prior RESOLVED snapshot exists.
+test.each([
+  "assignment",
+  "auto_self",
+] as const)("terminal discovery recovers a non-manual CANCELLED pull_request_closed job (%s) with no prior snapshot", async (requestAuthority) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, githubHost: "github.com" };
+    const job = admitNativeJob(repositories, configured);
+    database.sqlite.query("UPDATE review_jobs SET request_authority = ? WHERE id = ?").run(requestAuthority, job.id);
+    const detail = { phase: "controller", code: "pull_request_closed" };
+    repositories.cancelReviewJob(job.id, job.claimToken!, "pull_request_closed", detail, {
+      kind: "stale_request",
+      code: "pull_request_closed",
+      detail,
+      retry: "none",
+      phase: "controller",
+    });
+    expect(
+      database.sqlite
+        .query("SELECT state, completion_code, request_authority FROM review_jobs WHERE id = ?")
+        .get(job.id),
+    ).toMatchObject({
+      state: "CANCELLED",
+      completion_code: "pull_request_closed",
+      request_authority: requestAuthority,
+    });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM completed_review_snapshots").get()).toEqual({
+      count: 0,
+    });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => ({ ...pullRequest, state: "MERGED" }),
+      getPullRequestReviews: async () => [],
+      getPullRequestReviewRequests: async () => [],
+      getPullRequestCommitShas: async () => [headSha],
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const observations = await control.discoverCompletedReviews!(configured, "terminal_candidates");
+    expect(observations).toContainEqual({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "merged",
+    });
+  } finally {
+    database.close();
+  }
+});
 
 test("an abort inside admission CI binds every review read and terminates its supervised child", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-authority-abort-"));
