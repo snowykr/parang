@@ -1,0 +1,213 @@
+import { expect, setSystemTime, test } from "bun:test";
+import { type ControlPlaneRuntime, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import type { GhGateway, PullRequestData } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { createProductionControlRuntime } from "../src/runtime/production.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
+import type { CompletedReviewObservation } from "../src/storage/repository-types.js";
+import { ciRollupChecks } from "./fixtures/ci-rollup.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
+
+const headSha = "a".repeat(40);
+const baseSha = "b".repeat(40);
+const reviewConfigId = "c".repeat(64);
+
+const repository = {
+  id: "repo-1",
+  provider: "github" as const,
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+  reviewConfigId,
+  policyDigest: gjcReviewPolicyDigest(),
+  requirePassedCi: false,
+};
+
+const pullRequest: PullRequestData = {
+  number: 7,
+  headRefOid: headSha,
+  baseRefOid: baseSha,
+  baseRefName: "main",
+  title: "Review fixture",
+  body: "Review body",
+  authorLogin: "contributor",
+  requestedReviewers: ["reviewer"],
+  state: "OPEN",
+  isDraft: false,
+  mergeable: "MERGEABLE",
+};
+
+function admitNativeJob(repositories: Repositories, configured: RepositoryInput): ReviewJob {
+  repositories.upsertRepository({ ...configured, githubHost: "github.com" });
+  const description = createDescriptionObservationV1({
+    title: pullRequest.title ?? "",
+    body: pullRequest.body ?? "",
+  });
+  repositories.insertOrGetReviewDescriptionSnapshot({
+    repositoryId: configured.id,
+    pullRequestNumber: pullRequest.number,
+    headSha,
+    baseSha,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    projection: description.projection,
+  });
+  repositories.recordCiSnapshot(configured.id, pullRequest.number, headSha, "PASSED");
+  const queued = repositories.enqueueReviewForPassedHead(
+    configured.id,
+    pullRequest.number,
+    headSha,
+    {
+      baseSha,
+      reviewConfigId: configured.reviewConfigId ?? reviewConfigId,
+      policyDigest: configured.policyDigest ?? gjcReviewPolicyDigest(),
+      requestEpoch: "2026-09-03T00:00:00.000Z",
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    },
+    undefined,
+    true,
+    0,
+    "manual",
+  );
+  if (!queued) throw new Error("expected a queued review job");
+  markLocalReady(repositories);
+  const claimed = repositories.claimNextReviewJob();
+  if (!claimed) throw new Error("expected a claimed review job");
+  return claimed;
+}
+
+// #423-follow: production discovery reads the pull request OPEN, then waits on
+// the review queries. A worker snapshot timeout can end the same-head job with
+// pull_request_closed during that wait. Saving the delayed not_resolved
+// observation with the write time would then end the only recovery candidate,
+// even though the observation predates the job ending.
+test("#423-follow a delayed review read after an OPEN state read keeps the same-head pull_request_closed recovery candidate", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+  const t1 = Date.parse("2026-12-20T10:00:10.000Z");
+  const t2 = Date.parse("2026-12-20T10:00:20.000Z");
+  const t3 = Date.parse("2026-12-20T10:00:30.000Z");
+  let pullRequestState = "OPEN";
+  const reviewReadStarted = Promise.withResolvers<void>();
+  const releaseReviewReads = Promise.withResolvers<void>();
+  let reviewReadHeld = false;
+  const holdReviewRead = async (): Promise<never[]> => {
+    if (!reviewReadHeld) {
+      reviewReadHeld = true;
+      reviewReadStarted.resolve();
+    }
+    await releaseReviewReads.promise;
+    return [];
+  };
+  const gateway: GhGateway = {
+    verifyUser: async () => ({ id: "101", login: "reviewer" }),
+    listOpenPullRequests: async () => [
+      {
+        number: pullRequest.number,
+        headSha: pullRequest.headRefOid,
+        baseSha: pullRequest.baseRefOid,
+        authorLogin: pullRequest.authorLogin,
+        requestedReviewers: pullRequest.requestedReviewers,
+      },
+    ],
+    getPullRequest: async () => ({ ...pullRequest, state: pullRequestState }),
+    getPullRequestChecks: async () => ciRollupChecks(null, []),
+    getPullRequestReviews: holdReviewRead,
+    getPullRequestReviewRequests: holdReviewRead,
+    getPullRequestCommitShas: async () => [headSha],
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+  };
+  let stop: ReturnType<typeof startDaemonLifecycle> | undefined;
+  let discovered: readonly CompletedReviewObservation[] | undefined;
+  try {
+    setSystemTime(t0);
+    const configured = { ...repository, githubHost: "github.com" };
+    const job = admitNativeJob(repositories, configured);
+    const claimToken = job.claimToken;
+    if (!claimToken) throw new Error("expected a claimed review job");
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(job.id);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const runtime: ControlPlaneRuntime = {
+      refreshCi: async () => undefined,
+      reconciliationIntervalMs: 600_000,
+      discoverCompletedReviews: async (repo, scope, beginRead, retainEvidence) => {
+        const result = await control.discoverCompletedReviews!(repo, scope, beginRead, retainEvidence);
+        discovered = result;
+        return result;
+      },
+    };
+    const lifecycle = startDaemonLifecycle(repositories, runtime);
+    stop = lifecycle;
+
+    await reviewReadStarted.promise;
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
+
+    setSystemTime(t1);
+    const detail = { phase: "controller", code: "pull_request_closed" };
+    repositories.cancelReviewJob(job.id, claimToken, "pull_request_closed", detail, {
+      kind: "stale_request",
+      code: "pull_request_closed",
+      detail,
+      retry: "none",
+      phase: "controller",
+    });
+    const candidate = {
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      inactiveCard: false,
+      finishedAt: new Date(t1).toISOString(),
+    };
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+
+    setSystemTime(t2);
+    releaseReviewReads.resolve();
+    await lifecycle.startupReady;
+
+    const observation = discovered?.find((item) => item.pullRequestNumber === pullRequest.number);
+    if (!observation) throw new Error("expected a not_resolved terminal observation");
+    expect(observation).toMatchObject({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "not_resolved",
+    });
+    expect(observation.observedAt).toBe(new Date(t0).toISOString());
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+
+    setSystemTime(t3);
+    pullRequestState = "MERGED";
+    await lifecycle.refresh();
+    const recovered = discovered?.find((item) => item.pullRequestNumber === pullRequest.number);
+    if (!recovered) throw new Error("expected a merged terminal observation after the job ended");
+    expect(recovered).toMatchObject({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "merged",
+    });
+    expect(recovered.observedAt).toBe(new Date(t3).toISOString());
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
+  } finally {
+    releaseReviewReads.resolve();
+    try {
+      await stop?.();
+    } finally {
+      setSystemTime();
+      database.close();
+    }
+  }
+});

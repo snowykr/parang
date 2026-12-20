@@ -13998,6 +13998,14 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /**
+   * Serializes the final pre-POST authority recheck and POST fence under one
+   * SQLite writer lock. Throwing rolls back only writes made by this callback.
+   */
+  withPublicationFenceLock<T>(operation: () => T): T {
+    return this.database.transaction(operation);
+  }
+
   /** Whether the job fenced a review POST for its current evidence epoch. */
   private hasFencedReviewPost(jobId: string): boolean {
     return (

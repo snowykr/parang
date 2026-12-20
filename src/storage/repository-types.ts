@@ -648,6 +648,7 @@ export interface PublicationStoreV2 {
     owner?: { readonly jobId: string; readonly jobEpoch: string; readonly jobClaimToken: string },
   ): { readonly claimToken: string } | null;
   publicationActionIsActiveV2(intentId: string, actionId: string): boolean;
+  withPublicationFenceLock<T>(operation: () => T): T;
   fencePublicationV2(input: {
     readonly intentId: string;
     readonly actionId: string;

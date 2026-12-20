@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -19,6 +20,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { migrations } from "../src/storage/schema.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
+import { publishReview } from "../src/workers/publication.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const headSha = "a".repeat(40);
@@ -5914,5 +5916,119 @@ test("cleared-request fallback after B confirmation stays UNKNOWN across repeate
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#422-follow deadline passed during a synchronous publication lock wait prevents POST and keeps pre-POST state", async () => {
+  const database = new ParangDatabase(":memory:");
+  const clock = Date.now();
+  setSystemTime(clock);
+  const deadline = clock + 30_000;
+  const abortController = new AbortController();
+  const abortTimer = setTimeout(
+    () => abortController.abort(new DOMException("review execution deadline exceeded", "AbortError")),
+    deadline - clock,
+  );
+  try {
+    const repositories = new Repositories(database);
+    const { input } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    let posts = 0;
+    const gateway: GhGateway = {
+      verifyUser: async () => ({ id: input.publisherUserId, login: input.publisherLogin }),
+      getPullRequest: async () => {
+        throw new Error("unexpected pull request read");
+      },
+      getPullRequestChecks: async () => [],
+      run: async (args) => {
+        if (args.includes("POST")) posts += 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: 555,
+            commit_id: headSha,
+            state: "APPROVED",
+            submitted_at: requestEpoch,
+          }),
+          stderr: "",
+        };
+      },
+    };
+    let fenceEntered = false;
+    const originalFence = repositories.fencePublicationV2.bind(repositories);
+    repositories.fencePublicationV2 = (fenceInput) => {
+      fenceEntered = true;
+      // Synchronous SQLite writer-lock wait: the event loop never yields, so the
+      // abort timer cannot run while the wall clock crosses the deadline.
+      setSystemTime(deadline + 1);
+      expect(abortController.signal.aborted).toBe(false);
+      const fenced = originalFence(fenceInput);
+      expect(abortController.signal.aborted).toBe(false);
+      return fenced;
+    };
+    const outcome = await publishReview("APPROVED", {
+      repositories,
+      repositoryId: repository.id,
+      gateway,
+      publisherUserId: input.publisherUserId,
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+      isCurrent: async () => true,
+      pr: { owner: repository.owner, repo: repository.name, number: 7, headSha },
+      body: input.body,
+      verifyMutationTarget: async () => "formal_review",
+      mutationAllowed: () => !abortController.signal.aborted && Date.now() < deadline,
+      jobId: input.nativeAuthority.jobId,
+      jobClaimToken: input.nativeAuthority.jobClaimToken,
+      evidenceEpoch: input.evidenceEpoch,
+      requestEpoch: input.requestEpoch,
+      ciFingerprint: input.ciFingerprint,
+      baseSha: input.baseSha,
+      reviewConfigId: input.reviewConfigId,
+      policyDigest: input.policyDigest,
+      channel: "review",
+      descriptionIdentity: {
+        observedDescriptionDigest: input.observedDescriptionDigest,
+        projectionDigest: input.projectionDigest,
+        snapshotKey: input.descriptionSnapshotKey,
+      },
+      sourceSnapshotDigest: input.nativeAuthority.sourceSnapshotDigest,
+      acceptedSynthesisDigest: input.nativeAuthority.acceptedSynthesisDigest,
+      nativeAuthority: input.nativeAuthority,
+    });
+    expect(fenceEntered).toBe(true);
+    expect(posts).toBe(0);
+    expect(["deferred", "stale"]).toContain(outcome.kind);
+    const actionState = database.sqlite
+      .query<
+        {
+          state: string;
+          publication_target: string | null;
+          post_fenced_at: string | null;
+          confirmed_at: string | null;
+        },
+        [string]
+      >("SELECT state, publication_target, post_fenced_at, confirmed_at FROM action_reservations WHERE id = ?")
+      .get(action.actionId);
+    expect(actionState).not.toBeNull();
+    expect(["DEFERRED", "RELEASED"]).toContain(actionState!.state);
+    expect(actionState).toMatchObject({
+      publication_target: null,
+      post_fenced_at: null,
+      confirmed_at: null,
+    });
+    const intentState = database.sqlite
+      .query<{ state: string; confirmed_at: string | null }, [string]>(
+        "SELECT state, confirmed_at FROM review_publication_intents WHERE id = ?",
+      )
+      .get(action.intentId);
+    expect(intentState).not.toBeNull();
+    expect(["DEFERRED", "RELEASED"]).toContain(intentState!.state);
+    expect(intentState?.confirmed_at).toBeNull();
+    expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
+  } finally {
+    clearTimeout(abortTimer);
+    setSystemTime();
+    database.close();
   }
 });

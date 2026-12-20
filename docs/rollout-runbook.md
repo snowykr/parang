@@ -154,12 +154,20 @@ one. `stale` (`no_qualifying_progress`), `unknown` (`missing`,
 invalid/expired decision uses the existing cancellation path without an
 extension. A review that still exceeds its effective deadline keeps the
 existing `review_session_stale` retry rules, and the timeout detail includes
-`progressReason` when one was observed. For a remote review, after the resident
-result settles the remaining effective deadline still bounds post-result
-delivery; expiry during post-result verification or publication defers as
-`review_session_stale` with the ordinary 60-second retry rather than aborting
-as `controller_context_lost`, and a completed result on a live claim is
-retained until an accepted or negative receipt exists.
+`progressReason` when one was observed. For a remote review, the manager hands
+off the absolute post-result deadline it confirmed for the result: the soft
+deadline, the bounded decision window, or the extension hard cap only once the
+resident acknowledged the grant (`extension_ack`). An unacknowledged durable
+grant is history and does not extend the publication deadline; the result
+keeps only the soft deadline plus the decision window. This deadline bounds
+post-result verification and publication, and the publication POST fence
+rechecks it under its writer lock, so a synchronous wait that crosses it
+prevents POST and leaves pre-POST state; Local publication rechecks its
+confirmed execution deadline the same way. Expiry during post-result
+verification or publication defers as `review_session_stale` with the ordinary
+60-second retry rather than aborting as `controller_context_lost`, and a
+completed result on a live claim is retained until an accepted or negative
+receipt exists.
 
 Qualifying progress is host-observed and deduplicated, never inferred from model
 claims or arbitrary traffic. The isolated review process writes a bounded
@@ -208,11 +216,11 @@ supervisor requires descendant drain proof and output EOF before acknowledging
 completion. Cancellation sends SIGTERM and escalates after 250 milliseconds;
 that grace is not a cleanup completion guarantee. Drain/cleanup can extend
 total elapsed time beyond the deadline; post-result remote verification and
-publication are bounded by the remaining remote deadline. There is no normal
-service runtime limit in either supported worker unit. On an explicit service
-stop, both system and user units instead apply a 90-second stop budget with
-`KillMode=control-group`; forced termination at that boundary must not be treated
-as successful drain or permission to delete an unproven workspace.
+publication are bounded by the manager-confirmed post-result deadline. There is
+no normal service runtime limit in either supported worker unit. On an explicit
+service stop, both system and user units instead apply a 90-second stop budget
+with `KillMode=control-group`; forced termination at that boundary must not be
+treated as successful drain or permission to delete an unproven workspace.
 
 A review that a worker shutdown interrupts is not a result. Unless its review
 POST was already fenced (that case is left to publication reconciliation), the
@@ -1765,10 +1773,10 @@ Correlate the run ID with the reservation's claim token and the resident journal
 - `not_started` proves no supervised child launched; `supervisor_drained` proves physical termination. Neither receipt by itself says whether the resident recorded a result or whether logical start admission occurred. Reconciliation checks the resident's terminal record and result digest separately. An absent row (`unknown`) is not a no-result receipt.
 - An `environment_fault` blocks new placement on that worker session and does not cancel healthy siblings. The quarantine survives ordinary reconnects and a coordinator restart on the same environment revision and agent; a later healthy attachment can clear it through a separate automatic capability revalidation with bounded backoff, while a fresh operator probe still clears it immediately. Admission requires a compatible agent and successful journal reconciliation; a failed automatic revalidation keeps the session blocked with `Executor capability revalidation failed`. A quarantine already cleared by a probe or automatic revalidation is not recreated from the old negative receipt on restart.
 - An `authorization_expired` negative result is deferred as `review_analysis_failed`, not as an `environment_fault`; it does not quarantine the session. Its slot stays occupied until an authenticated drained ACK or reconciliation snapshot supplies the exact typed drain receipt; a receipt-less ACK or snapshot does not release it.
-- A stalled agent frame write detaches the attachment as `attachment_write_timeout` before the resident authorization lease can expire; healthy receives do not prevent it, and it does not quarantine the environment.
+- A stalled agent frame write is detected after a bounded write timeout of up to 30 seconds (capped below the maximum authorization lease), not by the remaining lease, and detaches only that exact attachment as `attachment_write_timeout`, even while a poll is waiting on the write; healthy receives do not prevent it, and it does not quarantine the environment. The timeout is not shortened to the remaining lease: when 1 second remains, the resident authorization lease can expire first (`authorization_expired`), so detach before lease expiry is not guaranteed.
 - `Review result rejected: commit binding (baseSha)` or `(headSha)` means the analysis returned but failed validation against that attempt's commits. `resultRejection` in the controller's attempt detail and log records the rule and, for commit binding, the field. `invalid_result` identifies other validation failures. Neither diagnosis permits publishing the result or rewriting its commits. A generic `Remote analysis process failed` without this metadata does not establish a specific cause, especially on older attempts. A later successful retry does not change that evidence.
-- A matching accepted or negative result has its own receipt. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
-- For `review_session_stale`, inspect `review_execution_extension_decisions_v1` for the exact claim (`outcome`, `reason`, `producer_seq`, `milestone_seq`, `decided_at_ms`, `base_deadline_ms`, `extended_deadline_ms`) and the remote worker's `compute_attempt_progress_decision` event (`verdict`, `reason`, `phase`, `producerSeq`, `milestoneSeq`, `milestoneAgeMs`, `decisionAtMs`, `softDeadlineAtMs`, and grant/hard-deadline fields). `compute_attempt_extension_ack` confirms application (including via reconciliation); `compute_attempt_extension_state_lost` means the controller lost its monotonic grant state across a restart and preserves cancellation rather than granting again. A `stale`/`no_qualifying_progress`, `unknown`/`missing`/`producer_stale`, or no-response rejection is a bounded decision observation, not proof of a stalled or dead process; none extends the execution. `expired_decision_window` means the decision resolved at or after the 15-second cutoff and was not applied; a Local grant already recorded before the cutoff remains history but is not applied after it.
+- A matching accepted or negative result has its own receipt. The acknowledgement wait is bounded by the review abort/deadline; a stalled ACK leaves the durable receipt replayable. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
+- For `review_session_stale`, inspect `review_execution_extension_decisions_v1` for the exact claim (`outcome`, `reason`, `producer_seq`, `milestone_seq`, `decided_at_ms`, `base_deadline_ms`, `extended_deadline_ms`) and the remote worker's `compute_attempt_progress_decision` event (`verdict`, `reason`, `phase`, `producerSeq`, `milestoneSeq`, `milestoneAgeMs`, `decisionAtMs`, `softDeadlineAtMs`, and grant/hard-deadline fields). `compute_attempt_extension_ack` confirms application (including via reconciliation); `compute_attempt_extension_state_lost` means the controller lost its monotonic grant state across a restart and preserves cancellation rather than granting again. A `stale`/`no_qualifying_progress`, `unknown`/`missing`/`producer_stale`, or no-response rejection is a bounded decision observation, not proof of a stalled or dead process; none extends the execution. `expired_decision_window` means the decision resolved at or after the 15-second cutoff and was not applied; a Local grant already recorded before the cutoff remains history but is not applied after it. An unacknowledged extension grant remains history only and does not extend the post-result publication deadline.
 
 For an exact run with `controller_preparation_timeout`, look for its late-drain diagnosis on a read-only controller database connection. Bind `:attempt_id` to the original run ID (the old reservation's claim token), not the job ID or current claim:
 
@@ -1781,7 +1789,7 @@ WHERE reconciliation_key = 'review.controller_preparation_drain_unresolved:' || 
 
 This event records when the controller learned it could not verify drain. No event does not prove drain, and a `RELEASED` descriptorless reservation is not native drain proof. For either an unresolved-drain run outcome or its late audit event, identify the affected controller review worker from the attempt journal. Stop that worker under supervision and verify its native descendants have stopped before restarting it. Check the current job and any successor before requesting another review; do not manually rewrite the settled timeout or reset its retry budget. Do not unlink the lock file, discard the cache, or release pins to bypass drain verification.
 
-In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. `remote review preparation failed` and `compute_attempt_first_failure` include a bounded `stage` (`pre_dispatch`, `session_readiness` or `descriptor`); early session-readiness failures also log bounded session state (`ready`, `hasChannel`, `hasHello`, `agentIncarnationMatch`, `attachment`), and a preparation error without a stage is logged as `descriptor`. GitHub read and controller source failures can occur before a descriptor exists. On the resident, `agent_source_failures` in its private `attempts.sqlite` records the first source preparation failure for the exact descriptor, with a fixed kind (below) and local observation time in epoch milliseconds. These records contain no exception text or source bytes. `agent_preparation_failures`, where it exists, describes the bundle transfer used before 0.5.5. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
+In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. `remote review preparation failed` logs a controller `stage` of `github_identity_or_pr`, `github_snapshot`, `github_source_identity` or `controller_source` (GitHub read and controller source failures can occur before a descriptor exists), or the manager's `pre_dispatch`, `session_readiness` or `descriptor`; a preparation error without a stage is logged as `descriptor`. `compute_attempt_first_failure` carries the manager's bounded `stage` (`pre_dispatch`, `session_readiness` or `descriptor`) only for an early preparation failure, with bounded session state (`ready`, `hasChannel`, `hasHello`, `agentIncarnationMatch`, `attachment`) on `session_readiness`; the later attempt-failure form logs `phase` instead. On the resident, `agent_source_failures` in its private `attempts.sqlite` records the first source preparation failure for the exact descriptor, with a fixed kind (below) and local observation time in epoch milliseconds. These records contain no exception text or source bytes. `agent_preparation_failures`, where it exists, describes the bundle transfer used before 0.5.5. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
 
 A worker that cannot fetch the review source reports one of three kinds, shown as the attempt's first failure reason:
 

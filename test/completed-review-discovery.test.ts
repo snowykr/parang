@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1496,7 +1496,10 @@ test.each([
     expect(repositories.hasAutoSelfReviewCoverage(repository.id, 1, h1, principal)).toBeFalse();
     expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
     if (entry === "background_scan") {
+      const observedAt = "2026-12-20T11:00:00.000Z";
+      setSystemTime(Date.parse(observedAt));
       const observed = await runtime.discoverCompletedReviews!(configured);
+      setSystemTime();
       expect(observed).toEqual([
         {
           repositoryId: repository.id,
@@ -1504,6 +1507,7 @@ test.each([
           headSha: h1,
           status: "STALE",
           staleReason: "stale_head",
+          observedAt,
         },
       ]);
       for (const snapshot of observed) repositories.recordCompletedReviewSnapshot(snapshot);
@@ -1519,6 +1523,7 @@ test.each([
     expect(repositories.hasAutoSelfReviewCoverage(repository.id, 1, h1, principal)).toBeTrue();
     expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
   } finally {
+    setSystemTime();
     database.close();
   }
 });
@@ -1688,7 +1693,10 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
       },
     });
 
+    const observedAt = "2026-12-20T11:00:00.000Z";
+    setSystemTime(Date.parse(observedAt));
     const observations = await runtime.discoverCompletedReviews?.(repository);
+    setSystemTime();
     expect(observations).toEqual(
       expect.arrayContaining([
         {
@@ -1698,6 +1706,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
           status: "RESOLVED",
           reviewState: "CHANGES_REQUESTED",
           submittedAt: reviewAt,
+          observedAt,
         },
         {
           repositoryId: repository.id,
@@ -1705,6 +1714,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
           headSha: head("2"),
           status: "STALE",
           staleReason: "closed",
+          observedAt,
         },
         {
           repositoryId: repository.id,
@@ -1713,6 +1723,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
           status: "MERGED",
           reviewState: "CHANGES_REQUESTED",
           submittedAt: reviewAt,
+          observedAt,
         },
         {
           repositoryId: repository.id,
@@ -1720,6 +1731,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
           headSha: head("4"),
           status: "STALE",
           staleReason: "merged_with_fix",
+          observedAt,
         },
         {
           repositoryId: repository.id,
@@ -1727,6 +1739,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
           headSha: head("5"),
           status: "STALE",
           staleReason: "merged",
+          observedAt,
         },
         {
           repositoryId: repository.id,
@@ -1734,6 +1747,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
           headSha: head("6"),
           status: "STALE",
           staleReason: "merged",
+          observedAt,
         },
         {
           repositoryId: repository.id,
@@ -1742,6 +1756,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
           status: "MERGED",
           reviewState: "CHANGES_REQUESTED",
           submittedAt: reviewAt,
+          observedAt,
         },
         // A later COMMENT by the account does not clear its requested changes on GitHub.
         {
@@ -1751,6 +1766,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
           status: "MERGED",
           reviewState: "CHANGES_REQUESTED",
           submittedAt: reviewAt,
+          observedAt,
         },
       ]),
     );
@@ -1780,6 +1796,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
     );
     expect(repositories.dashboardStatus().completedReviews?.some((item) => item.pullRequestNumber === 4)).toBeFalse();
   } finally {
+    setSystemTime();
     database.close();
   }
 });
@@ -1805,6 +1822,8 @@ test("consumed exact-head request remains RESOLVED without a newer request", asy
         },
       },
     });
+    const observedAt = "2026-12-20T11:00:00.000Z";
+    setSystemTime(Date.parse(observedAt));
     await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(
       expect.arrayContaining([
         {
@@ -1814,10 +1833,13 @@ test("consumed exact-head request remains RESOLVED without a newer request", asy
           status: "RESOLVED",
           reviewState: "APPROVED",
           submittedAt: reviewAt,
+          observedAt,
         },
       ]),
     );
+    setSystemTime();
   } finally {
+    setSystemTime();
     database.close();
   }
 });
@@ -1957,6 +1979,8 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
       },
     });
 
+    const observedAt = "2026-12-20T11:00:00.000Z";
+    setSystemTime(Date.parse(observedAt));
     await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(
       expect.arrayContaining([
         {
@@ -1965,10 +1989,13 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
           headSha: closedHead,
           status: "STALE",
           staleReason: "closed",
+          observedAt,
         },
       ]),
     );
+    setSystemTime();
   } finally {
+    setSystemTime();
     database.close();
   }
 }, 15_000);

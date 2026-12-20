@@ -375,7 +375,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   /** Exposed for explicit, serialized probe/retry consumption and deterministic drivers. */
   poll(): Promise<void> {
     if (this.stopped) return Promise.resolve();
-    if (this.pollOperation) return this.pollOperation;
+    if (this.pollOperation) {
+      const operation = this.pollOperation;
+      return Promise.all([operation, this.expireStalledWrites()]).then(() => undefined);
+    }
     const operation = this.pollPass();
     this.pollOperation = operation;
     void operation
@@ -384,6 +387,24 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       })
       .catch(() => {});
     return operation;
+  }
+  /** Detach only the exact attachment whose in-flight write exceeded its bound, even while pollPass waits on it. */
+  private async expireStalledWrites(): Promise<void> {
+    const now = performance.now();
+    for (const session of [...this.sessions.values()]) {
+      const channel = session.channel;
+      if (channel === undefined) continue;
+      const oldest = channel.oldestPendingWriteAt;
+      if (oldest === undefined || now - oldest <= COMPUTE_AGENT_WRITE_TIMEOUT_MS) continue;
+      await this.detach(
+        session,
+        "Compute protocol write timeout",
+        "offline",
+        "attachment_write_timeout",
+        session.capabilityProbe ? null : (session.attachmentProbeGeneration ?? null),
+        { channel, attachment: session.attachment },
+      );
+    }
   }
   private async pollPass(): Promise<void> {
     if (this.stopped || this.polling) return;
@@ -654,6 +675,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
         const channel = session.channel;
         if (channel !== undefined) {
+          const attachment = session.attachment;
           const now = performance.now();
           const writeTimedOut =
             channel.oldestPendingWriteAt !== undefined &&
@@ -668,6 +690,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               "offline",
               writeTimedOut ? "attachment_write_timeout" : "attachment_liveness_timeout",
               session.capabilityProbe ? null : (session.attachmentProbeGeneration ?? null),
+              { channel, attachment },
             );
           }
         }
@@ -1145,11 +1168,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     } else if (!session.admissionQuarantined || session.quarantineRevalidation !== undefined) return;
     if (this.pendingProbe(session) !== undefined) return;
     session.admissionQuarantined = true;
-    session.quarantineRevalidation = {
-      failures: 0,
-      nextAt: 0,
-      ...(session.attachment === undefined ? {} : { quarantinedAttachment: session.attachment }),
-    };
+    // A coordinator restart recovered the persisted quarantine; no attachment in
+    // this session observed the fault, so the next healthy reconciliation can
+    // arm separate automatic revalidation.
+    session.quarantineRevalidation = { failures: 0, nextAt: 0 };
     session.ready = false;
   }
   private failQuarantineRevalidation(session: Session, expected?: QuarantineRevalidation): void {
@@ -2591,6 +2613,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           descriptorDigest: message.descriptorDigest,
           resultDigest: message.resultDigest,
         },
+        postResultDeadlinePerfNow: this.postResultDeadlinePerfNow(task),
       });
       return;
     }
@@ -3092,6 +3115,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         : task.executionExtension.softDeadlineAt + EXECUTION_DECISION_WINDOW_MS;
     if (task.executionDecision) return task.executionDecision.deadlineAt;
     return this.softDeadlineAt(task);
+  }
+  /** Absolute monotonic deadline the manager confirmed for this handed-off result. */
+  private postResultDeadlinePerfNow(task: Attempt): number {
+    if (task.executionClock) return this.executionDeadlineAt(task);
+    // A dispatched recovery without an admission clock keeps only its remaining descriptor budget.
+    return this.monotonicNow() + Math.max(0, this.remainingMs(task));
   }
   private executionDeadlineReached(task: Attempt): boolean {
     if (!task.executionClock) return false;
@@ -3875,8 +3904,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     status: "offline" | "blocked" | "reconciling" = "offline",
     reason = "manager_detach",
     probeGeneration?: number | null,
+    expectedAttachment?: { readonly channel: ComputeAgentChannel; readonly attachment: number | undefined },
   ): Promise<void> {
+    if (
+      expectedAttachment !== undefined &&
+      (session.channel !== expectedAttachment.channel || session.attachment !== expectedAttachment.attachment)
+    )
+      return;
     const channel = session.channel;
+    if (channel && reason === "attachment_write_timeout")
+      channel.rejectActiveWrite(new Error("Compute protocol write timeout"));
     const staleProbe = probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration;
     if (staleProbe) {
       status = "offline";

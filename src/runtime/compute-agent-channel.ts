@@ -137,6 +137,10 @@ export class ComputeAgentChannel {
     this.fail(new Error("Compute attachment closed"));
     await this.transport.close();
   }
+  /** Release the caller of an in-flight write whose own deadline expired; the transport may never settle. */
+  rejectActiveWrite(error: Error): void {
+    this.active?.reject(error);
+  }
   private fail(error: Error): void {
     if (this.failure !== undefined) return;
     this.failure = error;

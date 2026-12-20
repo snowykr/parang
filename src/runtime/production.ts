@@ -1809,6 +1809,7 @@ async function createProductionRoleRuntime(
     }
     const viewerLogin = viewer.login.toLowerCase();
     const bounded = [...candidates.entries()];
+    const stateReadStarts = new Map<number, string>();
     const observeCandidate = async ([pullRequestNumber, candidateHeadSha]: readonly [number, string]): Promise<
       CompletedReviewObservation | undefined
     > => {
@@ -1820,7 +1821,10 @@ async function createProductionRoleRuntime(
           "completed_discovery",
           repository.id,
           pullRequestNumber,
-          () => gateway.getPullRequest(pr),
+          () => {
+            stateReadStarts.set(pullRequestNumber, new Date().toISOString());
+            return gateway.getPullRequest(pr);
+          },
           (result) => result.headRefOid,
           undefined,
           managementCurrent,
@@ -1974,7 +1978,13 @@ async function createProductionRoleRuntime(
     };
     await Promise.all(Array.from({ length: Math.min(4, bounded.length) }, () => worker()));
     if (abortError !== undefined) throw abortError;
-    return observations.filter((observation): observation is CompletedReviewObservation => observation !== undefined);
+    // An observation belongs to the moment its pull request state GET began,
+    // not to the later batch write. A termination that happened while review
+    // reads were in flight cannot be settled by an observation that predates it.
+    return observations.map((observation) => {
+      const startedAt = stateReadStarts.get(observation.pullRequestNumber);
+      return startedAt === undefined ? observation : { ...observation, observedAt: startedAt };
+    });
   };
   // `lifetimeMs` is the display lifetime the read was given (`CiReadOptions.waitingMergeabilityLifetimeMs`).
   // Every clear of that read is stamped with it too, so the polling order treats all reads alike.
@@ -3190,6 +3200,8 @@ async function createProductionRoleRuntime(
       let localExecutionClockRecorded = false;
       let localExecutionClockWarned = false;
       let localExecutionBudget: LocalReviewExecutionBudget | undefined;
+      let localSoftDeadlinePerfNow: number | undefined;
+      let publicationDeadlinePerfNow: number | undefined;
       let timeoutProgressReason: string | undefined;
       let repositoryNodeId: string | undefined;
       let remoteEvidence: RetainedRepositoryEvidence | undefined;
@@ -3517,6 +3529,8 @@ async function createProductionRoleRuntime(
           executionClockStarted = true;
           clearTimeout(remotePreparationTimer);
           if (!remote && localExecutionBudget !== undefined) {
+            localSoftDeadlinePerfNow = performance.now() + Math.max(0, remainingMs);
+            publicationDeadlinePerfNow = localSoftDeadlinePerfNow;
             localExecutionBudget.start(remainingMs);
             return;
           }
@@ -3524,6 +3538,7 @@ async function createProductionRoleRuntime(
         };
         const runExecutionClock = (remainingMs: number): void => {
           executionEndsAt = performance.now() + remainingMs;
+          publicationDeadlinePerfNow = executionEndsAt;
           if (remainingMs <= 0) expireExecution();
           else timeoutTimer = setTimeout(expireExecution, remainingMs);
         };
@@ -3536,7 +3551,7 @@ async function createProductionRoleRuntime(
             return undefined;
           }
         };
-        const restoreRemoteExecutionClock = (): void => {
+        const restoreRemoteExecutionClock = (managerDeadlinePerfNow: number | undefined): void => {
           if (!remote || sealed !== null || remoteExecutionClockRestored) return;
           if (reviewAborter.signal.aborted || timedOut) return;
           const softDeadlineAt = remoteAdmissionDeadline();
@@ -3544,26 +3559,21 @@ async function createProductionRoleRuntime(
           remoteExecutionClockRestored = true;
           const restoredAt = performance.now();
           let deadlineAt = softDeadlineAt;
-          try {
-            const grant = options.repositories.getReviewExtensionGrant(job.id, attemptId);
-            if (
-              grant !== null &&
-              grant.claimToken === attemptId &&
-              grant.attemptId === attemptId &&
-              grant.agentIncarnation === job.environmentIncarnation &&
-              Number.isSafeInteger(grant.extensionMs) &&
-              grant.extensionMs > 0
-            ) {
-              // The single durable extension moves only the hard cap; it never chains.
-              deadlineAt = softDeadlineAt + grant.extensionMs;
-            } else if (restoredAt > softDeadlineAt) {
-              // A terminal result accepted inside the manager's bounded
-              // soft-deadline decision window keeps only that original grace.
-              deadlineAt = softDeadlineAt + REVIEW_EXECUTION_DECISION_WINDOW_MS;
-            }
-          } catch {
-            // The admission deadline remains the conservative bound.
+          if (
+            managerDeadlinePerfNow !== undefined &&
+            Number.isFinite(managerDeadlinePerfNow) &&
+            managerDeadlinePerfNow >= 0
+          ) {
+            // The manager owns the execution clock and has already folded the
+            // applied ACK extension, decision window, or soft cap into this bound.
+            deadlineAt = managerDeadlinePerfNow;
+          } else if (restoredAt > softDeadlineAt) {
+            // A terminal result accepted inside the manager's bounded
+            // soft-deadline decision window keeps only that original grace.
+            // A stored grant alone is history, not an applied ACK extension.
+            deadlineAt = softDeadlineAt + REVIEW_EXECUTION_DECISION_WINDOW_MS;
           }
+          publicationDeadlinePerfNow = deadlineAt;
           // The remote execution has settled. Replace its execution timer with
           // an explicit bounded post-result deadline; expiry still defers as
           // review_session_stale through the normal deadline path.
@@ -3644,6 +3654,8 @@ async function createProductionRoleRuntime(
             startedAtMs: localExecutionClockStartedAtMs,
             reviewAborted: reviewAborter.signal,
             checkProgress: (signal) => {
+              if (localSoftDeadlinePerfNow !== undefined)
+                publicationDeadlinePerfNow = localSoftDeadlinePerfNow + REVIEW_EXECUTION_DECISION_WINDOW_MS;
               const seam = options.seams?.reviewProgressCheck;
               if (seam !== undefined) {
                 const verdict = seam({ jobId: job.id, attemptId, signal });
@@ -3713,6 +3725,8 @@ async function createProductionRoleRuntime(
               });
             },
             onGrant: (info) => {
+              if (localSoftDeadlinePerfNow !== undefined)
+                publicationDeadlinePerfNow = localSoftDeadlinePerfNow + REVIEW_EXECUTION_EXTENSION_MS;
               new StructuredLogger().info("review execution extension decision", {
                 jobId: job.id,
                 attemptId,
@@ -3982,7 +3996,9 @@ async function createProductionRoleRuntime(
                 if (error instanceof RemoteReviewEnvironmentError) throw error;
                 throw new RemoteReviewEnvironmentError("Remote compute transport failed", { cause: error });
               });
-              restoreRemoteExecutionClock();
+              restoreRemoteExecutionClock(
+                result.kind === "analysis_completed" ? result.postResultDeadlinePerfNow : undefined,
+              );
               if (result.kind === "checkout_policy_blocked") {
                 const source = await verifiedEvidence();
                 let checkoutPolicyBlock: Awaited<ReturnType<typeof verifyRemoteCheckoutPolicyBlock>>;
@@ -4333,8 +4349,11 @@ async function createProductionRoleRuntime(
               // evidence rejects a completed delivery. Read failures and aborts
               // cannot grant nonpublishing retirement authority.
               if (remoteDelivery !== undefined && !evidenceReadFailed && !reviewAborter.signal.aborted) {
+                const rejected = remoteDelivery;
                 try {
-                  await options.remoteReviewCompute!.reject(remoteDelivery);
+                  // Keep the durable negative receipt but let the deadline abort
+                  // the ACK wait, matching the positive acknowledgement path.
+                  await untilAborted(reviewAborter.signal, () => options.remoteReviewCompute!.reject(rejected));
                 } catch {
                   // A lost ACK is replayable from the durable negative receipt.
                   reviewAborter.signal.throwIfAborted();
@@ -4564,7 +4583,15 @@ async function createProductionRoleRuntime(
               commentReason = current.commentReason;
               return commentReason === undefined ? "formal_review" : "pr_comment";
             },
-            mutationAllowed: () => !reviewAborter.signal.aborted,
+            mutationAllowed: () => {
+              if (reviewAborter.signal.aborted) return false;
+              if (publicationDeadlinePerfNow !== undefined && performance.now() >= publicationDeadlinePerfNow) {
+                // A synchronous lock wait can cross the deadline before its timer runs.
+                expirePostResult();
+                return false;
+              }
+              return true;
+            },
           });
           const outcomeCode = outcome.kind === "stale" ? (disposition ?? outcome.code) : outcome.code;
           if (outcome.kind === "stale" && disposition === "head_changed") await admitLatestHead();

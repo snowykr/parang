@@ -94,6 +94,12 @@ export type RemoteReviewOutcome =
       readonly stdout: string;
       readonly result: ReviewAgentResult;
       readonly delivery: RemoteReviewDelivery;
+      /**
+       * Absolute `performance.now()` deadline the manager confirmed for the
+       * handed-off result: the soft cap, the bounded decision window, or the
+       * ACK-applied extension hard cap. Never inferred from grant history.
+       */
+      readonly postResultDeadlinePerfNow?: number;
     }
   | RemoteReviewNegativeOutcome;
 

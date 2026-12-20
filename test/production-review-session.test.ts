@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { readFileSync } from "node:fs";
@@ -299,6 +299,7 @@ class ProductionComputeTransport implements ComputeSshSession {
   readonly messages: ReviewAgentMessage[] = [];
   readonly clocks = new Map<string, { startedAtMs: number; durationMs: number; deadlineMs: number }>();
   onDirectStart?: (message: Extract<ReviewAgentMessage, { type: "direct_start" }>) => void;
+  onMessage?: (message: ReviewAgentMessage) => void;
   ended = false;
   constructor() {
     this.stdout = new ReadableStream({
@@ -350,6 +351,7 @@ class ProductionComputeTransport implements ComputeSshSession {
         });
         this.onDirectStart?.(message);
       }
+      this.onMessage?.(message);
     }
   }
   async close() {
@@ -1669,6 +1671,325 @@ test.each([
     publicationGate.resolve();
     if (manager !== undefined) await manager.stop().catch(() => {});
     await runtime?.stopReviewRuntime?.();
+    database.close();
+  }
+});
+
+test("#422-follow an unacknowledged durable extension grant does not extend a handed-off result past the soft decision window", async () => {
+  const database = new ParangDatabase(":memory:");
+  const transport = new ProductionComputeTransport();
+  const originalSetTimeout = globalThis.setTimeout;
+  const postResultDelays: number[] = [];
+  let capturePostResultTimers = false;
+  const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (capturePostResultTimers && typeof milliseconds === "number") postResultDelays.push(milliseconds);
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  let manager: ComputeSessionManager | undefined;
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const remote = readyRemoteReviewEnvironment(repositories);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const graph = { headSha, baseSha, mergeBaseSha: baseSha };
+    const stdout = analysisOutput();
+    const result: ReviewAgentResult = {
+      category: "analysis_completed",
+      analysis: stdout,
+      diagnostic: "remote execution drained",
+      sourceDigest: sha256Hex(canonicalizeJson(graph)),
+      synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(stdout, headSha, baseSha)),
+    };
+    const resultDigest = reviewAgentResultDigest(result);
+    let resultDelivered = false;
+    let postResultPreflightReached = false;
+    let extensionGranted = false;
+    let statusRequests = 0;
+    let posts = 0;
+    transport.onMessage = (message) => {
+      if (message.type === "status_request") {
+        statusRequests += 1;
+        transport.emit({
+          version: 1,
+          type: "status_response",
+          attemptId: message.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          agentIncarnation: message.agentIncarnation,
+          nonce: message.nonce,
+          verdict: "running",
+          producerSeq: 7,
+          milestoneSeq: 3,
+          milestoneAgeMs: 1_000,
+          reason: "qualifying_progress",
+          phase: "model_wait_or_stream",
+        });
+      } else if (message.type === "extension_grant") {
+        extensionGranted = true;
+        // Withhold extension_ack so the manager keeps the bounded soft decision
+        // window when the result is handed off to the controller.
+      }
+    };
+    const gateway = nativeGateway({
+      verifyUser: async () => {
+        if (resultDelivered) postResultPreflightReached = true;
+        return { id: "101", login: "reviewer" };
+      },
+      getPullRequest: async () => pullRequest,
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest,
+        description,
+        checks: ciRollupChecks(null, []),
+      }),
+      getPullRequestReviews: async () => [],
+      run: async (args: readonly string[]) => {
+        if (args.includes("POST")) posts += 1;
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+      },
+    } as unknown as GhGateway);
+    manager = productionRemoteReviewManager(repositories, remote.id, transport);
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      remoteReviewCompute: manager,
+      runner: async (request) => {
+        if (request.command === "git" && request.args.includes("ls-tree"))
+          return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: "actual code", stdoutBytes: new TextEncoder().encode("actual code"), stderr: "" };
+      },
+      environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
+      seams: {
+        gateway,
+        prepareRemoteEvidence: async (input) => ({
+          attemptId: input.attemptId,
+          generationId: "test-generation",
+          gitDir: join(fixtureWorkspaceRoot, ".repository-evidence", input.attemptId),
+          graph,
+        }),
+        createWorktree: async () => {
+          throw new Error("remote assignment must not create a local checkout");
+        },
+        runReviewSession: async () => {
+          throw new Error("remote assignment must not start local GJC");
+        },
+        reviewSessionTimeoutMs: 200,
+        remoteObservationIntervalMs: 10_000,
+      },
+    });
+    await manager.poll();
+    await productionWaitFor(() => repositories.computeEnvironments.get(remote.id)?.status === "ready");
+    admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken || !claimed.environmentIncarnation)
+      throw new Error("Expected a claimed remote preparation");
+    const directStarted = Promise.withResolvers<Extract<ReviewAgentMessage, { type: "direct_start" }>>();
+    transport.onDirectStart = (message) => directStarted.resolve(message);
+    const execution = runtime.executeReview(claimed);
+    void execution.catch(() => {});
+    const start = await directStarted.promise;
+    expect(await softDeadlineWaitUntil(() => extensionGranted)).toBeTrue();
+    expect(statusRequests).toBe(1);
+    expect(transport.messages.some((message) => message.type === "extension_grant")).toBeTrue();
+    expect(transport.messages.some((message) => message.type === "extension_ack")).toBeFalse();
+    expect(repositories.getReviewExtensionGrant(claimed.id, claimed.claimToken)).not.toBeNull();
+    capturePostResultTimers = true;
+    resultDelivered = true;
+    transport.emit({
+      version: 1,
+      type: "result",
+      attemptId: start.descriptor.attemptId,
+      descriptorDigest: start.descriptorDigest,
+      agentIncarnation: "healthy-remote-incarnation",
+      result,
+      resultDigest,
+    });
+    const completed = await execution;
+    capturePostResultTimers = false;
+    expect(await softDeadlineWaitUntil(() => postResultPreflightReached)).toBeTrue();
+    expect(completed.completion?.kind).toBe("completed_publication");
+    expect(posts).toBe(1);
+    expect(postResultDelays.length).toBeGreaterThan(0);
+    const maxPostResultDelay = Math.max(...postResultDelays);
+    expect(maxPostResultDelay).toBeLessThanOrEqual(REVIEW_EXECUTION_DECISION_WINDOW_MS + 1_000);
+  } finally {
+    timerSpy.mockRestore();
+    if (manager !== undefined) await manager.stop().catch(() => {});
+    await runtime?.stopReviewRuntime?.();
+    database.close();
+  }
+});
+
+test("#422-follow an evidence mismatch preserves its negative receipt and returns bounded while the ACK stalls", async () => {
+  const database = new ParangDatabase(":memory:");
+  const ackGate = Promise.withResolvers<void>();
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  let running: ReturnType<Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>["executeReview"]> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const environment = readyRemoteReviewEnvironment(repositories);
+    admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken || !job.environmentIncarnation || !job.preparationDeadline)
+      throw new Error("Expected a claimed remote preparation");
+    expect(job.environmentId).toBe(environment.id);
+    const { claimToken, environmentIncarnation } = job;
+    const descriptorDigest = "d".repeat(64);
+    const executionTimeoutMs = 200;
+    const graph = { headSha, baseSha, mergeBaseSha: baseSha };
+    const stdout = analysisOutput({
+      findings: [
+        {
+          severity: "P2",
+          title: "Check",
+          explanation: "The cited code is incorrect.",
+          action: "Correct the code.",
+          blocking: false,
+          axes: ["A1"],
+          evidence: {
+            revision: "head",
+            path: "src/index.ts",
+            startLine: 1,
+            endLine: 1,
+            quote: "invented code",
+          },
+        },
+      ],
+    });
+    const result: ReviewAgentResult = {
+      category: "analysis_completed",
+      analysis: stdout,
+      diagnostic: "remote execution drained",
+      sourceDigest: sha256Hex(canonicalizeJson(graph)),
+      synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(stdout, headSha, baseSha)),
+    };
+    const delivery = {
+      attemptId: claimToken,
+      environmentId: environment.id,
+      agentIncarnation: environmentIncarnation,
+      descriptorDigest,
+      resultDigest: reviewAgentResultDigest(result),
+    };
+    let rejections = 0;
+    let posts = 0;
+    const compute: RemoteReviewCompute = {
+      execute: async (input) => {
+        input.onPreparationStage?.("descriptor");
+        expect(
+          repositories.computeEnvironments.transitionReservation(claimToken, "RESERVED", "DISPATCHING", {
+            agentId: "remote-agent",
+            agentIncarnation: environmentIncarnation,
+            descriptorDigest,
+          }),
+        ).toBeTrue();
+        input.onPreparationDispatched?.(60_000);
+        expect(repositories.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+        input.onExecutionAdmitted?.(executionTimeoutMs);
+        return { kind: "analysis_completed", stdout, result, delivery };
+      },
+      acknowledge: async () => {
+        throw new Error("Evidence mismatch must never acknowledge an accepted result");
+      },
+      reject: async (rejected) => {
+        rejections += 1;
+        expect(rejected).toEqual(delivery);
+        expect(
+          repositories.recordNegativeComputeResult({
+            claimToken: rejected.attemptId,
+            jobId: job.id,
+            environmentId: rejected.environmentId,
+            agentId: "remote-agent",
+            agentIncarnation: rejected.agentIncarnation,
+            descriptorDigest: rejected.descriptorDigest,
+            resultDigest: rejected.resultDigest,
+            outcome: {
+              kind: "controller_rejected_analysis",
+              reason: "Controller rejected remote analysis against immutable evidence",
+            },
+          }),
+        ).toBeTrue();
+        await ackGate.promise;
+      },
+    };
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      remoteReviewCompute: compute,
+      runner: async (request) => {
+        if (request.command === "git" && request.args.includes("ls-tree"))
+          return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: "actual code", stdoutBytes: new TextEncoder().encode("actual code"), stderr: "" };
+      },
+      environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => ({ id: "101", login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            description,
+            checks: ciRollupChecks(null, []),
+          }),
+          getPullRequestReviews: async () => [],
+          run: async (args: readonly string[]) => {
+            if (args.includes("POST")) posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        prepareRemoteEvidence: async (input) => ({
+          attemptId: input.attemptId,
+          generationId: "test-generation",
+          gitDir: join(fixtureWorkspaceRoot, ".repository-evidence", input.attemptId),
+          graph,
+        }),
+        createWorktree: async () => {
+          throw new Error("remote assignment must not create a local checkout");
+        },
+        runReviewSession: async () => {
+          throw new Error("remote assignment must not start local GJC");
+        },
+        reviewSessionTimeoutMs: executionTimeoutMs,
+        remoteObservationIntervalMs: 60_000,
+      },
+    });
+    const execution = runtime.executeReview(job);
+    running = execution;
+    expect(await softDeadlineWaitUntil(() => rejections === 1)).toBeTrue();
+    const outcome = await Promise.race([
+      execution.then(
+        (value) => ({ kind: "settled" as const, value }),
+        (error: unknown) => ({ kind: "rejected" as const, error }),
+      ),
+      Bun.sleep(2_000).then(() => ({ kind: "timeout" as const })),
+    ]);
+    if (outcome.kind !== "settled")
+      throw new Error(`Evidence mismatch did not return within the bound: ${outcome.kind}`);
+    expect(outcome.value.completion).toMatchObject({
+      kind: "runtime_failure",
+      code: "review_session_stale",
+      retry: "defer",
+      phase: "controller",
+    });
+    expect(rejections).toBe(1);
+    expect(posts).toBe(0);
+    expect(repositories.readAcceptedComputeResult(claimToken)).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    expect(repositories.readNegativeComputeResult(claimToken)).toMatchObject({
+      claimToken,
+      jobId: job.id,
+      environmentId: environment.id,
+      agentIncarnation: environmentIncarnation,
+      descriptorDigest,
+      resultDigest: delivery.resultDigest,
+      outcome: { kind: "controller_rejected_analysis" },
+    });
+  } finally {
+    ackGate.resolve();
+    await runtime?.stopReviewRuntime?.().catch(() => {});
+    await running?.catch(() => {});
     database.close();
   }
 });
@@ -7218,15 +7539,20 @@ test.each([
       environment: { PARANG_GITHUB_USER_TOKEN: "token" },
       seams: { gateway },
     });
+    const observedAt = "2026-12-20T11:00:00.000Z";
+    setSystemTime(Date.parse(observedAt));
     const observations = await control.discoverCompletedReviews!(configured, "terminal_candidates");
+    setSystemTime();
     expect(observations).toContainEqual({
       repositoryId: configured.id,
       pullRequestNumber: pullRequest.number,
       headSha,
       status: "STALE",
       staleReason: "merged",
+      observedAt,
     });
   } finally {
+    setSystemTime();
     database.close();
   }
 });
@@ -7289,7 +7615,10 @@ test("#423 a post-completion not_resolved observation preserves a prior RESOLVED
     });
 
     const fence = repositories.completedReviewHighWater();
+    const observedAt = "2026-12-20T11:00:00.000Z";
+    setSystemTime(Date.parse(observedAt));
     const observations = await control.discoverCompletedReviews!(configured, "terminal_candidates");
+    setSystemTime();
     const observation = observations.find((item) => item.pullRequestNumber === pullRequest.number);
     if (!observation) throw new Error("expected a not_resolved terminal observation");
     expect(observation).toEqual({
@@ -7298,6 +7627,7 @@ test("#423 a post-completion not_resolved observation preserves a prior RESOLVED
       headSha,
       status: "STALE",
       staleReason: "not_resolved",
+      observedAt,
     });
     expect(repositories.recordDiscoveredCompletedReview(observation, fence)).toBeTrue();
     expect(repositories.listOpenCompletedReviewSnapshots()).toContainEqual(
@@ -7316,6 +7646,7 @@ test("#423 a post-completion not_resolved observation preserves a prior RESOLVED
     await expect(control.discoverCompletedReviews!(configured, "terminal_candidates")).resolves.toEqual([]);
     expect(pullRequestReads).toBe(readsAfterObservation);
   } finally {
+    setSystemTime();
     database.close();
   }
 });
@@ -7381,7 +7712,10 @@ test.each([
     });
 
     const fence = repositories.completedReviewHighWater();
+    const observedAt = "2026-12-20T11:00:00.000Z";
+    setSystemTime(Date.parse(observedAt));
     const observations = await control.discoverCompletedReviews!(configured, "terminal_candidates");
+    setSystemTime();
     expect(pullRequestReads).toBe(1);
     const observation = observations.find((item) => item.pullRequestNumber === pullRequest.number);
     if (!observation) throw new Error("expected a merged terminal observation");
@@ -7391,10 +7725,12 @@ test.each([
       headSha,
       status: "STALE",
       staleReason: "merged",
+      observedAt,
     });
     expect(repositories.recordDiscoveredCompletedReview(observation, fence)).toBeTrue();
     expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
   } finally {
+    setSystemTime();
     database.close();
   }
 });

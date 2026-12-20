@@ -14,6 +14,7 @@ import {
   validateNativeReviewEvidence,
 } from "../src/review/analysis.js";
 import {
+  COMPUTE_AGENT_WRITE_TIMEOUT_MS,
   COMPUTE_REQUIRED_CAPABILITIES,
   COMPUTE_SDK_VERSION,
   ComputeAgentChannel,
@@ -9060,6 +9061,202 @@ test("#439 a coordinator restart on the same environment revision and agent keep
   }
 });
 
+test("#439-follow delayed hello across two coordinator restarts preserves the persisted quarantine owner and stays blocked before verification", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false, "agent", true);
+  const store = repositories.computeEnvironments;
+  const digests = new Map<string, string>();
+  const reconciles = new Map<TransportFixture, number>();
+  let firstRestartTransport: TransportFixture | undefined;
+  let secondRestartTransport: TransportFixture | undefined;
+  let verificationRequests = 0;
+  let verificationState:
+    | {
+        environment: ComputeEnvironment | null;
+        quarantine: ReturnType<ComputeEnvironmentStore["readQuarantineState"]>;
+      }
+    | undefined;
+  const handle = (message: ReviewAgentMessage, transport: TransportFixture) => {
+    if (message.type === "reconcile") {
+      const count = (reconciles.get(transport) ?? 0) + 1;
+      reconciles.set(transport, count);
+      if (transport === secondRestartTransport && count >= 2) {
+        verificationRequests++;
+        verificationState = {
+          environment: store.get("remote"),
+          quarantine: store.readQuarantineState("remote"),
+        };
+      }
+      transport.emit({
+        version: 1,
+        type: "reconcile_ack",
+        attempts: message.attempts.map((item) => ({
+          ...item,
+          state: "running" as const,
+          resultDigest: null,
+        })),
+      });
+    }
+    if (message.type === "direct_prepare")
+      transport.emit({
+        version: 1,
+        type: "direct_ready",
+        attemptId: message.descriptor.attemptId,
+        descriptorDigest: message.descriptorDigest,
+      });
+    if (message.type === "direct_start") {
+      digests.set(message.descriptor.attemptId, message.descriptorDigest);
+      transport.emit({
+        version: 1,
+        type: "start_ack",
+        attemptId: message.descriptor.attemptId,
+        descriptorDigest: message.descriptorDigest,
+        state: "running",
+      });
+    }
+  };
+  const first = fixture({
+    options: { ...controllerCallbacks(repositories), livenessTimeoutMs: 30_000 },
+    onMessage: handle,
+  });
+  const firstRestart = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      livenessTimeoutMs: 30_000,
+      responseTimeoutMs: 100,
+      connect: async () => {
+        const transport = new TransportFixture(handle);
+        firstRestartTransport = transport;
+        return transport;
+      },
+    },
+  });
+  const secondRestart = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      livenessTimeoutMs: 30_000,
+      responseTimeoutMs: 100,
+      connect: async () => {
+        const transport = new TransportFixture(handle);
+        secondRestartTransport = transport;
+        return transport;
+      },
+    },
+  });
+  try {
+    await first.manager.poll();
+    await until(() => store.get("remote")?.status === "ready");
+    expect(
+      store.reserve({ jobId: "job", claimToken: "attempt", environmentId: "remote", configurationRevision: 2 }),
+    ).toBeTrue();
+    const firstCompletion = first.manager.execute(computeInput(await evidence()));
+    await until(
+      () =>
+        digests.has("attempt") &&
+        store.listReservations("remote").find((row) => row.claimToken === "attempt")?.state === "RUNNING",
+    );
+    const digest = digests.get("attempt")!;
+    const fault = {
+      category: "environment_fault" as const,
+      analysis: null,
+      diagnostic: "",
+      sourceDigest: null,
+      synthesisDigest: null,
+    };
+    first.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      result: fault,
+      resultDigest: reviewAgentResultDigest(fault),
+    });
+    expect(await firstCompletion).toEqual({
+      kind: "environment_fault",
+      reason: "Remote executor reported an environment fault",
+    });
+    await until(() => store.get("remote")?.status === "blocked");
+    expect(store.readQuarantineState("remote")).toMatchObject({
+      status: "blocked",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+    });
+    await first.manager.stop();
+
+    // The first restart connects while hello is delayed. Before authentication,
+    // the persisted quarantine owner must not be replaced by unverified contact.
+    const firstRestartPoll = firstRestart.manager.poll();
+    void firstRestartPoll.catch(() => {});
+    await until(() => firstRestartTransport !== undefined);
+    expect(store.readQuarantineState("remote")).toMatchObject({
+      status: "blocked",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+    });
+    const stopFirstRestart = firstRestart.manager.stop();
+    void firstRestartTransport!.close().catch(() => {});
+    await stopFirstRestart;
+    expect(store.readQuarantineState("remote")).toMatchObject({
+      status: "blocked",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+    });
+
+    // The second restart also delays hello, then the same agent authenticates and
+    // completes ordinary reconciliation. Verification is separate, so it stays blocked.
+    const secondRestartPoll = secondRestart.manager.poll();
+    void secondRestartPoll.catch(() => {});
+    await until(() => secondRestartTransport !== undefined);
+    expect(store.readQuarantineState("remote")).toMatchObject({
+      status: "blocked",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+    });
+    secondRestartTransport!.emit({ clockSampleMs: Date.now(), ...hello });
+    await secondRestartPoll;
+    await until(() => reconciles.get(secondRestartTransport!) === 1);
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(secondRestartTransport!.messages.filter((message) => message.type === "reconcile")).toHaveLength(1);
+    expect(store.get("remote")).toMatchObject({ status: "blocked", onlineLanes: 0, availableLanes: 0 });
+    expect(store.readQuarantineState("remote")).toMatchObject({
+      status: "blocked",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+    });
+    expect(store.listEligible().some((row) => row.id === "remote")).toBeFalse();
+
+    // Ordinary reconciliation arms a separate capability verification request on
+    // the same healthy attachment. It stays blocked with the persisted owner
+    // until that request is acknowledged.
+    const pollUntil = async (condition: () => boolean) => {
+      for (let attempt = 0; attempt < 100 && !condition(); attempt++) {
+        await Bun.sleep(2);
+        await secondRestart.manager.poll();
+      }
+      expect(condition()).toBeTrue();
+    };
+    await pollUntil(() => verificationRequests === 1);
+    expect(verificationRequests).toBe(1);
+    expect(secondRestartTransport!.messages.filter((message) => message.type === "reconcile")).toHaveLength(2);
+    expect(verificationState?.environment).toMatchObject({ status: "blocked", onlineLanes: 0, availableLanes: 0 });
+    expect(verificationState?.quarantine).toMatchObject({
+      status: "blocked",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+    });
+    await until(() => store.get("remote")?.status === "ready");
+    expect(store.get("remote")).toMatchObject({ status: "ready", onlineLanes: 3 });
+    expect(store.listEligible().some((row) => row.id === "remote")).toBeTrue();
+  } finally {
+    const stops = [secondRestart.manager.stop(), firstRestart.manager.stop(), first.manager.stop()];
+    if (secondRestartTransport && !secondRestartTransport.ended) void secondRestartTransport.close().catch(() => {});
+    if (firstRestartTransport && !firstRestartTransport.ended) void firstRestartTransport.close().catch(() => {});
+    await Promise.allSettled(stops);
+    database.close();
+  }
+});
+
 test.each([
   "probe",
   "automatic",
@@ -13339,6 +13536,111 @@ test.each([
   await Bun.sleep(120);
   await f.manager.poll();
   await until(() => settled);
+});
+
+test("#439-follow a stalled operator requeue cancel write cannot pin pollPass past the write deadline", async () => {
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, enabled: false };
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  const target = {
+    cursor: 1,
+    operationId: "operation",
+    environmentId: "remote",
+    jobId: "job",
+    attempt: 1,
+    claimToken: "attempt",
+  };
+  let cancellations = 0;
+  const f = fixture({
+    registry,
+    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1"] },
+    options: {
+      listCheckingEnvironmentRequeues: () => [target],
+      isCheckingEnvironmentRequeue: () => true,
+      settleEnvironmentRequeue: () => ({
+        id: "operation",
+        environmentId: "remote",
+        environmentRevision: 2,
+        items: [{ jobId: "job", attempt: 1, pullRequestNumber: 1, state: "checking", reason: null }],
+      }),
+      livenessTimeoutMs: 300_000,
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "cancel") cancellations++;
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) => ({
+            ...item,
+            state: "drained",
+            resultDigest: null,
+            drainReceipt: {
+              ...item,
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              evidence: "supervisor_drained",
+            },
+            admissionReceipt: {
+              ...item,
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              decision: "admitted",
+              closedNoResult: false,
+            },
+          })),
+        });
+    },
+  });
+  const realNow = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+  const stall = Promise.withResolvers<void>();
+  let stalled = false;
+  let stalledPoll: Promise<void> | undefined;
+  let retriedPoll: Promise<void> | undefined;
+  try {
+    await f.manager.poll();
+    await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+    const transport = f.transports[0]!;
+    const originalWrite = transport.write.bind(transport);
+    transport.write = async (bytes) => {
+      await originalWrite(bytes);
+      if (transport.messages.at(-1)?.type === "cancel") {
+        stalled = true;
+        await stall.promise;
+      }
+    };
+    stalledPoll = f.manager.poll();
+    await until(() => stalled);
+    expect(cancellations).toBeGreaterThan(0);
+    expect(registry.reservations[0]?.state).toBe("RUNNING");
+
+    // Advance past the write bound and retry poll. The actual pollPass must not
+    // stay pinned behind the stalled write without a bounded wait here.
+    offset = COMPUTE_AGENT_WRITE_TIMEOUT_MS + 1;
+    retriedPoll = f.manager.poll();
+    const settled = await Promise.race([
+      Promise.all([stalledPoll, retriedPoll]).then(() => true),
+      Bun.sleep(200).then(() => false),
+    ]);
+    expect(settled).toBeTrue();
+    await until(() => transport.ended);
+    const deadline = performance.now() + 5_000;
+    while (f.transports.length < 2 && performance.now() < deadline) {
+      await Bun.sleep(2);
+      await f.manager.poll();
+    }
+    expect(f.transports.length).toBeGreaterThanOrEqual(2);
+    expect(registry.reservations[0]?.state).not.toBe("RELEASED");
+  } finally {
+    stall.resolve();
+    await Promise.allSettled([stalledPoll, retriedPoll].filter((value): value is Promise<void> => value !== undefined));
+    await f.manager.stop();
+    clock.mockRestore();
+  }
 });
 
 for (const agentId of ["agent", "replacement"] as const) {

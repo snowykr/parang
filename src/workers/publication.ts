@@ -365,21 +365,27 @@ export async function publishReview(
   const beforePost = (target: PublicationTarget): void => {
     if (dependencies.mutationAllowed?.() === false)
       throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
-    if (
-      !store.fencePublicationV2({
-        intentId: action.intentId,
-        actionId: action.actionId,
-        identityDigest: action.identityDigest,
-        actionKey,
-        bodyDigest,
-        claimToken: reservation.claimToken,
-        publisherUserId,
-        publisherHost,
-        target,
-      })
-    )
-      throw new Error("Publication POST fence rejected");
-    fencedTarget = target;
+    store.withPublicationFenceLock(() => {
+      if (dependencies.mutationAllowed?.() === false)
+        throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
+      if (
+        !store.fencePublicationV2({
+          intentId: action.intentId,
+          actionId: action.actionId,
+          identityDigest: action.identityDigest,
+          actionKey,
+          bodyDigest,
+          claimToken: reservation.claimToken,
+          publisherUserId,
+          publisherHost,
+          target,
+        })
+      )
+        throw new Error("Publication POST fence rejected");
+      if (dependencies.mutationAllowed?.() === false)
+        throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
+      fencedTarget = target;
+    });
   };
   try {
     const publication = await publishVerdict(
