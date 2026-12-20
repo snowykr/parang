@@ -35,6 +35,7 @@ import {
   type RemoteReviewComputeInput,
   type RemoteReviewDelivery,
   RemoteReviewEnvironmentError,
+  type RemoteReviewNegativeOutcome,
   RemoteReviewPreparationError,
 } from "../src/runtime/remote-review-compute.js";
 import type { RetainedRepositoryEvidence } from "../src/runtime/repository-object-cache.js";
@@ -48,6 +49,7 @@ import {
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
+  type ReviewAgentResult,
   type ReviewAttemptDescriptor,
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
@@ -10758,6 +10760,7 @@ async function divergedExecution(
   let startAfterPreparation = false;
   let preparationDeadline = 0;
   let expired = 0;
+  let admittedDeadline: number | undefined;
   const admitted: number[] = [];
   const registry = new RegistryFixture();
   const executionClock = () => {
@@ -10857,7 +10860,10 @@ async function divergedExecution(
     .execute({
       ...computeInput(source),
       executionTimeoutMs: 3_600_000,
-      onExecutionAdmitted: (remaining) => admitted.push(remaining),
+      onExecutionAdmitted: (remaining) => {
+        admitted.push(remaining);
+        admittedDeadline ??= clock + remaining;
+      },
       onExecutionExpired: () => expired++,
     })
     .catch((error: unknown) => error);
@@ -10875,6 +10881,10 @@ async function divergedExecution(
     registry,
     completion,
     admitted,
+    deadline: () => {
+      if (admittedDeadline === undefined) throw new Error("Execution was not admitted");
+      return admittedDeadline;
+    },
     expired: () => expired,
     dispatched: () =>
       transport.messages
@@ -11024,7 +11034,11 @@ test.each([
     expect(run.registry.negatives.size).toBe(0);
   } else {
     const completion = await run.completion;
-    expect(completion).toEqual({ kind: "authorization_expired", reason: "Remote execution authorization expired" });
+    expect(completion).toEqual({
+      kind: "authorization_expired",
+      reason: "Remote execution authorization expired",
+      postResultDeadlinePerfNow: run.deadline(),
+    });
     expect(completion).not.toBeInstanceOf(RemoteReviewEnvironmentError);
     const negative = run.registry.negatives.get("attempt");
     expect(negative).toMatchObject({
@@ -12699,6 +12713,7 @@ test("#439 an acknowledged execution extension with more than one lease left cla
     expect(outcome).toEqual({
       kind: "authorization_expired",
       reason: "Remote execution authorization expired",
+      postResultDeadlinePerfNow: soft + 30 * 60_000,
     });
     expect(run.expired()).toBe(0);
     expect(run.cancels()).toHaveLength(0);
@@ -12720,6 +12735,128 @@ test("#439 an acknowledged execution extension with more than one lease left cla
         (frame) => frame.type === "result_ack" && frame.resultDigest === receipt!.resultDigest,
       ),
     );
+  } finally {
+    await run.dispose();
+  }
+});
+
+for (const scenario of ["analysis_process_failed", "environment_fault", "authorization_expired"] as const) {
+  test(`#439-negative an acknowledged execution extension accepts ${scenario} after the soft cutoff+15s window without expiring`, async () => {
+    const ackEvents: Readonly<Record<string, unknown>>[] = [];
+    const run = await softDeadlineExecution({
+      onStatusRequest: () => {},
+      logAttemptEvent: (event, fields) => {
+        if (event === "compute_attempt_extension_ack") ackEvents.push(fields);
+      },
+    });
+    try {
+      const soft = run.softDeadlineAt();
+      await run.advanceTo(soft);
+      expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+      expect(run.statusRequests).toHaveLength(1);
+      run.respond("running");
+      expect(await softDeadlineWait(() => run.extensionGrants.length === 1)).toBeTrue();
+      expect(await softDeadlineWait(() => ackEvents.length === 1)).toBeTrue();
+      expect(run.pendingTimerDueTimes()).toContain(soft + 30 * 60_000);
+      expect(run.pendingTimerDueTimes()).not.toContain(soft + 15_000);
+      await run.advance(15_001);
+      expect(run.clock()).toBeGreaterThan(soft + 15_000);
+      expect(run.clock()).toBeLessThan(soft + 30 * 60_000);
+      const digest = run.deliveryDigest();
+      const negative: ReviewAgentResult =
+        scenario === "authorization_expired"
+          ? expiredWithoutAnalysisResult(digest)
+          : {
+              category: scenario,
+              analysis: null,
+              diagnostic: scenario === "environment_fault" ? "provider broker unavailable" : "GJC exited 1",
+              sourceDigest: null,
+              synthesisDigest: null,
+            };
+      run.transports[0]!.emit({
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest: digest,
+        agentIncarnation: "incarnation",
+        result: negative,
+        resultDigest: reviewAgentResultDigest(negative),
+      });
+      const expected: RemoteReviewNegativeOutcome =
+        scenario === "authorization_expired"
+          ? { kind: "authorization_expired", reason: "Remote execution authorization expired" }
+          : scenario === "environment_fault"
+            ? { kind: "environment_fault", reason: "Remote executor reported an environment fault" }
+            : { kind: "analysis_process_failed", reason: "Remote analysis process failed" };
+      const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+      expect(outcome).not.toBe("pending");
+      expect(outcome).toEqual({ ...expected, postResultDeadlinePerfNow: soft + 30 * 60_000 });
+      expect(run.expired()).toBe(0);
+      expect(run.cancels()).toHaveLength(0);
+      const receipt = run.registry.negatives.get("attempt");
+      expect(receipt).toMatchObject({
+        claimToken: "attempt",
+        jobId: "job",
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        descriptorDigest: digest,
+        resultDigest: reviewAgentResultDigest(negative),
+        outcome: expected,
+      });
+      expect(receipt?.outcome).toEqual(expected);
+      await until(() =>
+        run.transports[0]!.messages.some(
+          (frame) => frame.type === "result_ack" && frame.resultDigest === receipt!.resultDigest,
+        ),
+      );
+    } finally {
+      await run.dispose();
+    }
+  });
+}
+
+test("#439-negative an unacknowledged extension keeps the bounded decision deadline on a negative result", async () => {
+  const run = await softDeadlineExecution({ onStatusRequest: () => {}, acknowledgeExtension: false });
+  try {
+    const soft = run.softDeadlineAt();
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    run.respond("running");
+    expect(await softDeadlineWait(() => run.extensionGrants.length === 1)).toBeTrue();
+    await run.flush();
+    expect(run.pendingTimerDueTimes()).toContain(soft + 15_000);
+    expect(run.pendingTimerDueTimes()).not.toContain(soft + 30 * 60_000);
+    const digest = run.deliveryDigest();
+    const negative: ReviewAgentResult = {
+      category: "analysis_process_failed",
+      analysis: null,
+      diagnostic: "GJC exited 1",
+      sourceDigest: null,
+      synthesisDigest: null,
+    };
+    run.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      result: negative,
+      resultDigest: reviewAgentResultDigest(negative),
+    });
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).not.toBe("pending");
+    expect(outcome).toEqual({
+      kind: "analysis_process_failed",
+      reason: "Remote analysis process failed",
+      postResultDeadlinePerfNow: soft + 15_000,
+    });
+    expect(run.expired()).toBe(0);
+    expect(run.registry.negatives.get("attempt")?.outcome).toEqual({
+      kind: "analysis_process_failed",
+      reason: "Remote analysis process failed",
+    });
   } finally {
     await run.dispose();
   }

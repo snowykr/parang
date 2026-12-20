@@ -76,29 +76,51 @@ export interface RemoteReviewDelivery {
 }
 
 export type RemoteReviewNegativeOutcome =
-  | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
-  | { readonly kind: "pr_checkout_rejected"; readonly reason: string }
+  | {
+      readonly kind: "checkout_policy_blocked";
+      readonly checkoutPolicyBlock: CheckoutPolicyBlock;
+      readonly postResultDeadlinePerfNow?: number;
+    }
+  | {
+      readonly kind: "pr_checkout_rejected";
+      readonly reason: string;
+      readonly postResultDeadlinePerfNow?: number;
+    }
   | {
       readonly kind: "analysis_process_failed";
       readonly reason: string;
       /** Present only for a closed worker-side result rejection; `reason` is then derived from it. */
       readonly resultRejection?: ReviewResultRejection;
+      readonly postResultDeadlinePerfNow?: number;
     }
-  | { readonly kind: "controller_rejected_analysis"; readonly reason: string }
-  | { readonly kind: "authorization_expired"; readonly reason: string }
-  | { readonly kind: "environment_fault"; readonly reason: string };
+  | {
+      readonly kind: "controller_rejected_analysis";
+      readonly reason: string;
+      readonly postResultDeadlinePerfNow?: number;
+    }
+  | {
+      readonly kind: "authorization_expired";
+      readonly reason: string;
+      readonly postResultDeadlinePerfNow?: number;
+    }
+  | {
+      readonly kind: "environment_fault";
+      readonly reason: string;
+      readonly postResultDeadlinePerfNow?: number;
+    };
 
+/**
+ * `postResultDeadlinePerfNow` is the absolute `performance.now()` deadline the
+ * manager confirmed for the handed-off result: the soft cap, the bounded
+ * decision window, or the ACK-applied extension hard cap. Never inferred from
+ * grant history, and never persisted with a negative receipt.
+ */
 export type RemoteReviewOutcome =
   | {
       readonly kind: "analysis_completed";
       readonly stdout: string;
       readonly result: ReviewAgentResult;
       readonly delivery: RemoteReviewDelivery;
-      /**
-       * Absolute `performance.now()` deadline the manager confirmed for the
-       * handed-off result: the soft cap, the bounded decision window, or the
-       * ACK-applied extension hard cap. Never inferred from grant history.
-       */
       readonly postResultDeadlinePerfNow?: number;
     }
   | RemoteReviewNegativeOutcome;

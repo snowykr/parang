@@ -4004,9 +4004,7 @@ async function createProductionRoleRuntime(
                 if (error instanceof RemoteReviewEnvironmentError) throw error;
                 throw new RemoteReviewEnvironmentError("Remote compute transport failed", { cause: error });
               });
-              restoreRemoteExecutionClock(
-                result.kind === "analysis_completed" ? result.postResultDeadlinePerfNow : undefined,
-              );
+              restoreRemoteExecutionClock(result.postResultDeadlinePerfNow);
               if (result.kind === "checkout_policy_blocked") {
                 const source = await verifiedEvidence();
                 let checkoutPolicyBlock: Awaited<ReturnType<typeof verifyRemoteCheckoutPolicyBlock>>;

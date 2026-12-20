@@ -2628,7 +2628,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         outcome = { kind: "checkout_policy_blocked", checkoutPolicyBlock };
       } catch {
         this.retireAttempt(task, "malformed_checkout_evidence");
-        task.resolve({ kind: "environment_fault", reason: "Agent returned malformed checkout policy evidence" });
+        task.resolve(
+          this.negativeResultOutcome(task, {
+            kind: "environment_fault",
+            reason: "Agent returned malformed checkout policy evidence",
+          }),
+        );
         return;
       }
     } else if (result.category === "pr_checkout_rejected")
@@ -2678,7 +2683,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       descriptorDigest: message.descriptorDigest,
       resultDigest: message.resultDigest,
     });
-    task.resolve(outcome);
+    task.resolve(this.negativeResultOutcome(task, outcome));
   }
   private validationTask(reservation: ComputeReservation): Attempt | undefined {
     const task = this.attempts.get(reservation.claimToken);
@@ -2852,8 +2857,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const receipt = this.options.readNegativeResult(delivery.attemptId)!;
     const task = this.attempts.get(delivery.attemptId);
     if (task && !task.settled && task.digest === receipt.descriptorDigest && task.input.jobId === receipt.jobId) {
+      const resolved = this.negativeResultOutcome(task, receipt.outcome);
       this.retireAttempt(task, "negative_receipt_replayed");
-      task.resolve(receipt.outcome);
+      task.resolve(resolved);
     }
     if (!session.journalReconciled) {
       if (session.retainedNegativeAcks.size >= 256 && !session.retainedNegativeAcks.has(delivery.attemptId))
@@ -3121,6 +3127,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (task.executionClock) return this.executionDeadlineAt(task);
     // A dispatched recovery without an admission clock keeps only its remaining descriptor budget.
     return this.monotonicNow() + Math.max(0, this.remainingMs(task));
+  }
+  /** Carry the same manager-confirmed deadline on a handed-off negative result. */
+  private negativeResultOutcome(task: Attempt, outcome: RemoteReviewNegativeOutcome): RemoteReviewOutcome {
+    return task.executionClock
+      ? { ...outcome, postResultDeadlinePerfNow: this.postResultDeadlinePerfNow(task) }
+      : outcome;
   }
   private executionDeadlineReached(task: Attempt): boolean {
     if (!task.executionClock) return false;

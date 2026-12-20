@@ -9804,41 +9804,18 @@ export class RepositoryWork extends RepositoryLifecycle {
         (current.status === "RESOLVED" || current.status === "MERGED") &&
         current.head_sha.toLowerCase() === snapshot.headSha.toLowerCase()
       ) {
-        if (snapshot.staleReason?.toLowerCase() === "not_resolved") {
+        if (snapshot.staleReason?.toLowerCase() === "not_resolved" && snapshot.observedAt !== undefined) {
           // Preserve the prior verdict row, but keep the observation that the
           // pull request was still open so terminal recovery can stop re-reading it.
           // Only the exact head's non-manual closure candidates are ended, and the
           // key names the job's ended attempt because Retry reuses the job id.
-          const observedAt = snapshot.observedAt ?? now();
-          const headSha = current.head_sha.toLowerCase();
-          const detail = canonicalizeJson({ headSha, pullRequestNumber: snapshot.pullRequestNumber, observedAt });
-          const subject = `${snapshot.pullRequestNumber}:${headSha}`;
-          const candidates = this.database.sqlite
-            .query<{ id: string; ended_at: string }, [string, number, string, string]>(
-              `SELECT jobs.id, COALESCE(jobs.finished_at, jobs.requested_at) AS ended_at
-               FROM review_jobs AS jobs
-               WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) = ?
-                 AND ${nonManualPullRequestClosedJob("jobs")}
-                 AND julianday(?) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))`,
-            )
-            .all(snapshot.repositoryId, snapshot.pullRequestNumber, headSha, observedAt);
-          for (const candidate of candidates) {
-            this.database.sqlite
-              .query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
-              VALUES (?, ?, 'review.completed_not_resolved', ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
-              .run(
-                randomUUID(),
-                snapshot.repositoryId,
-                subject,
-                detail,
-                observedAt,
-                `review.completed_not_resolved:${candidate.id}:${candidate.ended_at}`,
-              );
-          }
+          // The verified GET time, not the snapshot write time, bounds the attempt.
+          this.insertCompletedReviewObservationAudit(snapshot, snapshot.observedAt, "review.completed_not_resolved");
         }
         return current.id;
       }
     }
+    const verifiedObservedAt = snapshot.observedAt;
     const id = randomUUID();
     this.database.sqlite
       .query(
@@ -9853,7 +9830,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         snapshot.reviewState ?? null,
         snapshot.staleReason ?? null,
         snapshot.submittedAt ?? null,
-        snapshot.observedAt ?? now(),
+        verifiedObservedAt ?? now(),
         snapshot.verifiedCommentReview === true ? 1 : 0,
         snapshot.requestEpoch ?? null,
         snapshot.publisherUserId ?? null,
@@ -9874,6 +9851,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       beforeLatest?.observation === inserted.observation
     )
       this.database.sqlite.query("DELETE FROM completed_review_snapshots WHERE rowid = ?").run(latest.row_id);
+    if (verifiedObservedAt !== undefined) {
+      // A verified GET observation carries the time its pull request state
+      // read began. A webhook or local write has no such evidence and keeps
+      // the non-manual pull_request_closed seed until discovery observes it.
+      this.insertCompletedReviewObservationAudit(snapshot, verifiedObservedAt, "review.completed_state_observed");
+    }
     if (
       snapshot.status === "RESOLVED" &&
       (snapshot.reviewState === "APPROVED" ||
@@ -9958,6 +9941,39 @@ export class RepositoryWork extends RepositoryLifecycle {
       });
     }
     return id;
+  }
+
+  private insertCompletedReviewObservationAudit(
+    snapshot: CompletedReviewObservation | CompletedReviewSnapshot,
+    observedAt: string,
+    eventType: "review.completed_not_resolved" | "review.completed_state_observed",
+  ): void {
+    const headSha = snapshot.headSha.toLowerCase();
+    const detail = canonicalizeJson({ headSha, pullRequestNumber: snapshot.pullRequestNumber, observedAt });
+    const subject = `${snapshot.pullRequestNumber}:${headSha}`;
+    const candidates = this.database.sqlite
+      .query<{ id: string; ended_at: string }, [string, number, string, string]>(
+        `SELECT jobs.id, COALESCE(jobs.finished_at, jobs.requested_at) AS ended_at
+         FROM review_jobs AS jobs
+         WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) = ?
+           AND ${nonManualPullRequestClosedJob("jobs")}
+           AND julianday(?) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))`,
+      )
+      .all(snapshot.repositoryId, snapshot.pullRequestNumber, headSha, observedAt);
+    for (const candidate of candidates) {
+      this.database.sqlite
+        .query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+        .run(
+          randomUUID(),
+          snapshot.repositoryId,
+          eventType,
+          subject,
+          detail,
+          observedAt,
+          `${eventType}:${candidate.id}:${candidate.ended_at}`,
+        );
+    }
   }
 
   hasEffectiveFormalReview(
@@ -10325,10 +10341,7 @@ export class RepositoryWork extends RepositoryLifecycle {
              AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix'))
                OR (terminal.status = 'STALE' AND terminal.stale_reason = 'dismissed'
                  AND (NOT ${nonManualPullRequestClosedJob("jobs")}
-                   OR julianday(terminal.observed_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))))
-               OR (${nonManualPullRequestClosedJob("jobs")}
-                 AND lower(terminal.head_sha) = lower(jobs.head_sha)
-                 AND julianday(terminal.observed_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))))
+                   OR julianday(terminal.observed_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at)))))
              AND julianday(terminal.observed_at) >= julianday(jobs.requested_at)
              -- A dismissed review does not end the PR: manual inactive work and checkout blocks keep their cards.
              AND NOT (terminal.stale_reason IS 'dismissed' AND (${manualReviewWithInactiveCard("jobs")} OR ${publicCheckoutPolicyBlockedJobSql("jobs")}))
@@ -10341,9 +10354,12 @@ export class RepositoryWork extends RepositoryLifecycle {
          )
          AND NOT EXISTS (
            SELECT 1 FROM audit_log AS observed
-           WHERE observed.reconciliation_key = 'review.completed_not_resolved:' || jobs.id || ':' || COALESCE(jobs.finished_at, jobs.requested_at)
-             AND ${nonManualPullRequestClosedJob("jobs")}
+           WHERE ${nonManualPullRequestClosedJob("jobs")}
              AND julianday(observed.created_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))
+             AND (
+               observed.reconciliation_key = 'review.completed_not_resolved:' || jobs.id || ':' || COALESCE(jobs.finished_at, jobs.requested_at)
+               OR observed.reconciliation_key = 'review.completed_state_observed:' || jobs.id || ':' || COALESCE(jobs.finished_at, jobs.requested_at)
+             )
          )
        )
        SELECT candidates.repository_id, candidates.pull_request_number, candidates.head_sha, candidates.inactive_card,

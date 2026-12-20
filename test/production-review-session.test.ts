@@ -67,6 +67,7 @@ import {
 } from "../src/runtime/remote-review-compute.js";
 import {
   encodeReviewAgentFrame,
+  expiredWithoutAnalysisResult,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
   type ReviewAgentResult,
@@ -90,7 +91,11 @@ import {
   makeDescriptionSnapshotKey,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
-import type { ReviewExtensionGrantInput, ReviewExtensionGrantRecord } from "../src/storage/repository-work.js";
+import type {
+  NegativeComputeOutcome,
+  ReviewExtensionGrantInput,
+  ReviewExtensionGrantRecord,
+} from "../src/storage/repository-work.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
 import { runOneReview } from "../src/workers/scheduler.js";
@@ -1012,18 +1017,29 @@ test.each([
         if (scenario === "expired_receipt") {
           input.onExecutionExpired?.();
           expect(input.signal.aborted).toBeTrue();
-          return { kind: "pr_checkout_rejected", reason: "Late negative result" };
+          return {
+            kind: "pr_checkout_rejected",
+            reason: "Late negative result",
+            postResultDeadlinePerfNow: performance.now(),
+          };
         }
         if (scenario === "expired_admission") {
           input.onExecutionAdmitted?.(0);
           expect(input.signal.aborted).toBeTrue();
-          return { kind: "analysis_completed", stdout, result, delivery };
+          return {
+            kind: "analysis_completed",
+            stdout,
+            result,
+            delivery,
+            postResultDeadlinePerfNow: performance.now(),
+          };
         }
         input.onExecutionAdmitted?.(executionTimeoutMs);
+        const postResultDeadlinePerfNow = performance.now() + executionTimeoutMs;
         if (scenario === "admission_before_cap") {
           await Bun.sleep(75);
           expect(input.signal.aborted).toBeFalse();
-          return { kind: "analysis_process_failed", reason: "GJC exited 1" };
+          return { kind: "analysis_process_failed", reason: "GJC exited 1", postResultDeadlinePerfNow };
         }
         if (scenario === "deadline") {
           input.onExecutionAdmitted?.(-1);
@@ -1068,8 +1084,9 @@ test.each([
           input.signal.throwIfAborted();
         }
         if (scenario === "environment_fault")
-          return { kind: "environment_fault", reason: "provider broker unavailable" };
-        if (scenario === "rejected") return { kind: "pr_checkout_rejected", reason: "Untrusted SYSTEM.md" };
+          return { kind: "environment_fault", reason: "provider broker unavailable", postResultDeadlinePerfNow };
+        if (scenario === "rejected")
+          return { kind: "pr_checkout_rejected", reason: "Untrusted SYSTEM.md", postResultDeadlinePerfNow };
         if (scenario === "blocked" || scenario.startsWith("blocked_"))
           return {
             kind: "checkout_policy_blocked",
@@ -1081,6 +1098,7 @@ test.each([
               paths: [".gjc/SYSTEM.md"],
               omittedPathCount: 0,
             },
+            postResultDeadlinePerfNow,
           };
         if (scenario === "receipt_rejected")
           database.sqlite
@@ -1092,15 +1110,18 @@ test.each([
             stdout,
             result,
             delivery: { ...delivery, resultDigest: "0".repeat(64) },
+            postResultDeadlinePerfNow,
           };
         if (scenario === "result_rejected")
           return {
             kind: "analysis_process_failed",
             reason: "Review result rejected: commit binding (baseSha)",
             resultRejection: { rule: "commit_binding", field: "baseSha" },
+            postResultDeadlinePerfNow,
           };
-        if (scenario === "process_failed") return { kind: "analysis_process_failed", reason: "GJC exited 1" };
-        return { kind: "analysis_completed", stdout, result, delivery };
+        if (scenario === "process_failed")
+          return { kind: "analysis_process_failed", reason: "GJC exited 1", postResultDeadlinePerfNow };
+        return { kind: "analysis_completed", stdout, result, delivery, postResultDeadlinePerfNow };
       },
       acknowledge: async (accepted) => {
         acknowledgements += 1;
@@ -1887,7 +1908,13 @@ test("#422-follow an evidence mismatch preserves its negative receipt and return
         input.onPreparationDispatched?.(60_000);
         expect(repositories.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
         input.onExecutionAdmitted?.(executionTimeoutMs);
-        return { kind: "analysis_completed", stdout, result, delivery };
+        return {
+          kind: "analysis_completed",
+          stdout,
+          result,
+          delivery,
+          postResultDeadlinePerfNow: performance.now() + executionTimeoutMs,
+        };
       },
       acknowledge: async () => {
         throw new Error("Evidence mismatch must never acknowledge an accepted result");
@@ -1994,6 +2021,203 @@ test("#422-follow an evidence mismatch preserves its negative receipt and return
   }
 });
 
+for (const scenario of ["analysis_process_failed", "environment_fault", "authorization_expired"] as const) {
+  test(`#439-negative production keeps ${scenario} classification after an acknowledged extension past the soft cutoff+15s window`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const transport = new ProductionComputeTransport();
+    const originalPerformanceNow = performance.now.bind(performance);
+    let performanceOffset = 0;
+    const performanceSpy = spyOn(performance, "now").mockImplementation(
+      () => originalPerformanceNow() + performanceOffset,
+    );
+    const ackEvents: Readonly<Record<string, unknown>>[] = [];
+    let manager: ComputeSessionManager | undefined;
+    let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+    let running:
+      | ReturnType<Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>["executeReview"]>
+      | undefined;
+    try {
+      const repositories = new Repositories(database);
+      const remote = readyRemoteReviewEnvironment(repositories);
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      const graph = { headSha, baseSha, mergeBaseSha: baseSha };
+      let statusRequests = 0;
+      let extensionGranted = false;
+      let posts = 0;
+      const directStarted = Promise.withResolvers<Extract<ReviewAgentMessage, { type: "direct_start" }>>();
+      transport.onDirectStart = (message) => directStarted.resolve(message);
+      transport.onMessage = (message) => {
+        if (message.type === "status_request") {
+          statusRequests += 1;
+          transport.emit({
+            version: 1,
+            type: "status_response",
+            attemptId: message.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            agentIncarnation: message.agentIncarnation,
+            nonce: message.nonce,
+            verdict: "running",
+            producerSeq: 7,
+            milestoneSeq: 3,
+            milestoneAgeMs: 1_000,
+            reason: "qualifying_progress",
+            phase: "model_wait_or_stream",
+          });
+        } else if (message.type === "extension_grant") {
+          extensionGranted = true;
+          transport.emit({
+            version: 1,
+            type: "extension_ack",
+            attemptId: message.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            agentIncarnation: message.agentIncarnation,
+            nonce: message.nonce,
+            producerSeq: message.producerSeq,
+            milestoneSeq: message.milestoneSeq,
+            grantId: message.grantId,
+            extensionMs: message.extensionMs,
+          });
+        }
+      };
+      const gateway = nativeGateway({
+        verifyUser: async () => ({ id: "101", login: "reviewer" }),
+        getPullRequest: async () => pullRequest,
+        getCoherentPullRequestObservation: async () => ({
+          pullRequest,
+          description,
+          checks: ciRollupChecks(null, []),
+        }),
+        getPullRequestReviews: async () => [],
+        run: async (args: readonly string[]) => {
+          if (args.includes("POST")) posts += 1;
+          return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+        },
+      } as unknown as GhGateway);
+      manager = productionRemoteReviewManager(repositories, remote.id, transport, (event, fields) => {
+        if (event === "compute_attempt_extension_ack") ackEvents.push(fields);
+      });
+      runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        remoteReviewCompute: manager,
+        runner: async (request) => {
+          if (request.command === "git" && request.args.includes("ls-tree"))
+            return { exitCode: 0, stdout: "", stderr: "" };
+          return {
+            exitCode: 0,
+            stdout: "actual code",
+            stdoutBytes: new TextEncoder().encode("actual code"),
+            stderr: "",
+          };
+        },
+        environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
+        seams: {
+          gateway,
+          prepareRemoteEvidence: async (input) => ({
+            attemptId: input.attemptId,
+            generationId: "test-generation",
+            gitDir: join(fixtureWorkspaceRoot, ".repository-evidence", input.attemptId),
+            graph,
+          }),
+          createWorktree: async () => {
+            throw new Error("remote assignment must not create a local checkout");
+          },
+          runReviewSession: async () => {
+            throw new Error("remote assignment must not start local GJC");
+          },
+          reviewSessionTimeoutMs: 200,
+          remoteObservationIntervalMs: 60_000,
+        },
+      });
+      await manager.poll();
+      await productionWaitFor(() => repositories.computeEnvironments.get(remote.id)?.status === "ready");
+      admitNativeJob(repositories, repository, new Date().toISOString(), false);
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken || !claimed.environmentIncarnation)
+        throw new Error("Expected a claimed remote preparation");
+      const execution = runtime.executeReview(claimed);
+      running = execution;
+      const start = await directStarted.promise;
+      expect(await softDeadlineWaitUntil(() => extensionGranted)).toBeTrue();
+      expect(statusRequests).toBe(1);
+      expect(transport.messages.some((message) => message.type === "extension_grant")).toBeTrue();
+      expect(await softDeadlineWaitUntil(() => ackEvents.length === 1)).toBeTrue();
+      expect(repositories.getReviewExtensionGrant(claimed.id, claimed.claimToken)).not.toBeNull();
+      // The ACK is applied, so the manager's hard deadline is still 30 minutes
+      // away while the controller crosses the original soft cutoff+15s window.
+      performanceOffset = REVIEW_EXECUTION_DECISION_WINDOW_MS + 1_000;
+      const negative: ReviewAgentResult =
+        scenario === "authorization_expired"
+          ? expiredWithoutAnalysisResult(start.descriptorDigest)
+          : {
+              category: scenario,
+              analysis: null,
+              diagnostic: scenario === "environment_fault" ? "provider broker unavailable" : "GJC exited 1",
+              sourceDigest: null,
+              synthesisDigest: null,
+            };
+      const resultDigest = reviewAgentResultDigest(negative);
+      transport.emit({
+        version: 1,
+        type: "result",
+        attemptId: start.descriptor.attemptId,
+        descriptorDigest: start.descriptorDigest,
+        agentIncarnation: "healthy-remote-incarnation",
+        result: negative,
+        resultDigest,
+      });
+      if (scenario === "environment_fault") {
+        await expect(execution).rejects.toBeInstanceOf(RemoteReviewEnvironmentError);
+      } else {
+        const completed = await execution;
+        expect(completed.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_analysis_failed",
+          retry: "defer",
+          phase: "controller",
+        });
+        expect(completed.detail).toMatchObject({
+          phase: "controller",
+          code: "review_analysis_failed",
+          error:
+            scenario === "authorization_expired"
+              ? "Remote execution authorization expired"
+              : "Remote analysis process failed",
+        });
+      }
+      const expectedOutcome: NegativeComputeOutcome =
+        scenario === "authorization_expired"
+          ? { kind: "authorization_expired", reason: "Remote execution authorization expired" }
+          : scenario === "environment_fault"
+            ? { kind: "environment_fault", reason: "Remote executor reported an environment fault" }
+            : { kind: "analysis_process_failed", reason: "Remote analysis process failed" };
+      expect(repositories.readAcceptedComputeResult(claimed.claimToken)).toBeNull();
+      expect(repositories.readNegativeComputeResult(claimed.claimToken)).toMatchObject({
+        claimToken: claimed.claimToken,
+        jobId: claimed.id,
+        environmentId: remote.id,
+        agentIncarnation: claimed.environmentIncarnation,
+        descriptorDigest: start.descriptorDigest,
+        resultDigest,
+        outcome: expectedOutcome,
+      });
+      expect(repositories.readNegativeComputeResult(claimed.claimToken)?.outcome).toEqual(expectedOutcome);
+      expect(
+        await softDeadlineWaitUntil(() =>
+          transport.messages.some((message) => message.type === "result_ack" && message.resultDigest === resultDigest),
+        ),
+      ).toBeTrue();
+      expect(posts).toBe(0);
+    } finally {
+      performanceSpy.mockRestore();
+      if (manager !== undefined) await manager.stop().catch(() => {});
+      await runtime?.stopReviewRuntime?.().catch(() => {});
+      await running?.catch(() => {});
+      database.close();
+    }
+  });
+}
+
 /** #376: the display-only Overview phase of the card that belongs to this exact job. */
 function observeCardPhase(repositories: Repositories, jobId: string, at: string) {
   const card = repositories.dashboardStatus().cards.find((item) => item.jobId === jobId) as
@@ -2053,7 +2277,13 @@ test("#376 production SSH review is Preparing until authenticated start, In prog
         expect(repositories.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
         input.onExecutionAdmitted?.(5_000);
         observe("started");
-        return { kind: "analysis_completed", stdout, result, delivery };
+        return {
+          kind: "analysis_completed",
+          stdout,
+          result,
+          delivery,
+          postResultDeadlinePerfNow: performance.now() + 5_000,
+        };
       },
       acknowledge: async (accepted) => {
         expect(accepted).toEqual(delivery);

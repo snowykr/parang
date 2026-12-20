@@ -1,5 +1,5 @@
 import { expect, setSystemTime, test } from "bun:test";
-import { type ControlPlaneRuntime, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { type ControlPlaneRuntime, dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { renderFormalReview } from "../src/review/renderer.js";
@@ -419,6 +419,144 @@ test("#423-sibling a verified COMMENT saved before a sibling 503 keeps its OPEN 
   } finally {
     releaseReviewReads.resolve();
     commentRetained.resolve();
+    try {
+      await stop?.();
+    } finally {
+      setSystemTime();
+      database.close();
+    }
+  }
+});
+
+// #423-webhook: a review submitted before the same-head job ended with
+// pull_request_closed can arrive by webhook after the closure. Saving that
+// RESOLVED snapshot with the receive time must not retire the only terminal
+// candidate; a terminal-only discovery pass still has to record the merge.
+test("#423-webhook a delayed review webhook after pull_request_closed keeps the terminal candidate until terminal-only discovery records the merge", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+  const t1 = Date.parse("2026-12-20T10:00:10.000Z");
+  const t2 = Date.parse("2026-12-20T10:00:20.000Z");
+  const t3 = Date.parse("2026-12-20T10:00:30.000Z");
+  const reviewSubmittedAt = new Date(t1 - 5_000).toISOString();
+  let pullRequestState = "OPEN";
+  const gateway: GhGateway = {
+    verifyUser: async () => ({ id: "101", login: "reviewer" }),
+    listOpenPullRequests: async () => [],
+    getPullRequest: async () => ({ ...pullRequest, state: pullRequestState }),
+    getPullRequestChecks: async () => ciRollupChecks(null, []),
+    getPullRequestReviews: async () => [],
+    getPullRequestReviewRequests: async () => [],
+    getPullRequestCommitShas: async () => [headSha],
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+  };
+  const latestSnapshot = () =>
+    database.sqlite
+      .query(
+        "SELECT head_sha, status, review_state, stale_reason, submitted_at, observed_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(repository.id, pullRequest.number);
+  let stop: ReturnType<typeof startDaemonLifecycle> | undefined;
+  const scopes: Array<"all" | "terminal_candidates"> = [];
+  let discovered: readonly CompletedReviewObservation[] | undefined;
+  try {
+    setSystemTime(t0);
+    const configured = { ...repository, githubHost: "github.com", useWebhook: true };
+    const job = admitNativeJob(repositories, configured);
+    const claimToken = job.claimToken;
+    if (!claimToken) throw new Error("expected a claimed review job");
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(job.id);
+
+    setSystemTime(t1);
+    const detail = { phase: "controller", code: "pull_request_closed" };
+    repositories.cancelReviewJob(job.id, claimToken, "pull_request_closed", detail, {
+      kind: "stale_request",
+      code: "pull_request_closed",
+      detail,
+      retry: "none",
+      phase: "controller",
+    });
+    const candidate = {
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      inactiveCard: false,
+      finishedAt: new Date(t1).toISOString(),
+    };
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+
+    setSystemTime(t2);
+    await dispatchDaemonWebhook(repositories, control, {
+      deliveryId: "delayed-review-after-closure",
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
+        pull_request: { number: pullRequest.number, head: { sha: headSha } },
+        review: {
+          state: "APPROVED",
+          commit_id: headSha,
+          submitted_at: reviewSubmittedAt,
+          user: { login: "reviewer" },
+        },
+      },
+    });
+    expect(latestSnapshot()).toMatchObject({
+      head_sha: headSha,
+      status: "RESOLVED",
+      review_state: "APPROVED",
+      stale_reason: null,
+      submitted_at: reviewSubmittedAt,
+    });
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+
+    repositories.upsertRepository({ ...configured, enabled: false, useWebhook: true });
+    expect(repositories.getRepository(configured.id)).toMatchObject({ enabled: false, managed: true });
+    expect(repositories.listEnabledRepositories()).toEqual([]);
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+
+    setSystemTime(t3);
+    pullRequestState = "MERGED";
+    const runtime: ControlPlaneRuntime = {
+      refreshCi: async () => undefined,
+      reconciliationIntervalMs: 600_000,
+      discoverCompletedReviews: async (repo, scope, beginRead, retainEvidence) => {
+        scopes.push(scope ?? "all");
+        const result = await control.discoverCompletedReviews!(repo, scope, beginRead, retainEvidence);
+        discovered = result;
+        return result;
+      },
+    };
+    const lifecycle = startDaemonLifecycle(repositories, runtime);
+    stop = lifecycle;
+    await lifecycle.startupReady;
+
+    expect(scopes).toEqual(["terminal_candidates"]);
+    const recovered = discovered?.find((item) => item.pullRequestNumber === pullRequest.number);
+    if (!recovered) throw new Error("expected a merged terminal observation from terminal-only discovery");
+    expect(recovered).toMatchObject({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "merged",
+    });
+    expect(latestSnapshot()).toMatchObject({
+      head_sha: headSha,
+      status: "STALE",
+      stale_reason: "merged",
+      observed_at: new Date(t3).toISOString(),
+    });
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
+  } finally {
     try {
       await stop?.();
     } finally {

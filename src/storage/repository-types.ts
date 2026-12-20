@@ -1627,6 +1627,7 @@ export interface CompletedReviewSnapshot {
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;
   readonly submittedAt?: string;
+  /** Verified start of the pull request state GET for this observation; absent when only the snapshot write time is known. */
   readonly observedAt?: string;
 }
 export interface CompletedReviewObservation {
@@ -1646,6 +1647,7 @@ export interface CompletedReviewObservation {
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;
   readonly submittedAt?: string;
+  /** Verified start of the pull request state GET for this observation; absent when only the snapshot write time is known. */
   readonly observedAt?: string;
 }
 export interface DashboardReviewActivity {
