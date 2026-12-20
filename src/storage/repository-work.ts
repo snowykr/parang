@@ -1992,10 +1992,10 @@ export function queuedSourcePreparationWaits(
 }
 
 /**
- * The Overview card's wait reason for each queued job, for CLI rows. A current conflict on
- * the confirmed head is the card's own state and names no wait reason; otherwise settled
- * failed required CI on the confirmed current head comes first, then the source-preparation
- * bound. Three queries plus one compute projection for any number of jobs; never writes.
+ * The source-preparation wait reason for each queued job, for CLI rows. A current conflict on
+ * the confirmed head is the card's own state and names no wait reason; failed required CI is
+ * carried by its badge and gate, not as extra text. Two queries plus one compute projection
+ * for any number of jobs; never writes.
  */
 export function readQueuedJobWaitReasons(
   database: ParangDatabase,
@@ -2131,88 +2131,7 @@ export function readQueuedJobWaitReasons(
   );
   const unconflicted = subjects.filter((subject) => !conflicting.has(subject.id));
   if (unconflicted.length === 0) return reasons;
-  const failed = database.sqlite
-    .query<
-      {
-        id: string;
-        repository_id: string;
-        pull_request_number: number;
-        head_sha: string;
-        current_review_config_id: string | null;
-        current_policy_digest: string | null;
-        ci_head_sha: string;
-        status: CiStatus;
-        running: number;
-        ci_approval_waiting: number;
-        ci_evaluator_version: number | null;
-        rollup_state: CiRollupState;
-        ci_policy_result: CiPolicyResult | null;
-        ci_activity: CiActivity | null;
-        review_config_id: string | null;
-        policy_digest: string | null;
-        display_ci_observed_at: string | null;
-        display_ci_lifetime_ms: number | null;
-        confirmed_head_sha: string;
-        confirmed_at: string;
-        confirmation_id: string;
-        fence_nonce: string;
-      },
-      [string, string]
-    >(
-      `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
-        repositories.review_config_id AS current_review_config_id,
-        repositories.policy_digest AS current_policy_digest,
-        ci.head_sha AS ci_head_sha, ci.status, ci.running, ci.ci_approval_waiting,
-        ci.ci_evaluator_version, ci.rollup_state, ci.ci_policy_result, ci.ci_activity,
-        ci.review_config_id, ci.policy_digest, ci.display_ci_observed_at, ci.display_ci_lifetime_ms,
-        heads.head_sha AS confirmed_head_sha, heads.confirmed_at, heads.confirmation_id, heads.fence_nonce
-      FROM review_jobs AS jobs
-      JOIN repositories ON repositories.id = jobs.repository_id
-      JOIN ci_snapshots AS ci ON ci.rowid = (SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
-        WHERE latest.repository_id = jobs.repository_id AND latest.pull_request_number = jobs.pull_request_number)
-      JOIN dashboard_current_heads AS heads ON heads.repository_id = jobs.repository_id
-        AND heads.pull_request_number = jobs.pull_request_number AND heads.head_sha IS NOT NULL
-        AND heads.confirmed_at IS NOT NULL AND heads.fence_nonce IS NOT NULL
-        AND heads.committed_generation = heads.generation
-      WHERE jobs.id IN (SELECT value FROM json_each(?))
-        AND jobs.state = 'QUEUED' AND jobs.request_authority <> 'manual'
-        -- Mirror the card: a retry deferral keeps its own gate, and publication-owned
-        -- work keeps its publication authority, so neither is a CI wait reason.
-        AND repositories.managed = 1 AND (jobs.retry_not_before IS NULL OR jobs.retry_not_before <= ?)
-        AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned
-          WHERE owned.owner_job_id = jobs.id AND owned.owner_job_epoch IS jobs.evidence_epoch)
-        AND repositories.require_passed_ci = 1 AND ci.status = 'FAILED'
-        AND (ci.running = 0 OR (ci.ci_evaluator_version = 1 AND ci.rollup_state IN ('FAILURE','ERROR')))`,
-    )
-    .all(JSON.stringify(unconflicted.map((subject) => subject.id)), new Date(at).toISOString());
-  for (const row of failed) {
-    if (
-      !sameHead(row.confirmed_head_sha, row.head_sha) ||
-      !sameHead(row.ci_head_sha, row.head_sha) ||
-      !displayEvidenceFresh(row.confirmed_at, at, row.display_ci_lifetime_ms ?? undefined) ||
-      !ciDisplayEvidenceCurrent(row, at) ||
-      readDashboardHeadFence(database, row.repository_id, row.pull_request_number, row.confirmation_id) !==
-        row.fence_nonce
-    )
-      continue;
-    const hold = queuedCiHold({
-      status: row.status,
-      running: row.running === 1,
-      requirePassedCi: true,
-      policyCurrent:
-        row.current_review_config_id !== null &&
-        row.review_config_id === row.current_review_config_id &&
-        row.policy_digest === row.current_policy_digest,
-      ciApprovalWaiting: row.ci_approval_waiting === 1,
-      ...ciProofFromColumns(row),
-    });
-    if (hold === "FAILED") reasons.set(row.id, QUEUED_WAIT_REASONS.CI_FAILED);
-  }
-  for (const id of queuedSourcePreparationWaits(
-    database,
-    unconflicted.filter((subject) => !reasons.has(subject.id)),
-    new Date(at).toISOString(),
-  ))
+  for (const id of queuedSourcePreparationWaits(database, unconflicted, new Date(at).toISOString()))
     reasons.set(id, QUEUED_WAIT_REASONS.SOURCE_PREPARATION);
   return reasons;
 }
@@ -7991,7 +7910,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
       : new Set<string>();
     // Confirmed, fresh current-head CI evidence moves a held review to Inactive. Approval
-    // keeps only its badge; a settled required failure is the CI FAILED gate and its reason.
+    // keeps only its badge; a settled required failure is the CI FAILED gate and badge.
     const ciHeldCard = (card: DashboardCard): DashboardCard => {
       const key = keyOf(card.repositoryId, card.pullRequestNumber);
       const confirmedHead = confirmedHeadFor(card.repositoryId, card.pullRequestNumber);
@@ -8049,10 +7968,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       return {
         ...current,
         lane: "Inactive" as const,
-        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: QUEUED_WAIT_REASONS.CI_FAILED },
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: "CI failed." },
         tag: "CI FAILED",
-        copy: QUEUED_WAIT_REASONS.CI_FAILED,
-        waitReason: QUEUED_WAIT_REASONS.CI_FAILED,
+        copy: "CI failed.",
       };
     };
     return [...cards.values()]

@@ -953,7 +953,7 @@ test("PR status selects observed head independently of bounded historic pages wi
   }
 });
 
-test("#370 review show and status name a failed required CI wait with the card's copy", async () => {
+test("#370 review show and status omit waitReason for a failed required CI wait", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -976,7 +976,7 @@ test("#370 review show and status name a failed required CI wait with the card's
       { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
       createControlReviewReader(database),
     );
-    const waitReason = "Waiting for required CI to pass; the review starts when it does.";
+    const failedCopy = "CI failed.";
     const show = () => service.execute("review.show", { jobId: job.id }) as Promise<Record<string, unknown>>;
     const status = () =>
       service.execute("review.status", { url: "https://github.com/acme/ci-wait/pull/7" }) as Promise<{
@@ -1020,14 +1020,15 @@ test("#370 review show and status name a failed required CI wait with the card's
       expect(current.currentJob).toMatchObject({ id: job.id, state: "QUEUED" });
       expect(current.currentJob).not.toHaveProperty("waitReason");
     };
-    const expectReason = async () => {
+    const expectFailed = async () => {
       expect(card()).toMatchObject({
         kind: "QUEUED",
         lane: "Inactive",
         jobId: job.id,
-        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: waitReason },
-        copy: waitReason,
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: failedCopy },
+        copy: failedCopy,
       });
+      expect(card()).not.toHaveProperty("waitReason");
       const before = database.sqlite.query("SELECT total_changes() AS count").get();
       const shown = await show();
       expect(shown).toMatchObject({
@@ -1035,21 +1036,21 @@ test("#370 review show and status name a failed required CI wait with the card's
         state: "QUEUED",
         cancellable: true,
         cancellation: { kind: "queued" },
-        waitReason,
       });
-      expect(await status()).toMatchObject({
+      expect(shown).not.toHaveProperty("waitReason");
+      const current = await status();
+      expect(current).toMatchObject({
         disposition: "queued",
-        currentJob: { id: job.id, state: "QUEUED", cancellable: true, waitReason },
+        currentJob: { id: job.id, state: "QUEUED", cancellable: true },
       });
+      expect(current.currentJob).not.toHaveProperty("waitReason");
       expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
-      // The CLI row repeats the card's human description rather than a code of its own.
-      expect(shown.waitReason).toBe((card() as { copy?: string } | undefined)?.copy);
     };
 
     await expectNoReason();
     record("FAILED");
     confirm(headSha);
-    await expectReason();
+    await expectFailed();
     const reasons = async () => {
       const current = card();
       if (current?.kind !== "QUEUED") throw new Error("expected queued review");
@@ -1071,9 +1072,9 @@ test("#370 review show and status name a failed required CI wait with the card's
     const elapsed = await reasons();
     expect({ paused, elapsed }).toEqual({
       paused: [undefined, undefined, undefined],
-      elapsed: [waitReason, waitReason, waitReason],
+      elapsed: [undefined, undefined, undefined],
     });
-    await expectReason();
+    await expectFailed();
     expect(card()).not.toHaveProperty("retryNotBefore");
     database.sqlite.query("UPDATE review_jobs SET retry_not_before = NULL WHERE id = ?").run(job.id);
     // Checks that are still running are not a settled failure.
@@ -1086,11 +1087,11 @@ test("#370 review show and status name a failed required CI wait with the card's
     record("FAILED", false, false, { reviewConfigId: "1".repeat(64), policyDigest });
     await expectNoReason();
     record("FAILED");
-    await expectReason();
+    await expectFailed();
     record("PASSED");
     await expectNoReason();
     record("FAILED");
-    await expectReason();
+    await expectFailed();
     // A force-push confirmed by a newer read leaves the still-queued old job without a current reason.
     const newerHead = "e".repeat(40);
     const late = repositories.captureDashboardHeadRead(configured.id, 7);
