@@ -953,7 +953,7 @@ test("PR status selects observed head independently of bounded historic pages wi
   }
 });
 
-test("#370 review show and status name a failed required CI wait with the card's copy", async () => {
+test("#370 review show and status omit waitReason for a failed required CI wait", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -976,7 +976,7 @@ test("#370 review show and status name a failed required CI wait with the card's
       { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
       createControlReviewReader(database),
     );
-    const waitReason = "Waiting for required CI to pass; the review starts when it does.";
+    const failedCopy = "CI failed.";
     const show = () => service.execute("review.show", { jobId: job.id }) as Promise<Record<string, unknown>>;
     const status = () =>
       service.execute("review.status", { url: "https://github.com/acme/ci-wait/pull/7" }) as Promise<{
@@ -1020,14 +1020,15 @@ test("#370 review show and status name a failed required CI wait with the card's
       expect(current.currentJob).toMatchObject({ id: job.id, state: "QUEUED" });
       expect(current.currentJob).not.toHaveProperty("waitReason");
     };
-    const expectReason = async () => {
+    const expectFailed = async () => {
       expect(card()).toMatchObject({
         kind: "QUEUED",
         lane: "Inactive",
         jobId: job.id,
-        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: waitReason },
-        copy: waitReason,
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: failedCopy },
+        copy: failedCopy,
       });
+      expect(card()).not.toHaveProperty("waitReason");
       const before = database.sqlite.query("SELECT total_changes() AS count").get();
       const shown = await show();
       expect(shown).toMatchObject({
@@ -1035,21 +1036,21 @@ test("#370 review show and status name a failed required CI wait with the card's
         state: "QUEUED",
         cancellable: true,
         cancellation: { kind: "queued" },
-        waitReason,
       });
-      expect(await status()).toMatchObject({
+      expect(shown).not.toHaveProperty("waitReason");
+      const current = await status();
+      expect(current).toMatchObject({
         disposition: "queued",
-        currentJob: { id: job.id, state: "QUEUED", cancellable: true, waitReason },
+        currentJob: { id: job.id, state: "QUEUED", cancellable: true },
       });
+      expect(current.currentJob).not.toHaveProperty("waitReason");
       expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
-      // The CLI row repeats the card's human description rather than a code of its own.
-      expect(shown.waitReason).toBe((card() as { copy?: string } | undefined)?.copy);
     };
 
     await expectNoReason();
     record("FAILED");
     confirm(headSha);
-    await expectReason();
+    await expectFailed();
     const reasons = async () => {
       const current = card();
       if (current?.kind !== "QUEUED") throw new Error("expected queued review");
@@ -1071,9 +1072,9 @@ test("#370 review show and status name a failed required CI wait with the card's
     const elapsed = await reasons();
     expect({ paused, elapsed }).toEqual({
       paused: [undefined, undefined, undefined],
-      elapsed: [waitReason, waitReason, waitReason],
+      elapsed: [undefined, undefined, undefined],
     });
-    await expectReason();
+    await expectFailed();
     expect(card()).not.toHaveProperty("retryNotBefore");
     database.sqlite.query("UPDATE review_jobs SET retry_not_before = NULL WHERE id = ?").run(job.id);
     // Checks that are still running are not a settled failure.
@@ -1086,11 +1087,11 @@ test("#370 review show and status name a failed required CI wait with the card's
     record("FAILED", false, false, { reviewConfigId: "1".repeat(64), policyDigest });
     await expectNoReason();
     record("FAILED");
-    await expectReason();
+    await expectFailed();
     record("PASSED");
     await expectNoReason();
     record("FAILED");
-    await expectReason();
+    await expectFailed();
     // A force-push confirmed by a newer read leaves the still-queued old job without a current reason.
     const newerHead = "e".repeat(40);
     const late = repositories.captureDashboardHeadRead(configured.id, 7);
@@ -1108,6 +1109,108 @@ test("#370 review show and status name a failed required CI wait with the card's
     expect(await show()).toMatchObject({ id: job.id, state: "CANCELLED", completionCode: "head_changed" });
     expect(await show()).not.toHaveProperty("waitReason");
     expect(await status()).toMatchObject({ currentJob: null });
+  } finally {
+    database.close();
+  }
+});
+
+test("#440 a settled failed required CI CLI read skips environment projection and keeps the actual error", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository("ci-wait-projection", "acme", "ci-wait-projection"), requirePassedCi: true };
+    repositories.upsertRepository(configured);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
+    const job = enqueue(repositories, configured.id, 7);
+    markLocalReady(repositories);
+    repositories.recordCiSnapshot(configured.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const headRead = repositories.captureDashboardHeadRead(configured.id, 7);
+    expect(repositories.commitDashboardHeadRead(configured.id, 7, headRead, headSha)).toBe(true);
+    const actualError = "actual review failure detail";
+    database.sqlite.query("UPDATE review_jobs SET error = ? WHERE id = ?").run(actualError, job.id);
+    const failedRun = `failed-run-${job.id}`;
+    database.sqlite
+      .query(
+        `INSERT INTO review_runs (id, job_id, attempt, state, started_at, finished_at, error, evidence_epoch, request_epoch)
+        SELECT ?, id, 1, 'FAILED', requested_at, requested_at, ?, evidence_epoch, request_epoch FROM review_jobs WHERE id = ?`,
+      )
+      .run(failedRun, actualError, job.id);
+    database.sqlite
+      .query(
+        "INSERT INTO remote_attempt_first_failures (run_id, stage, reason, recorded_at) VALUES (?, 'inventory', 'source_response_timeout', ?)",
+      )
+      .run(failedRun, new Date().toISOString());
+    const forbidden = () => {
+      throw new Error("Review reads must not invoke controls or mutations");
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      createControlReviewReader(database),
+    );
+    const card = repositories
+      .dashboardStatus()
+      .cards.find((item) => item.repositoryId === configured.id && item.pullRequestNumber === 7);
+    expect(card).toMatchObject({
+      kind: "QUEUED",
+      lane: "Inactive",
+      jobId: job.id,
+      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: "CI failed." },
+      tag: "CI FAILED",
+      copy: "CI failed.",
+      error: actualError,
+      firstFailure: { stage: "inventory", reason: "source_response_timeout" },
+    });
+    expect(card).not.toHaveProperty("waitReason");
+
+    const listEligible = spyOn(ComputeEnvironmentStore.prototype, "listEligible");
+    const remotePreparations = spyOn(ComputeEnvironmentStore.prototype, "remotePreparations");
+    const queries = spyOn(database.sqlite, "query");
+    try {
+      const shown = (await service.execute("review.show", { jobId: job.id })) as Record<string, unknown>;
+      expect(shown).toMatchObject({ id: job.id, state: "QUEUED" });
+      expect(shown).not.toHaveProperty("waitReason");
+      const listed = (await service.execute("review.list", { repositoryId: configured.id })) as Record<
+        string,
+        unknown
+      >[];
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({ id: job.id, state: "QUEUED" });
+      expect(listed[0]).not.toHaveProperty("waitReason");
+      const current = (await service.execute("review.status", {
+        url: "https://github.com/acme/ci-wait-projection/pull/7",
+      })) as { disposition: string; currentJob: Record<string, unknown> | null };
+      expect(current).toMatchObject({
+        disposition: "queued",
+        currentJob: { id: job.id, state: "QUEUED" },
+      });
+      expect(current.currentJob).not.toHaveProperty("waitReason");
+
+      expect(listEligible).not.toHaveBeenCalled();
+      expect(remotePreparations).not.toHaveBeenCalled();
+      const projectionSql = queries.mock.calls
+        .map(([sql]) => sql)
+        .filter((sql) =>
+          /compute_environment_observations|compute_environment_reservations|compute_environment_host_key_candidates|compute_environment_probe_requests|remote_worktree_custody/.test(
+            sql,
+          ),
+        );
+      expect(projectionSql).toEqual([]);
+    } finally {
+      queries.mockRestore();
+      remotePreparations.mockRestore();
+      listEligible.mockRestore();
+    }
   } finally {
     database.close();
   }

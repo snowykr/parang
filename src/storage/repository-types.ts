@@ -1352,7 +1352,7 @@ export type DashboardQueuedGate =
       /** Settled current-policy required CI failed on the confirmed current head. */
       readonly kind: "CI_FAILED";
       readonly tag: "CI FAILED";
-      readonly copy: (typeof QUEUED_WAIT_REASONS)["CI_FAILED"];
+      readonly copy: "CI failed.";
       readonly retryNotBefore?: string;
       readonly ciActivity?: CiActivity;
     }
@@ -1402,11 +1402,10 @@ export interface DashboardQueuedCard extends DashboardCardBase, DashboardCiProof
 }
 
 /**
- * Human descriptions of why a queued review is not starting. The Overview card and the CLI's
- * `review show` / `review status` rows repeat the same text, so there is no separate code.
+ * Human description of a source-preparation wait shared by the Overview card and the CLI's
+ * `review show` / `review status` rows.
  */
 export const QUEUED_WAIT_REASONS = {
-  CI_FAILED: "Waiting for required CI to pass; the review starts when it does.",
   SOURCE_PREPARATION: "Waiting for repository source preparation.",
 } as const;
 export type QueuedWaitReasonCode = keyof typeof QUEUED_WAIT_REASONS;
@@ -1426,10 +1425,11 @@ export interface QueuedCiEvidence extends Partial<CiProofFields> {
   readonly ciApprovalWaiting: boolean;
 }
 /**
- * What holds a review on CI, shared by the Overview lanes and the CLI wait reason.
+ * What holds a review on CI for the Overview lanes.
  * A v1 FAILURE/ERROR rollup outranks unfinished activity; legacy rows keep their old order.
- * APPROVAL_WAITING outranks running checks; only a settled FAILED is a named wait reason;
- * CANCELLED keeps its existing Inactive placement without a reason. CI Off never holds.
+ * APPROVAL_WAITING outranks running checks; FAILED moves a held review to Inactive as the
+ * CI FAILED gate, and CANCELLED keeps its existing Inactive placement; neither names a wait
+ * reason. CI Off never holds.
  */
 export type QueuedCiHold = "APPROVAL_WAITING" | "FAILED" | "CANCELLED";
 export function queuedCiHold(evidence: QueuedCiEvidence): QueuedCiHold | undefined {

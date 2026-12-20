@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1804,6 +1804,7 @@ interface PreparationQueue {
     name: string,
     number: number,
   ) => Promise<{ readonly disposition: string; readonly currentJob: Record<string, unknown> | null }>;
+  readonly list: () => Promise<readonly Record<string, unknown>[]>;
 }
 /** Local is off and one SSH host with `lanes` lanes is ready; repositories do not require CI. */
 async function withPreparationQueue(lanes: number, use: (queue: PreparationQueue) => Promise<void>): Promise<void> {
@@ -1885,6 +1886,7 @@ async function withPreparationQueue(lanes: number, use: (queue: PreparationQueue
         service.execute("review.status", { url: `https://github.com/acme/${name}/pull/${number}` }) as ReturnType<
           PreparationQueue["status"]
         >,
+      list: () => service.execute("review.list", {}) as Promise<readonly Record<string, unknown>[]>,
     });
   } finally {
     database.close();
@@ -2363,6 +2365,142 @@ test("#359 a review waiting only on its repository's source preparations says so
     expect(await show(waiting.id)).not.toHaveProperty("waitReason");
     expect((await status("widget", 3)).currentJob).not.toHaveProperty("waitReason");
     expect(render()).toEqual([]);
+  });
+});
+
+test("#440 failed required CI mixed with an actual preparation wait keeps the preparation copy", async () => {
+  await withPreparationQueue(20, async ({ database, store, repositories, remote, show, status, list }) => {
+    const reviewConfigId = "c".repeat(64);
+    const policyDigest = "d".repeat(64);
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    const repositoryId = "acme/widget";
+    repositories.upsertRepository({
+      id: repositoryId,
+      provider: "github",
+      externalId: repositoryId,
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "github.com",
+      reviewConfigId,
+      policyDigest,
+      requirePassedCi: true,
+    });
+    const passingCiProof = {
+      ciEvaluatorVersion: 1 as const,
+      rollupState: "SUCCESS" as const,
+      ciPolicyResult: "SATISFIED" as const,
+    };
+    const enqueue = (number: number) => {
+      repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
+        repositoryId,
+        pullRequestNumber: number,
+        headSha,
+        source: "poll",
+      });
+      const description = createDescriptionObservationV1({ title: "Preparation", body: `widget #${number}` });
+      const digests = {
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      };
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId,
+        pullRequestNumber: number,
+        headSha,
+        baseSha,
+        ...digests,
+        projection: description.projection,
+      });
+      const job = repositories.recordCiAndEnqueue(
+        repositoryId,
+        number,
+        headSha,
+        "PASSED",
+        undefined,
+        { baseSha, reviewConfigId, policyDigest, ...digests },
+        false,
+        false,
+        0,
+        undefined,
+        { reviewConfigId, policyDigest, ...passingCiProof },
+      );
+      if (!job) throw new Error("Expected a queued review");
+      return job;
+    };
+    const jobs = [1, 2, 3, 4].map(enqueue);
+    const first = jobs[0]!;
+    const second = jobs[1]!;
+    const waiting = jobs[2]!;
+    const failed = jobs[3]!;
+    repositories.recordCiSnapshot(repositoryId, 4, headSha, "FAILED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const headRead = repositories.captureDashboardHeadRead(repositoryId, 4);
+    expect(repositories.commitDashboardHeadRead(repositoryId, 4, headRead, headSha)).toBe(true);
+    const actualError = "actual review failure detail";
+    database.sqlite.query("UPDATE review_jobs SET error = ? WHERE id = ?").run(actualError, failed.id);
+    const failedRun = `failed-run-${failed.id}`;
+    database.sqlite
+      .query(
+        `INSERT INTO review_runs (id, job_id, attempt, state, started_at, finished_at, error, evidence_epoch, request_epoch)
+        SELECT ?, id, 1, 'FAILED', requested_at, requested_at, ?, evidence_epoch, request_epoch FROM review_jobs WHERE id = ?`,
+      )
+      .run(failedRun, actualError, failed.id);
+    database.sqlite
+      .query(
+        "INSERT INTO remote_attempt_first_failures (run_id, stage, reason, recorded_at) VALUES (?, 'inventory', 'source_response_timeout', ?)",
+      )
+      .run(failedRun, new Date().toISOString());
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: first.id, environmentId: remote.id });
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: second.id, environmentId: remote.id });
+    expect(store.remotePreparations().hasRoom(remote.id, repositoryId)).toBeFalse();
+
+    const dashboard = repositories.dashboardStatus();
+    const cardOf = (jobId: string) => dashboard.cards.find((card) => card.jobId === jobId);
+    expect(cardOf(failed.id)).toMatchObject({
+      kind: "QUEUED",
+      lane: "Inactive",
+      jobId: failed.id,
+      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: "CI failed." },
+      tag: "CI FAILED",
+      copy: "CI failed.",
+      error: actualError,
+      firstFailure: { stage: "inventory", reason: "source_response_timeout" },
+    });
+    expect(cardOf(failed.id)).not.toHaveProperty("waitReason");
+    expect(cardOf(waiting.id)).toMatchObject({
+      kind: "QUEUED",
+      lane: "Queued",
+      jobId: waiting.id,
+      gate: { kind: "NONE", tag: "QUEUED" },
+      waitReason: PREPARATION_WAIT,
+    });
+    expect(await show(waiting.id)).toMatchObject({ id: waiting.id, state: "QUEUED", waitReason: PREPARATION_WAIT });
+    expect(await show(failed.id)).toMatchObject({ id: failed.id, state: "QUEUED" });
+    expect(await show(failed.id)).not.toHaveProperty("waitReason");
+    expect((await status("widget", 3)).currentJob).toMatchObject({ id: waiting.id, waitReason: PREPARATION_WAIT });
+    expect((await status("widget", 4)).currentJob).not.toHaveProperty("waitReason");
+
+    const listEligible = spyOn(ComputeEnvironmentStore.prototype, "listEligible");
+    const remotePreparations = spyOn(ComputeEnvironmentStore.prototype, "remotePreparations");
+    try {
+      const listed = await list();
+      const byId = new Map(listed.map((job) => [String(job.id), job]));
+      expect(byId.get(failed.id)).toMatchObject({ id: failed.id, state: "QUEUED" });
+      expect(byId.get(failed.id)).not.toHaveProperty("waitReason");
+      expect(byId.get(waiting.id)).toMatchObject({ id: waiting.id, state: "QUEUED", waitReason: PREPARATION_WAIT });
+      // The real preparation wait still needs environment projection; the failed row must not suppress it.
+      expect(listEligible).toHaveBeenCalled();
+      expect(remotePreparations).toHaveBeenCalled();
+    } finally {
+      remotePreparations.mockRestore();
+      listEligible.mockRestore();
+    }
   });
 });
 
