@@ -7101,6 +7101,386 @@ test("unaccepted completion remains for a live claim and retires only memory aft
   ).toBeFalse();
 });
 
+async function realControllerAttempt(
+  logAttemptEvent?: (event: string, fields: Readonly<Record<string, unknown>>) => void,
+) {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false);
+  database.sqlite.exec(`UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL,
+      configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native')`);
+  let digest = "";
+  const f = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      livenessTimeoutMs: 45_000,
+      ...(logAttemptEvent === undefined ? {} : { logAttemptEvent }),
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((attempt) => ({ ...attempt, state: "running", resultDigest: null })),
+        });
+      if (message.type === "direct_prepare")
+        transport.emit({
+          version: 1,
+          type: "direct_ready",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+        });
+      if (message.type === "direct_start") {
+        digest = message.descriptorDigest;
+        transport.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+        });
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+  const abort = new AbortController();
+  const completion = f.manager.execute(computeInput(await evidence(), abort.signal));
+  void completion.catch(() => {});
+  await until(() => digest !== "");
+  await until(() => repositories.computeEnvironments.listReservations()[0]?.state === "RUNNING");
+  return { ...f, database, repositories, digest: () => digest, completion, abort };
+}
+
+async function reconcileControllerNow(f: Awaited<ReturnType<typeof realControllerAttempt>>) {
+  const { sessions } = f.manager as unknown as {
+    sessions: Map<string, { lastReconcile: number; connecting: boolean }>;
+  };
+  const before = f.transports[0]!.messages.filter((message) => message.type === "reconcile").length;
+  for (const session of sessions.values()) session.lastReconcile = -Infinity;
+  await f.manager.poll();
+  await until(() => f.transports[0]!.messages.filter((message) => message.type === "reconcile").length > before);
+  await until(() => [...sessions.values()].every((session) => !session.connecting));
+}
+
+test("#422 completed remote delivery with a live claim survives a controller abort without controller_context_lost", async () => {
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  const f = await realControllerAttempt((event, fields) => events.push({ event, fields }));
+  try {
+    const transport = f.transports[0]!;
+    const digest = f.digest();
+    const resultMessage: Extract<ReviewAgentMessage, { type: "result" }> = {
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      result,
+      resultDigest: reviewAgentResultDigest(result),
+    };
+    transport.emit(resultMessage);
+    expect((await f.completion).kind).toBe("analysis_completed");
+    expect(retainedAttemptCount(f.manager)).toBe(1);
+    const reservation = { ...f.repositories.computeEnvironments.listReservations()[0]! };
+    const job = () =>
+      f.database.sqlite
+        .query<{ state: string; completion_code: string | null; error: string | null; claim_token: string | null }, []>(
+          "SELECT state,completion_code,error,claim_token FROM review_jobs WHERE id='job'",
+        )
+        .get();
+
+    // Duplicate and mismatched deliveries after settlement are ignored.
+    transport.emit(resultMessage);
+    const altered = { ...result, diagnostic: "mismatched completed payload" };
+    transport.emit({ ...resultMessage, result: altered, resultDigest: reviewAgentResultDigest(altered) });
+    await Bun.sleep(5);
+    expect(f.repositories.readAcceptedComputeResult("attempt")).toBeNull();
+    expect(f.repositories.readNegativeComputeResult("attempt")).toBeNull();
+    expect(retainedAttemptCount(f.manager)).toBe(1);
+    expect(f.repositories.computeEnvironments.listReservations()[0]).toEqual(reservation);
+
+    // The controller's post-result abort cannot turn a live completed delivery into context loss.
+    f.abort.abort();
+    await f.manager.poll();
+    expect(f.repositories.hasLiveReviewClaim("job", "attempt")).toBeTrue();
+    expect(job()).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "attempt" });
+    expect(f.repositories.computeEnvironments.listReservations()[0]).toEqual(reservation);
+    expect(retainedAttemptCount(f.manager)).toBe(1);
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+    expect(transport.messages.some((message) => message.type === "cancel")).toBeFalse();
+
+    // A post-result heartbeat cannot renew or cancel the retained delivery.
+    transport.emit({
+      version: 1,
+      type: "heartbeat",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      supervisorSequence: 1,
+      authorizationRemainingMs: 1_000,
+    });
+    await Bun.sleep(10);
+    expect(f.heartbeats).toEqual([]);
+    expect(transport.messages.some((message) => message.type === "authorize")).toBeFalse();
+    expect(transport.messages.some((message) => message.type === "cancel")).toBeFalse();
+    expect(job()).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "attempt" });
+    expect(f.repositories.computeEnvironments.listReservations()[0]).toEqual(reservation);
+    expect(retainedAttemptCount(f.manager)).toBe(1);
+
+    // Running reconciliation after the post-result abort preserves the completed delivery.
+    await reconcileControllerNow(f);
+    expect(job()).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "attempt" });
+    expect(f.repositories.computeEnvironments.listReservations()[0]).toEqual(reservation);
+    expect(retainedAttemptCount(f.manager)).toBe(1);
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+    expect(transport.messages.some((message) => message.type === "cancel")).toBeFalse();
+
+    // Losing the claim retires only local memory, never a successor claim or remote occupancy.
+    const successorLease = new Date(Date.now() + 60_000).toISOString();
+    f.database.sqlite
+      .query("UPDATE review_jobs SET claim_token='successor', heartbeat_at=?, lease_expires_at=? WHERE id='job'")
+      .run(new Date().toISOString(), successorLease);
+    await f.manager.poll();
+    expect(retainedAttemptCount(f.manager)).toBe(0);
+    expect(
+      events.filter(({ event }) => event === "compute_attempt_retired").map(({ fields }) => fields.reason),
+    ).toContain("completed_delivery_claim_lost");
+    expect(job()).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "successor" });
+    expect(f.repositories.computeEnvironments.listReservations()[0]).toEqual(reservation);
+    expect(transport.messages.some((message) => message.type === "cancel")).toBeFalse();
+    expect(f.repositories.readAcceptedComputeResult("attempt")).toBeNull();
+    expect(f.repositories.readNegativeComputeResult("attempt")).toBeNull();
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+  } finally {
+    await f.manager.stop();
+    f.database.close();
+  }
+});
+
+test("#422 accepted receipt retires completed delivery and heartbeat cancels only the old attempt", async () => {
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  const f = await realControllerAttempt((event, fields) => events.push({ event, fields }));
+  try {
+    const transport = f.transports[0]!;
+    const digest = f.digest();
+    const resultDigest = reviewAgentResultDigest(result);
+    transport.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      result,
+      resultDigest,
+    });
+    const outcome = await f.completion;
+    if (outcome.kind !== "analysis_completed") throw new Error("Expected completed analysis");
+    expect(retainedAttemptCount(f.manager)).toBe(1);
+    f.database.sqlite
+      .query(
+        "UPDATE compute_environment_reservations SET state='RESULT_ACCEPTED', accepted_at=?, result_digest=?, seal_identity_digest=? WHERE claim_token='attempt'",
+      )
+      .run(new Date().toISOString(), resultDigest, "f".repeat(64));
+    await f.manager.acknowledge(outcome.delivery);
+    expect(retainedAttemptCount(f.manager)).toBe(0);
+    expect(f.repositories.readAcceptedComputeResult("attempt")?.resultDigest).toBe(resultDigest);
+    expect(transport.messages.some((message) => message.type === "result_ack")).toBeTrue();
+    expect(transport.messages.some((message) => message.type === "cancel")).toBeFalse();
+
+    // Once the accepted receipt retires the task, a late heartbeat cancels the
+    // old attempt without turning the accepted result into context loss.
+    transport.emit({
+      version: 1,
+      type: "heartbeat",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      supervisorSequence: 1,
+      authorizationRemainingMs: 1_000,
+    });
+    await until(() => transport.messages.some((message) => message.type === "cancel"));
+    expect(transport.messages.filter((message) => message.type === "cancel")).toEqual([
+      { version: 1, type: "cancel", attemptId: "attempt", descriptorDigest: digest, reason: "claim_revoked" },
+    ]);
+    expect(f.heartbeats).toEqual([]);
+    expect(transport.messages.some((message) => message.type === "authorize")).toBeFalse();
+    expect(
+      f.database.sqlite.query("SELECT state,completion_code,error,claim_token FROM review_jobs WHERE id='job'").get(),
+    ).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "attempt" });
+    expect(f.repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
+    expect(f.repositories.readAcceptedComputeResult("attempt")?.resultDigest).toBe(resultDigest);
+    expect(retainedAttemptCount(f.manager)).toBe(0);
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+  } finally {
+    await f.manager.stop();
+    f.database.close();
+  }
+});
+
+test("#422 accepted receipt leaves a successor claim protected from heartbeat and reconcile", async () => {
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  const f = await realControllerAttempt((event, fields) => events.push({ event, fields }));
+  try {
+    const transport = f.transports[0]!;
+    const digest = f.digest();
+    const resultDigest = reviewAgentResultDigest(result);
+    transport.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      result,
+      resultDigest,
+    });
+    const outcome = await f.completion;
+    if (outcome.kind !== "analysis_completed") throw new Error("Expected completed analysis");
+    f.database.sqlite
+      .query(
+        "UPDATE compute_environment_reservations SET state='RESULT_ACCEPTED', accepted_at=?, result_digest=?, seal_identity_digest=? WHERE claim_token='attempt'",
+      )
+      .run(new Date().toISOString(), resultDigest, "f".repeat(64));
+    await f.manager.acknowledge(outcome.delivery);
+    expect(retainedAttemptCount(f.manager)).toBe(0);
+
+    const successorLease = new Date(Date.now() + 60_000).toISOString();
+    f.database.sqlite
+      .query("UPDATE review_jobs SET claim_token='successor', heartbeat_at=?, lease_expires_at=? WHERE id='job'")
+      .run(new Date().toISOString(), successorLease);
+    const job = () =>
+      f.database.sqlite.query("SELECT state,completion_code,error,claim_token FROM review_jobs WHERE id='job'").get();
+    expect(f.repositories.hasLiveReviewClaim("job", "attempt")).toBeFalse();
+    expect(f.repositories.hasLiveReviewClaim("job", "successor")).toBeTrue();
+
+    transport.emit({
+      version: 1,
+      type: "heartbeat",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      supervisorSequence: 1,
+      authorizationRemainingMs: 1_000,
+    });
+    await until(() => transport.messages.some((message) => message.type === "cancel"));
+    expect(transport.messages.filter((message) => message.type === "cancel")).toEqual([
+      { version: 1, type: "cancel", attemptId: "attempt", descriptorDigest: digest, reason: "claim_revoked" },
+    ]);
+    expect(f.heartbeats).toEqual([]);
+    expect(transport.messages.some((message) => message.type === "authorize")).toBeFalse();
+    expect(job()).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "successor" });
+    expect(f.repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
+    expect(f.repositories.readAcceptedComputeResult("attempt")?.resultDigest).toBe(resultDigest);
+    expect(retainedAttemptCount(f.manager)).toBe(0);
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+
+    await reconcileControllerNow(f);
+    expect(job()).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "successor" });
+    expect(f.repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
+    expect(f.repositories.readAcceptedComputeResult("attempt")?.resultDigest).toBe(resultDigest);
+    expect(retainedAttemptCount(f.manager)).toBe(0);
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+    expect(
+      transport.messages.some(
+        (message) =>
+          message.type === "cancel" && (message.attemptId !== "attempt" || message.reason !== "claim_revoked"),
+      ),
+    ).toBeFalse();
+    expect(
+      transport.messages.some((message) => message.type === "cancel" && message.attemptId === "successor"),
+    ).toBeFalse();
+  } finally {
+    await f.manager.stop();
+    f.database.close();
+  }
+});
+
+test("#422 restart still revokes an unrestored reservation with a live claim, descriptor and no receipt", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database);
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  const f = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      livenessTimeoutMs: 45_000,
+      logAttemptEvent: (event, fields) => events.push({ event, fields }),
+      connect: async () => {
+        throw new Error("Offline");
+      },
+    },
+  });
+  try {
+    expect(repositories.hasLiveReviewClaim("job", "attempt")).toBeTrue();
+    expect(repositories.readAcceptedComputeResult("attempt")).toBeNull();
+    expect(repositories.readNegativeComputeResult("attempt")).toBeNull();
+    await f.manager.poll();
+    expect(repositories.hasLiveReviewClaim("job", "attempt")).toBeFalse();
+    expect(
+      database.sqlite.query("SELECT state,completion_code,error,claim_token FROM review_jobs WHERE id='job'").get(),
+    ).toEqual({
+      state: "CANCELLED",
+      completion_code: "controller_context_lost",
+      error: "controller_context_lost",
+      claim_token: null,
+    });
+    expect(database.sqlite.query("SELECT state,outcome_code,error FROM review_runs WHERE id='attempt'").get()).toEqual({
+      state: "CANCELLED",
+      outcome_code: "controller_context_lost",
+      error: "controller_context_lost",
+    });
+    expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeTrue();
+  } finally {
+    await f.manager.stop();
+    database.close();
+  }
+});
+
+test("#422 pre-result abort still follows attempt_signal_aborted and rejects post-abort start and heartbeat", async () => {
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  const f = await realControllerAttempt((event, fields) => events.push({ event, fields }));
+  try {
+    const transport = f.transports[0]!;
+    f.abort.abort();
+    await expect(f.completion).rejects.toThrow("claim cancelled");
+    expect(
+      events.filter(({ event }) => event === "compute_attempt_retired").map(({ fields }) => fields.reason),
+    ).toEqual(["attempt_signal_aborted"]);
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+    const job = () =>
+      f.database.sqlite.query("SELECT state,completion_code,error,claim_token FROM review_jobs WHERE id='job'").get();
+    expect(job()).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "attempt" });
+    expect(f.repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
+
+    const digest = f.digest();
+    transport.emit({
+      version: 1,
+      type: "start_ack",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      state: "running",
+      executionClock: { startedAtMs: Date.now(), durationMs: 60_000, deadlineMs: Date.now() + 60_000 },
+    });
+    transport.emit({
+      version: 1,
+      type: "heartbeat",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      supervisorSequence: 1,
+      authorizationRemainingMs: 1_000,
+    });
+    await Bun.sleep(10);
+    expect(f.heartbeats).toEqual([]);
+    expect(transport.messages.some((message) => message.type === "authorize")).toBeFalse();
+    expect(job()).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "attempt" });
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+    await f.manager.poll();
+    expect(job()).toEqual({ state: "RUNNING", completion_code: null, error: null, claim_token: "attempt" });
+  } finally {
+    await f.manager.stop();
+    f.database.close();
+  }
+});
+
 test("direct controller binds source identity and starts exactly once after exact readiness", async () => {
   const admitted: number[] = [];
   const f = fixture({

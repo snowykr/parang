@@ -1721,7 +1721,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           this.adoptExecutionClock(session, completed, remote.executionClock, "drained");
         }
         if (remote.resultDigest !== null) {
-          if (!completed?.executionExpired && !receipt && !this.validationTask(reservation))
+          if (
+            !completed?.executionExpired &&
+            !receipt &&
+            !this.validationTask(reservation) &&
+            !this.completedDeliveryTask(reservation)
+          )
             await this.cancelUnrestored(reservation);
           this.retireOrphanResult(session, reservation, {
             attemptId: remote.attemptId,
@@ -1749,8 +1754,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       // A snapshot can predate a live drained ACK. Never resurrect occupancy.
       if (reservation.state === "RELEASED") continue;
       const task = this.validationTask(reservation);
+      const retained = this.completedDeliveryTask(reservation);
       const live = this.options.hasLiveClaim(reservation.jobId, reservation.claimToken);
-      if (reservation.state === "CANCELLING" || !live || (!receipt && !task)) {
+      if (reservation.state === "CANCELLING" || !live || (!receipt && !task && !retained)) {
         if (remote.state === "unknown") {
           await this.cancelUnrestored(reservation, false);
           // Absence is not evidence. Only the original authenticated owner may
@@ -1783,7 +1789,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       } else if (remote.state === "running") {
         if (task && !this.validExecutionClock(task, remote.executionClock)) {
           reconciled = false;
-          if (!task.executionExpired) await this.cancelUnrestored(reservation);
+          if (!task.executionExpired && !this.completedDeliveryTask(reservation))
+            await this.cancelUnrestored(reservation);
           continue;
         }
         if (
@@ -1804,7 +1811,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           const extension = this.reconcileExecutionExtension(session, task, remote.extensionGrant);
           if (extension === "cancel") {
             reconciled = false;
-            await this.cancelUnrestored(reservation);
+            if (!this.completedDeliveryTask(reservation)) await this.cancelUnrestored(reservation);
             continue;
           }
           if (!extension) {
@@ -2294,6 +2301,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         return;
       }
       if (!task) {
+        // A settled completed delivery stays valid without active execution
+        // authority; never cancel it for an abort that arrived after the result.
+        if (this.completedDeliveryTask(reservation)) return;
         void this.cancelUnrestored(reservation).catch(() => {});
         return;
       }
@@ -2474,6 +2484,35 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     )
       return task;
   }
+  /**
+   * Retained completed-delivery validation is separate from active execution
+   * authorization. A post-result abort can revoke start/heartbeat/status
+   * authority, but it must not discard an exact delivered result while the
+   * claim is live and no accepted or negative receipt exists.
+   */
+  private completedDeliveryTask(reservation: ComputeReservation): Attempt | undefined {
+    const task = this.attempts.get(reservation.claimToken);
+    const completed = task?.completedDelivery;
+    if (
+      !task?.settled ||
+      completed === undefined ||
+      task.input.jobId !== reservation.jobId ||
+      task.input.attemptId !== reservation.claimToken ||
+      task.input.environmentId !== reservation.environmentId ||
+      task.input.agentIncarnation !== reservation.agentIncarnation ||
+      task.digest !== reservation.descriptorDigest ||
+      completed.attemptId !== reservation.claimToken ||
+      completed.environmentId !== reservation.environmentId ||
+      completed.agentIncarnation !== reservation.agentIncarnation ||
+      completed.descriptorDigest !== reservation.descriptorDigest ||
+      !/^[a-f0-9]{64}$/.test(completed.resultDigest) ||
+      !this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) ||
+      this.options.readAcceptedResult(reservation.claimToken) !== null ||
+      this.options.readNegativeResult(reservation.claimToken) !== null
+    )
+      return undefined;
+    return task;
+  }
   private hasLostValidationContext(reservation: ComputeReservation): boolean {
     return (
       reservation.environmentId !== "local" &&
@@ -2481,6 +2520,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       !this.locallyCancelling.has(reservation.claimToken) &&
       !this.awaitingDrainInventory.has(reservation.claimToken) &&
       !this.validationTask(reservation) &&
+      !this.completedDeliveryTask(reservation) &&
       this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
       !this.options.readAcceptedResult(reservation.claimToken) &&
       !this.options.readNegativeResult(reservation.claimToken)

@@ -3487,6 +3487,7 @@ async function createProductionRoleRuntime(
         };
         const executionTimeoutMs = options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        let postResultTimer: ReturnType<typeof setTimeout> | undefined;
         let remotePreparationTimer: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
         const timeout = Promise.withResolvers<{ readonly kind: "timeout" }>();
@@ -3494,7 +3495,7 @@ async function createProductionRoleRuntime(
         let executionEndsAt: number | undefined;
         let remoteAdmissionDeadlineAt: number | undefined;
         let remoteExecutionClockRestored = false;
-        const expireExecution = (progressReason?: string): void => {
+        const expireDeadline = (progressReason?: string): void => {
           if (timedOut) return;
           timedOut = true;
           if (progressReason !== undefined && timeoutProgressReason === undefined)
@@ -3502,6 +3503,14 @@ async function createProductionRoleRuntime(
           diagnosticOutcome = "timeout";
           timeout.resolve({ kind: "timeout" });
           reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError"));
+        };
+        const expireExecution = (progressReason?: string): void => {
+          clearTimeout(timeoutTimer);
+          expireDeadline(progressReason);
+        };
+        const expirePostResult = (): void => {
+          clearTimeout(postResultTimer);
+          expireDeadline();
         };
         const startExecutionClock = (remainingMs: number): void => {
           if (executionClockStarted) return;
@@ -3555,7 +3564,13 @@ async function createProductionRoleRuntime(
           } catch {
             // The admission deadline remains the conservative bound.
           }
-          runExecutionClock(deadlineAt - performance.now());
+          // The remote execution has settled. Replace its execution timer with
+          // an explicit bounded post-result deadline; expiry still defers as
+          // review_session_stale through the normal deadline path.
+          clearTimeout(timeoutTimer);
+          const remainingMs = deadlineAt - performance.now();
+          if (remainingMs <= 0) expirePostResult();
+          else postResultTimer = setTimeout(expirePostResult, remainingMs);
         };
         const authorizeLocalExtension = async (input: {
           readonly signal: AbortSignal;
@@ -4601,6 +4616,9 @@ async function createProductionRoleRuntime(
                 detail,
                 "defer",
                 "controller",
+                // The post-result deadline keeps the same bounded defer as
+                // other deadline overruns, even after publication preflight.
+                new Date(Date.now() + 60_000).toISOString(),
               ),
             };
           if (outcome.kind === "deferred") {
@@ -4662,6 +4680,7 @@ async function createProductionRoleRuntime(
           localExecutionBudget?.cancel();
           localProgressCheck = undefined;
           clearTimeout(timeoutTimer);
+          clearTimeout(postResultTimer);
           clearTimeout(remotePreparationTimer);
           pollingAborter.abort();
           jobSignal?.removeEventListener("abort", abortReview);

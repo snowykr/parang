@@ -30,6 +30,10 @@ import {
 } from "../src/review/analysis.js";
 import { renderFormalReview } from "../src/review/renderer.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "../src/runtime/bun-untrusted-cwd.js";
+import { COMPUTE_REQUIRED_CAPABILITIES, COMPUTE_SDK_VERSION } from "../src/runtime/compute-agent-channel.js";
+import { ComputeSessionManager } from "../src/runtime/compute-session-manager.js";
+import type { ComputeSshSession } from "../src/runtime/compute-ssh.js";
+import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
 import {
   controllerWorktreeMarker,
   controllerWorktreeMarkerName,
@@ -62,6 +66,9 @@ import {
   verifyRemoteCheckoutPolicyBlock,
 } from "../src/runtime/remote-review-compute.js";
 import {
+  encodeReviewAgentFrame,
+  ReviewAgentFrameDecoder,
+  type ReviewAgentMessage,
   type ReviewAgentResult,
   type ReviewProgressStatus,
   reviewAgentResultDigest,
@@ -281,6 +288,146 @@ function readyRemoteReviewEnvironment(repositories: Repositories) {
     }),
   ).toBeTrue();
   return remote;
+}
+
+class ProductionComputeTransport implements ComputeSshSession {
+  readonly stdout: ReadableStream<Uint8Array>;
+  private controller!: ReadableStreamDefaultController<Uint8Array>;
+  readonly exited: Promise<{ readonly exitCode: number; readonly stderr: string }>;
+  private exit!: (value: { readonly exitCode: number; readonly stderr: string }) => void;
+  private readonly decoder = new ReviewAgentFrameDecoder();
+  readonly messages: ReviewAgentMessage[] = [];
+  readonly clocks = new Map<string, { startedAtMs: number; durationMs: number; deadlineMs: number }>();
+  onDirectStart?: (message: Extract<ReviewAgentMessage, { type: "direct_start" }>) => void;
+  ended = false;
+  constructor() {
+    this.stdout = new ReadableStream({
+      start: (controller) => {
+        this.controller = controller;
+      },
+    });
+    this.exited = new Promise((resolve) => {
+      this.exit = resolve;
+    });
+  }
+  emit(message: ReviewAgentMessage) {
+    if (!this.ended) this.controller.enqueue(encodeReviewAgentFrame(message));
+  }
+  async write(bytes: Uint8Array) {
+    if (this.ended) throw new Error("Disconnected production compute fixture");
+    for (const message of this.decoder.push(bytes)) {
+      this.messages.push(message);
+      if (message.type === "reconcile") {
+        this.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((attempt) => ({
+            ...attempt,
+            state: "running" as const,
+            resultDigest: null,
+            ...(this.clocks.has(attempt.attemptId) ? { executionClock: this.clocks.get(attempt.attemptId)! } : {}),
+          })),
+        });
+      } else if (message.type === "direct_prepare") {
+        this.emit({
+          version: 1,
+          type: "direct_ready",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+        });
+      } else if (message.type === "direct_start") {
+        const startedAtMs = Date.now();
+        const durationMs = message.descriptor.limits.timeoutMs;
+        const executionClock = { startedAtMs, durationMs, deadlineMs: startedAtMs + durationMs };
+        this.clocks.set(message.descriptor.attemptId, executionClock);
+        this.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+          executionClock,
+        });
+        this.onDirectStart?.(message);
+      }
+    }
+  }
+  async close() {
+    if (this.ended) return;
+    this.ended = true;
+    this.controller.close();
+    this.exit({ exitCode: 255, stderr: "production compute fixture disconnected" });
+  }
+}
+
+function productionRemoteReviewManager(
+  repositories: Repositories,
+  environmentId: string,
+  transport: ProductionComputeTransport,
+  logAttemptEvent?: (event: string, fields: Readonly<Record<string, unknown>>) => void,
+) {
+  const hello: Extract<ReviewAgentMessage, { type: "hello" }> = {
+    version: 1,
+    type: "hello",
+    environmentId,
+    agentId: "production-agent",
+    agentIncarnation: "healthy-remote-incarnation",
+    runtimeVersion: "production-test-runtime",
+    sdkVersion: COMPUTE_SDK_VERSION,
+    policyDigest: gjcReviewPolicyDigest(),
+    presets: ["review-luna"],
+    capabilities: [...COMPUTE_REQUIRED_CAPABILITIES],
+  };
+  const landing: ComputeLanding = {
+    kind: "linux",
+    facts: { os: "linux", architecture: "x86_64", libc: "glibc", kernelRelease: "6.1" },
+  };
+  let connected = false;
+  return new ComputeSessionManager({
+    store: repositories.computeEnvironments,
+    policyDigest: gjcReviewPolicyDigest(),
+    readPreset: async () => "review-luna",
+    runtimeVersion: "production-test-runtime",
+    sdkVersion: COMPUTE_SDK_VERSION,
+    hasLiveClaim: (jobId, token) => repositories.hasLiveReviewClaim(jobId, token),
+    hasCurrentClaim: (jobId, token) => repositories.hasCurrentReviewClaim(jobId, token),
+    heartbeat: (jobId, token, evidence) => repositories.heartbeatRemoteReviewJob(jobId, token, evidence),
+    readAcceptedResult: (token) => repositories.readAcceptedComputeResult(token),
+    readNegativeResult: (token) => repositories.readNegativeComputeResult(token),
+    recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
+    cancelUnrestoredAttempt: (jobId, token) => repositories.cancelUnrestoredComputeAttempt(jobId, token),
+    convergeRemoteReviewDrain: (proof, phase) => repositories.convergeRemoteReviewDrain(proof, phase),
+    readOrphanResult: (token) => repositories.readOrphanComputeResult(token),
+    recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
+    startExecutionClock: (input) => repositories.startReviewExecutionClock(input),
+    recordExecutionExtension: (input) => repositories.recordReviewExtensionGrant(input),
+    readExecutionExtension: (jobId, token) => repositories.getReviewExtensionGrant(jobId, token),
+    readExecutionDecision: (jobId, token) => repositories.getReviewExtensionDecision(jobId, token),
+    recordExecutionExtensionRejection: (input) => repositories.recordReviewExtensionRejection(input),
+    livenessTimeoutMs: 30_000,
+    responseTimeoutMs: 2_000,
+    reconnectBaseMs: 1,
+    reconnectMaxMs: 2,
+    random: () => 0.5,
+    resolveEndpoint: async (endpoint) => endpoint,
+    probeLanding: async () => ({ landing, unavailableDistributions: [] }),
+    discoverEntrypoint: async () => "/opt/parang/bin/parang",
+    connect: async () => {
+      if (connected || transport.ended) throw new Error("Production compute fixture is offline");
+      connected = true;
+      queueMicrotask(() => transport.emit({ clockSampleMs: Date.now(), ...hello }));
+      return transport;
+    },
+    ...(logAttemptEvent === undefined ? {} : { logAttemptEvent }),
+  });
+}
+
+async function productionWaitFor(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!condition()) {
+    if (performance.now() >= deadline) throw new Error("Production fixture condition timed out");
+    await Bun.sleep(5);
+  }
 }
 
 test.each([
@@ -1107,6 +1254,304 @@ test.each([
       expect(posts).toBe(1);
     }
   } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "evidence_ready",
+  "pending_evidence",
+] as const)("#422 post-result deadline during %s verification defers review_session_stale without controller_context_lost", async (evidencePath) => {
+  const database = new ParangDatabase(":memory:");
+  const transport = new ProductionComputeTransport();
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  const evidenceGate = Promise.withResolvers<void>();
+  const verificationGate = Promise.withResolvers<void>();
+  let resultDelivered = false;
+  let postResultPullRequestReads = 0;
+  let posts = 0;
+  let manager: ComputeSessionManager | undefined;
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const remote = readyRemoteReviewEnvironment(repositories);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const graph = { headSha, baseSha, mergeBaseSha: baseSha };
+    const stdout = analysisOutput();
+    const result: ReviewAgentResult = {
+      category: "analysis_completed",
+      analysis: stdout,
+      diagnostic: "remote execution drained",
+      sourceDigest: sha256Hex(canonicalizeJson(graph)),
+      synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(stdout, headSha, baseSha)),
+    };
+    const resultDigest = reviewAgentResultDigest(result);
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ id: "101", login: "reviewer" }),
+      getPullRequest: async () => {
+        if (resultDelivered) {
+          postResultPullRequestReads += 1;
+          if (evidencePath === "evidence_ready" && postResultPullRequestReads === 1) await verificationGate.promise;
+        }
+        return pullRequest;
+      },
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest,
+        description,
+        checks: ciRollupChecks(null, []),
+      }),
+      getPullRequestReviews: async () => [],
+      run: async (args: readonly string[]) => {
+        if (args.includes("POST")) posts += 1;
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      },
+    } as unknown as GhGateway);
+    manager = productionRemoteReviewManager(repositories, remote.id, transport, (event, fields) =>
+      events.push({ event, fields }),
+    );
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      remoteReviewCompute: manager,
+      runner: async (request) => {
+        if (request.command === "git" && request.args.includes("ls-tree"))
+          return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: "actual code", stdoutBytes: new TextEncoder().encode("actual code"), stderr: "" };
+      },
+      environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
+      seams: {
+        gateway,
+        prepareRemoteEvidence: async (input) => {
+          if (evidencePath === "pending_evidence") await evidenceGate.promise;
+          return {
+            attemptId: input.attemptId,
+            generationId: "test-generation",
+            gitDir: join(fixtureWorkspaceRoot, ".repository-evidence", input.attemptId),
+            graph,
+          };
+        },
+        createWorktree: async () => {
+          throw new Error("remote assignment must not create a local checkout");
+        },
+        runReviewSession: async () => {
+          throw new Error("remote assignment must not start local GJC");
+        },
+        reviewSessionTimeoutMs: 200,
+        remoteObservationIntervalMs: 60_000,
+      },
+    });
+    await manager.poll();
+    await productionWaitFor(() => repositories.computeEnvironments.get(remote.id)?.status === "ready");
+    const queued = admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    const directStarted = Promise.withResolvers<Extract<ReviewAgentMessage, { type: "direct_start" }>>();
+    transport.onDirectStart = (message) => directStarted.resolve(message);
+    const started = Date.now();
+    const running = runOneReview(repositories, runtime.executeReview);
+    const start = await directStarted.promise;
+    resultDelivered = true;
+    transport.emit({
+      version: 1,
+      type: "result",
+      attemptId: start.descriptor.attemptId,
+      descriptorDigest: start.descriptorDigest,
+      agentIncarnation: "healthy-remote-incarnation",
+      result,
+      resultDigest,
+    });
+    // The result arrived before the 200ms deadline; post-session verification
+    // now crosses it and aborts the controller review context.
+    await Bun.sleep(400);
+    await transport.close();
+    await productionWaitFor(() => repositories.computeEnvironments.get(remote.id)?.status !== "ready");
+    await manager.poll();
+    evidenceGate.resolve();
+    verificationGate.resolve();
+    expect(await running).toBeTrue();
+    const deferred = database.sqlite
+      .query<
+        {
+          state: string;
+          completion_code: string | null;
+          error: string | null;
+          claim_token: string | null;
+          retry_not_before: string | null;
+        },
+        [string]
+      >("SELECT state,completion_code,error,claim_token,retry_not_before FROM review_jobs WHERE id=?")
+      .get(queued.id)!;
+    const { retry_not_before: retryNotBefore, ...jobState } = deferred;
+    expect(jobState).toEqual({
+      state: "QUEUED",
+      completion_code: "review_session_stale",
+      error: "review_session_stale",
+      claim_token: null,
+    });
+    expect(retryNotBefore).not.toBeNull();
+    expect(Date.parse(retryNotBefore!)).toBeGreaterThanOrEqual(started + 60_000);
+    expect(Date.parse(retryNotBefore!)).toBeLessThanOrEqual(Date.now() + 60_000);
+    expect(posts).toBe(0);
+    expect(repositories.readAcceptedComputeResult(start.descriptor.attemptId)).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+    expect(transport.messages.some((message) => message.type === "cancel")).toBeFalse();
+  } finally {
+    evidenceGate.resolve();
+    verificationGate.resolve();
+    if (manager !== undefined) await manager.stop().catch(() => {});
+    await runtime?.stopReviewRuntime?.();
+    database.close();
+  }
+});
+
+test.each([
+  "evidence_ready",
+  "pending_evidence",
+] as const)("#422 durably accepted %s result crossing the post-result publication deadline publishes once without loss or duplication", async (evidencePath) => {
+  const database = new ParangDatabase(":memory:");
+  const transport = new ProductionComputeTransport();
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  const evidenceGate = Promise.withResolvers<void>();
+  const publicationGate = Promise.withResolvers<void>();
+  let resultDelivered = false;
+  let postResultPullRequestReads = 0;
+  let posts = 0;
+  let manager: ComputeSessionManager | undefined;
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const remote = readyRemoteReviewEnvironment(repositories);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const graph = { headSha, baseSha, mergeBaseSha: baseSha };
+    const stdout = analysisOutput();
+    const result: ReviewAgentResult = {
+      category: "analysis_completed",
+      analysis: stdout,
+      diagnostic: "remote execution drained",
+      sourceDigest: sha256Hex(canonicalizeJson(graph)),
+      synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(stdout, headSha, baseSha)),
+    };
+    const resultDigest = reviewAgentResultDigest(result);
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ id: "101", login: "reviewer" }),
+      getPullRequest: async () => {
+        if (resultDelivered) {
+          postResultPullRequestReads += 1;
+          if (postResultPullRequestReads === 2) await publicationGate.promise;
+        }
+        return pullRequest;
+      },
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest,
+        description,
+        checks: ciRollupChecks(null, []),
+      }),
+      getPullRequestReviews: async () => [],
+      run: async (args: readonly string[]) => {
+        if (args.includes("POST")) posts += 1;
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+      },
+    } as unknown as GhGateway);
+    manager = productionRemoteReviewManager(repositories, remote.id, transport, (event, fields) =>
+      events.push({ event, fields }),
+    );
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      remoteReviewCompute: manager,
+      runner: async (request) => {
+        if (request.command === "git" && request.args.includes("ls-tree"))
+          return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: "actual code", stdoutBytes: new TextEncoder().encode("actual code"), stderr: "" };
+      },
+      environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
+      seams: {
+        gateway,
+        prepareRemoteEvidence: async (input) => {
+          if (evidencePath === "pending_evidence") await evidenceGate.promise;
+          return {
+            attemptId: input.attemptId,
+            generationId: "test-generation",
+            gitDir: join(fixtureWorkspaceRoot, ".repository-evidence", input.attemptId),
+            graph,
+          };
+        },
+        createWorktree: async () => {
+          throw new Error("remote assignment must not create a local checkout");
+        },
+        runReviewSession: async () => {
+          throw new Error("remote assignment must not start local GJC");
+        },
+        reviewSessionTimeoutMs: 400,
+        remoteObservationIntervalMs: 60_000,
+      },
+    });
+    await manager.poll();
+    await productionWaitFor(() => repositories.computeEnvironments.get(remote.id)?.status === "ready");
+    admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken || !claimed.environmentIncarnation)
+      throw new Error("Expected a claimed remote preparation");
+    const job = () =>
+      database.sqlite
+        .query<
+          { state: string; completion_code: string | null; error: string | null; claim_token: string | null },
+          [string]
+        >("SELECT state,completion_code,error,claim_token FROM review_jobs WHERE id=?")
+        .get(claimed.id)!;
+    const directStarted = Promise.withResolvers<Extract<ReviewAgentMessage, { type: "direct_start" }>>();
+    transport.onDirectStart = (message) => directStarted.resolve(message);
+    const started = Date.now();
+    const execution = runtime.executeReview(claimed);
+    void execution.catch(() => {});
+    const start = await directStarted.promise;
+    resultDelivered = true;
+    transport.emit({
+      version: 1,
+      type: "result",
+      attemptId: start.descriptor.attemptId,
+      descriptorDigest: start.descriptorDigest,
+      agentIncarnation: "healthy-remote-incarnation",
+      result,
+      resultDigest,
+    });
+    evidenceGate.resolve();
+    // The result is durably accepted and acknowledged before publication,
+    // then the publication preflight crosses the 400ms execution deadline.
+    await productionWaitFor(() => repositories.readAcceptedComputeResult(start.descriptor.attemptId) !== null);
+    await Bun.sleep(600);
+    await transport.close();
+    await productionWaitFor(() => repositories.computeEnvironments.get(remote.id)?.status !== "ready");
+    await manager.poll();
+    publicationGate.resolve();
+    const first = await execution;
+    expect(job()).toMatchObject({ state: "RUNNING", claim_token: claimed.claimToken });
+    expect(job().completion_code).not.toBe("controller_context_lost");
+    expect(events.some(({ event }) => event === "compute_attempt_context_unavailable")).toBeFalse();
+    expect(transport.messages.some((message) => message.type === "cancel")).toBeFalse();
+    expect(repositories.readAcceptedComputeResult(start.descriptor.attemptId)).not.toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toHaveLength(1);
+    expect(first.completion).toMatchObject({
+      kind: "runtime_failure",
+      code: "review_session_stale",
+      retry: "defer",
+      phase: "controller",
+    });
+    const retryNotBefore = first.completion!.retryNotBefore;
+    expect(retryNotBefore).toBeDefined();
+    expect(Date.parse(retryNotBefore!)).toBeGreaterThanOrEqual(started + 60_000);
+    expect(Date.parse(retryNotBefore!)).toBeLessThanOrEqual(Date.now() + 60_000);
+    expect(posts).toBe(0);
+    const recovered = await runtime.executeReview({ ...claimed, publicationOnly: true });
+    expect(recovered.completion?.kind).toBe("completed_publication");
+    expect(posts).toBe(1);
+    expect(transport.messages.filter((message) => message.type === "direct_start")).toHaveLength(1);
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toHaveLength(1);
+    expect(job()).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+  } finally {
+    evidenceGate.resolve();
+    publicationGate.resolve();
+    if (manager !== undefined) await manager.stop().catch(() => {});
+    await runtime?.stopReviewRuntime?.();
     database.close();
   }
 });
