@@ -15,6 +15,7 @@ import {
   interpretGitHubPullRequestEvent,
   reconcileRepositoryPolicies,
   startDaemonLifecycle as startControlPlaneLifecycle,
+  withReviewAdmissionAuthority,
 } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi, createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
@@ -8861,3 +8862,345 @@ test("policy relaxation preserves a held running review execution without restar
     database.close();
   }
 }, 30_000);
+
+test("#438: startup policy rotation auto-admits exactly one assignment review from a new proof-bound PASSED dispatch", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const config: ParangConfig = { providers: {} };
+    const settings = {
+      ...policyTestRepositorySettings,
+      id: "queue-438-dispatch",
+      externalId: "acme/queue-438-dispatch",
+      requirePassedCi: true,
+      enabled: true,
+      githubHost: "github.com",
+    };
+    const oldConfigId = "c".repeat(64);
+    const oldPolicyDigest = "9".repeat(64);
+    const requestEpoch = "2026-12-19T17:50:00.000Z";
+    repositories.upsertRepository({
+      ...policyTestRepository,
+      ...settings,
+      reviewConfigId: oldConfigId,
+      policyDigest: oldPolicyDigest,
+    });
+    const stored = repositories.getRepository(settings.id);
+    if (!stored) throw new Error("expected queue #438 dispatch repository");
+    const targetConfigId = policyReviewConfigId(stored, "github.com");
+    const policyDigest = gjcReviewPolicyDigest();
+    expect(targetConfigId).not.toBe(oldConfigId);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: settings.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    const oldJob = repositories.recordCiAndEnqueue(
+      settings.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        baseSha,
+        reviewConfigId: oldConfigId,
+        policyDigest: oldPolicyDigest,
+        requestEpoch,
+        ...reviewDescriptionIdentity,
+      },
+      false,
+      false,
+      0,
+      "1".repeat(64),
+      { reviewConfigId: oldConfigId, policyDigest: oldPolicyDigest, ...ciProof("SUCCESS", "SATISFIED") },
+      "assignment",
+    );
+    if (!oldJob) throw new Error("expected old proof-bound queued job");
+    // Model the pre-migration 122 snapshot: the old queued job predates proof columns.
+    database.sqlite
+      .query(
+        "UPDATE ci_snapshots SET ci_evaluator_version = NULL, rollup_state = NULL, ci_policy_result = NULL, ci_activity = NULL WHERE repository_id = ? AND pull_request_number = ?",
+      )
+      .run(settings.id, 7);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT ci_evaluator_version, rollup_state, ci_policy_result FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(settings.id, 7),
+    ).toEqual({ ci_evaluator_version: null, rollup_state: null, ci_policy_result: null });
+
+    reconcileRepositoryPolicies(config, repositories);
+    expect(repositories.getRepository(settings.id)).toMatchObject({
+      reviewConfigId: targetConfigId,
+      policyDigest,
+    });
+    const targetJobs = () =>
+      database.sqlite
+        .query<
+          {
+            id: string;
+            state: string;
+            request_authority: string;
+            request_epoch: string | null;
+            policy_digest: string | null;
+          },
+          [string, string]
+        >(
+          "SELECT id, state, request_authority, request_epoch, policy_digest FROM review_jobs WHERE repository_id = ? AND review_config_id = ? ORDER BY rowid",
+        )
+        .all(settings.id, targetConfigId);
+    const activeJobCount = () =>
+      database.sqlite
+        .query<{ count: number }, [string]>(
+          "SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING')",
+        )
+        .get(settings.id)!.count;
+    expect(targetJobs()).toEqual([]);
+
+    const dispatcher = createProductionPassedReviewDispatcher(repositories, policyDigest);
+    const observation = {
+      ...reviewObservationIdentity(settings.id, 7, headSha, baseSha, targetConfigId),
+      repositoryId: settings.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED" as const,
+      sourceUrl: "https://ci.example/queue-438",
+      reviewRequestAt: requestEpoch,
+      ciFingerprint: "2".repeat(64),
+      ...ciProof("SUCCESS", "SATISFIED"),
+    };
+    await dispatcher(observation);
+    const first = targetJobs();
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({
+      state: "QUEUED",
+      request_authority: "assignment",
+      request_epoch: requestEpoch,
+      policy_digest: policyDigest,
+    });
+    expect(activeJobCount()).toBe(1);
+
+    await dispatcher({ ...observation, ciFingerprint: "3".repeat(64) });
+    expect(targetJobs()).toHaveLength(1);
+    expect(targetJobs()[0]?.id).toBe(first[0]?.id);
+    expect(activeJobCount()).toBe(1);
+
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).toMatchObject({
+      id: first[0]?.id,
+      state: "RUNNING",
+      requestAuthority: "assignment",
+      requestEpoch,
+    });
+    if (!claimed) throw new Error("expected dispatched review claim");
+    expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard")).toEqual({
+      outcome: "cancelled",
+      jobId: claimed.id,
+    });
+    await dispatcher({ ...observation, ciFingerprint: "4".repeat(64) });
+    expect(targetJobs()).toHaveLength(1);
+    expect(activeJobCount()).toBe(0);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("#438: dispatcher restores assignment authority and request epoch from the open review request projection", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const config: ParangConfig = { providers: {} };
+    const settings = {
+      ...policyTestRepositorySettings,
+      id: "queue-438-projection",
+      externalId: "acme/queue-438-projection",
+      requirePassedCi: true,
+      enabled: true,
+      githubHost: "github.com",
+    };
+    const oldConfigId = "c".repeat(64);
+    const oldPolicyDigest = "9".repeat(64);
+    const requestEpoch = "2026-12-19T17:50:00.000Z";
+    repositories.upsertRepository({
+      ...policyTestRepository,
+      ...settings,
+      reviewConfigId: oldConfigId,
+      policyDigest: oldPolicyDigest,
+    });
+    const stored = repositories.getRepository(settings.id);
+    if (!stored) throw new Error("expected queue #438 projection repository");
+    const targetConfigId = policyReviewConfigId(stored, "github.com");
+    const policyDigest = gjcReviewPolicyDigest();
+    expect(targetConfigId).not.toBe(oldConfigId);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: settings.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    reconcileRepositoryPolicies(config, repositories);
+    expect(repositories.getRepository(settings.id)).toMatchObject({
+      reviewConfigId: targetConfigId,
+      policyDigest,
+    });
+    const observation = {
+      ...reviewObservationIdentity(settings.id, 7, headSha, baseSha, targetConfigId),
+      repositoryId: settings.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED" as const,
+      ciFingerprint: "2".repeat(64),
+      ...ciProof("SUCCESS", "SATISFIED"),
+    };
+    expect(withReviewAdmissionAuthority(repositories, observation)).toMatchObject({
+      requestAuthority: "assignment",
+      requestEpoch,
+      reviewRequestAt: requestEpoch,
+    });
+    await createProductionPassedReviewDispatcher(repositories, policyDigest)(observation);
+    const jobs = database.sqlite
+      .query<
+        {
+          id: string;
+          state: string;
+          request_authority: string;
+          request_epoch: string | null;
+          policy_digest: string | null;
+        },
+        [string, string]
+      >(
+        "SELECT id, state, request_authority, request_epoch, policy_digest FROM review_jobs WHERE repository_id = ? AND review_config_id = ?",
+      )
+      .all(settings.id, targetConfigId);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({
+      state: "QUEUED",
+      request_authority: "assignment",
+      request_epoch: requestEpoch,
+      policy_digest: policyDigest,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#438: automatic discovery refreshes a rotated assignment request and the dispatcher registers a replacement review", async () => {
+  const database = new ParangDatabase(":memory:");
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const config: ParangConfig = { providers: {} };
+    const settings = {
+      ...policyTestRepositorySettings,
+      id: "queue-438-discovery",
+      externalId: "acme/queue-438-discovery",
+      requirePassedCi: true,
+      enabled: true,
+      githubHost: "github.com",
+    };
+    const oldConfigId = "c".repeat(64);
+    const oldPolicyDigest = "9".repeat(64);
+    const requestEpoch = "2026-12-19T17:50:00.000Z";
+    repositories.upsertRepository({
+      ...policyTestRepository,
+      ...settings,
+      reviewConfigId: oldConfigId,
+      policyDigest: oldPolicyDigest,
+    });
+    const stored = repositories.getRepository(settings.id);
+    if (!stored) throw new Error("expected queue #438 discovery repository");
+    const targetConfigId = policyReviewConfigId(stored, "github.com");
+    const policyDigest = gjcReviewPolicyDigest();
+    expect(targetConfigId).not.toBe(oldConfigId);
+    reconcileRepositoryPolicies(config, repositories);
+    expect(repositories.getRepository(settings.id)).toMatchObject({
+      reviewConfigId: targetConfigId,
+      policyDigest,
+    });
+    const observation = {
+      ...reviewObservationIdentity(settings.id, 7, headSha, baseSha, targetConfigId),
+      repositoryId: settings.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED" as const,
+      requestAuthority: "assignment" as const,
+      requestEpoch,
+      reviewRequestAt: requestEpoch,
+      ciFingerprint: "2".repeat(64),
+      ...ciProof("SUCCESS", "SATISFIED"),
+    };
+    stop = startControlPlaneLifecycle(
+      repositories,
+      {
+        reconciliationIntervalMs: 120_000,
+        discoverOpenPullRequests: async () => [
+          {
+            repositoryId: settings.id,
+            pullRequestNumber: 7,
+            headSha,
+            status: "PENDING" as const,
+            requestAuthority: "assignment" as const,
+            requestEpoch,
+            reviewRequestAt: requestEpoch,
+          },
+        ],
+        refreshCi: async () => observation,
+      },
+      createProductionPassedReviewDispatcher(repositories, policyDigest),
+    );
+    await stop.startupReady;
+    await stop();
+    stop = undefined;
+    const jobs = database.sqlite
+      .query<
+        {
+          id: string;
+          state: string;
+          request_authority: string;
+          request_epoch: string | null;
+          policy_digest: string | null;
+        },
+        [string, string]
+      >(
+        "SELECT id, state, request_authority, request_epoch, policy_digest FROM review_jobs WHERE repository_id = ? AND review_config_id = ?",
+      )
+      .all(settings.id, targetConfigId);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({
+      state: "QUEUED",
+      request_authority: "assignment",
+      request_epoch: requestEpoch,
+      policy_digest: policyDigest,
+    });
+    expect(repositories.listOpenReviewRequests(settings.id)).toMatchObject([
+      {
+        pullRequestNumber: 7,
+        headSha,
+        requestAuthority: "assignment",
+        requestEpoch,
+        requestedAt: requestEpoch,
+      },
+    ]);
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: jobs[0]?.id,
+      state: "RUNNING",
+      requestAuthority: "assignment",
+      requestEpoch,
+    });
+  } finally {
+    await stop?.();
+    database.close();
+  }
+});
