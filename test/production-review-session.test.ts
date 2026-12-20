@@ -66,6 +66,13 @@ import {
   type ReviewProgressStatus,
   reviewAgentResultDigest,
 } from "../src/runtime/review-agent-protocol.js";
+import {
+  type LocalExtensionDecision,
+  LocalReviewExecutionBudget,
+  REVIEW_EXECUTION_DECISION_WINDOW_MS,
+  REVIEW_EXECUTION_EXTENSION_MS,
+  type ReviewExecutionProgress,
+} from "../src/runtime/review-execution-budget.js";
 import { sendReviewTerminalAnalysis, startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
@@ -76,6 +83,7 @@ import {
   makeDescriptionSnapshotKey,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import type { ReviewExtensionGrantInput, ReviewExtensionGrantRecord } from "../src/storage/repository-work.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
 import { runOneReview } from "../src/workers/scheduler.js";
@@ -8199,7 +8207,9 @@ function softDeadlineAuthorizationGate() {
 type SoftDeadlineAuthorizationGate = ReturnType<typeof softDeadlineAuthorizationGate>;
 
 function softDeadlineClock() {
-  const base = performance.now();
+  // A fixed integer origin keeps deadline arithmetic exact; a fractional real
+  // performance.now() base can round a 15s decision timer just under the fake threshold.
+  const base = 1_000;
   let current = base;
   const originalSetTimeout = globalThis.setTimeout;
   const originalClearTimeout = globalThis.clearTimeout;
@@ -8242,17 +8252,33 @@ function softDeadlineClock() {
       await flush();
     }
   };
+  const setCurrent = (target: number): void => {
+    if (target < current) throw new Error("Fake deadline clock cannot move backwards");
+    current = target;
+  };
   return {
     base,
     active: (): SoftDeadlineTimerEntry[] => [...timers.values()],
     recorded,
     flush,
     advanceTo,
+    setCurrent,
     restore(): void {
       clearTimeoutSpy.mockRestore();
       setTimeoutSpy.mockRestore();
       performanceSpy.mockRestore();
     },
+  };
+}
+
+function stallLocalExtensionClassify(repositories: Repositories, onStall: () => void): void {
+  const target = repositories as unknown as {
+    classifyReviewExtensionLiveIdentity: (input: unknown, atMs: number) => unknown;
+  };
+  const original = target.classifyReviewExtensionLiveIdentity;
+  target.classifyReviewExtensionLiveIdentity = function (this: unknown, input: unknown, atMs: number) {
+    onStall();
+    return original.call(this, input, atMs);
   };
 }
 
@@ -8769,6 +8795,372 @@ test("#268 a terminal Local result during a soft-deadline decision completes nor
     expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
   } finally {
     decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test.each([
+  ["at", 0],
+  ["after", 1],
+] as const)("#429 Local budget rejects a granted authorization resolving %s the decision cutoff without granting", async (_when, offset) => {
+  const clock = softDeadlineClock();
+  try {
+    const abort = new AbortController();
+    const startedAtMs = 1_700_000_000_000;
+    const softMs = 60_000;
+    const decision = Promise.withResolvers<LocalExtensionDecision>();
+    const grants: unknown[] = [];
+    const rejects: Array<{ reason: string; decisionNowMs: number; softDeadlineMs: number }> = [];
+    const expires: Array<{ reason: string; decisionNowMs: number; softDeadlineMs: number }> = [];
+    const progress: ReviewExecutionProgress = {
+      verdict: "running",
+      reason: "qualifying_progress",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 1_000,
+    };
+    const budget = new LocalReviewExecutionBudget({
+      startedAtMs,
+      reviewAborted: abort.signal,
+      checkProgress: () => progress,
+      authorize: () => decision.promise,
+      onExpire: (reason, info) => expires.push({ reason, ...info }),
+      onReject: (info) => rejects.push(info),
+      onGrant: (info) => grants.push(info),
+    });
+    budget.start(softMs);
+    await clock.advanceTo(clock.base + softMs);
+    expect(clock.active().map((entry) => entry.due)).toContain(
+      clock.base + softMs + REVIEW_EXECUTION_DECISION_WINDOW_MS,
+    );
+    clock.setCurrent(clock.base + softMs + REVIEW_EXECUTION_DECISION_WINDOW_MS + offset);
+    decision.resolve("granted");
+    await clock.flush();
+    expect(grants).toHaveLength(0);
+    expect(rejects).toHaveLength(1);
+    expect(rejects[0]).toMatchObject({ reason: "expired_decision_window" });
+    expect(rejects[0]!.decisionNowMs).toBeGreaterThanOrEqual(
+      startedAtMs + softMs + REVIEW_EXECUTION_DECISION_WINDOW_MS,
+    );
+    expect(expires).toHaveLength(1);
+    expect(expires[0]!.decisionNowMs).toBeGreaterThanOrEqual(
+      startedAtMs + softMs + REVIEW_EXECUTION_DECISION_WINDOW_MS,
+    );
+    expect(clock.active()).toHaveLength(0);
+  } finally {
+    clock.restore();
+  }
+});
+
+test("#429 Local budget still grants once when authorization resolves one millisecond before the decision cutoff", async () => {
+  const clock = softDeadlineClock();
+  try {
+    const abort = new AbortController();
+    const startedAtMs = 1_700_000_000_000;
+    const softMs = 60_000;
+    const decision = Promise.withResolvers<LocalExtensionDecision>();
+    const grants: Array<{
+      softDeadlineMs: number;
+      extensionDeadlineMs: number;
+      decisionNowMs: number;
+      progress: ReviewExecutionProgress;
+    }> = [];
+    const rejects: unknown[] = [];
+    const expires: unknown[] = [];
+    const progress: ReviewExecutionProgress = {
+      verdict: "running",
+      reason: "qualifying_progress",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 1_000,
+    };
+    const budget = new LocalReviewExecutionBudget({
+      startedAtMs,
+      reviewAborted: abort.signal,
+      checkProgress: () => progress,
+      authorize: () => decision.promise,
+      onExpire: (reason, info) => expires.push({ reason, ...info }),
+      onReject: (info) => rejects.push(info),
+      onGrant: (info) => grants.push(info),
+    });
+    budget.start(softMs);
+    await clock.advanceTo(clock.base + softMs);
+    clock.setCurrent(clock.base + softMs + REVIEW_EXECUTION_DECISION_WINDOW_MS - 1);
+    decision.resolve("granted");
+    await clock.flush();
+    expect(rejects).toHaveLength(0);
+    expect(expires).toHaveLength(0);
+    expect(grants).toHaveLength(1);
+    expect(grants[0]).toEqual({
+      softDeadlineMs: startedAtMs + softMs,
+      extensionDeadlineMs: startedAtMs + softMs + REVIEW_EXECUTION_EXTENSION_MS,
+      decisionNowMs: startedAtMs + softMs + REVIEW_EXECUTION_DECISION_WINDOW_MS - 1,
+      progress,
+    });
+    expect(Number.isSafeInteger(grants[0]!.decisionNowMs)).toBeTrue();
+    const dueTimes = clock.active().map((entry) => entry.due);
+    expect(dueTimes).toContain(clock.base + softMs + REVIEW_EXECUTION_EXTENSION_MS);
+    expect(dueTimes).not.toContain(clock.base + softMs + REVIEW_EXECUTION_DECISION_WINDOW_MS);
+  } finally {
+    clock.restore();
+  }
+});
+
+test.each([
+  ["before cutoff", 13_999, "granted" as const],
+  ["at cutoff", 14_000, "rejected" as const],
+] as const)("#429 storage revalidates a stalled Local extension grant %s using the fresh monotonic timestamp", async (_label, stallMs, outcome) => {
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => new Promise<SoftDeadlineVerdict>(() => {}),
+  });
+  const claimToken = fixture.job.claimToken!;
+  try {
+    const clock = fixture.repositories.readReviewExecutionClock(fixture.job.id, claimToken);
+    if (clock === null) throw new Error("Expected the Local execution clock");
+    const staleNow = clock.deadlineMs + 1_000;
+    stallLocalExtensionClassify(fixture.repositories, () => fixture.clock.setCurrent(fixture.clock.base + stallMs));
+    const input: ReviewExtensionGrantInput = {
+      jobId: fixture.job.id,
+      claimToken,
+      attemptId: claimToken,
+      descriptorDigest: clock.descriptorDigest,
+      agentIncarnation: clock.agentIncarnation,
+      nonce: "nonce-stall",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      grantId: "grant-stall",
+      softDeadlineMs: clock.deadlineMs,
+      extensionMs: REVIEW_EXECUTION_EXTENSION_MS,
+      now: staleNow,
+    };
+    const grant = fixture.repositories.recordReviewExtensionGrant(input);
+    if (outcome === "granted") {
+      expect(grant).not.toBeNull();
+      expect(grant!.grantedAtMs).toBe(clock.deadlineMs + 1_000 + stallMs);
+      expect(Number.isSafeInteger(grant!.grantedAtMs)).toBeTrue();
+      expect(grant!.extensionDeadlineMs).toBe(clock.deadlineMs + REVIEW_EXECUTION_EXTENSION_MS);
+    } else {
+      expect(grant).toBeNull();
+      expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toBeNull();
+      expect(fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken)).toEqual({
+        status: "rejected",
+        reason: "expired_decision_window",
+      });
+      const row = fixture.database.sqlite
+        .query<{ decided_at_ms: number }, [string]>(
+          "SELECT decided_at_ms FROM review_execution_extension_decisions_v1 WHERE claim_token = ?",
+        )
+        .get(claimToken);
+      expect(row?.decided_at_ms).toBe(clock.deadlineMs + REVIEW_EXECUTION_DECISION_WINDOW_MS);
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("#429 a delayed Local authorization resolving granted after the decision window rejects as expired_decision_window and expires on the original path", async () => {
+  const logs = captureSoftDeadlineDecisionLogs();
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  const claimToken = fixture.job.claimToken!;
+  try {
+    const clock = fixture.repositories.readReviewExecutionClock(fixture.job.id, claimToken);
+    if (clock === null) throw new Error("Expected the Local execution clock");
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    await fixture.clock.advanceTo(softDeadlineAt + 1_000);
+    let staleNow: number | undefined;
+    const originalRecord = fixture.repositories.recordReviewExtensionGrant.bind(fixture.repositories);
+    fixture.repositories.recordReviewExtensionGrant = (input: ReviewExtensionGrantInput) => {
+      staleNow = input.now;
+      return originalRecord(input);
+    };
+    stallLocalExtensionClassify(fixture.repositories, () =>
+      fixture.clock.setCurrent(softDeadlineAt + REVIEW_EXECUTION_DECISION_WINDOW_MS),
+    );
+    decision.resolve("running");
+    expect(await softDeadlineWaitUntil(() => logs.entries.length >= 1)).toBeTrue();
+    await fixture.clock.flush();
+    await Bun.sleep(10);
+    expect(staleNow).toBe(clock.deadlineMs + 1_000);
+    expect(logs.entries).toHaveLength(1);
+    expect(logs.entries[0]).toMatchObject({ decision: "rejected", reason: "expired_decision_window" });
+    expect(logs.entries.some((entry) => entry.decision === "granted")).toBeFalse();
+    expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toBeNull();
+    expect(fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken)).toEqual({
+      status: "rejected",
+      reason: "expired_decision_window",
+    });
+    const row = fixture.database.sqlite
+      .query<{ outcome: string; reason: string; decided_at_ms: number }, [string]>(
+        "SELECT outcome, reason, decided_at_ms FROM review_execution_extension_decisions_v1 WHERE claim_token = ?",
+      )
+      .get(claimToken);
+    expect(row).toEqual({
+      outcome: "rejected",
+      reason: "expired_decision_window",
+      decided_at_ms: clock.deadlineMs + REVIEW_EXECUTION_DECISION_WINDOW_MS,
+    });
+    expect(
+      fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + REVIEW_EXECUTION_DECISION_WINDOW_MS),
+    ).toBeFalse();
+    expect(fixture.aborted).toBeTrue();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.posts).toBe(0);
+    fixture.resolveSession(analysisOutput());
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+    expect(fixture.cleaned).toBeTrue();
+  } finally {
+    logs.restore();
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("#429 a durable Local grant is preserved but not applied after the runtime decision cutoff elapses", async () => {
+  const logs = captureSoftDeadlineDecisionLogs();
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  const claimToken = fixture.job.claimToken!;
+  try {
+    const clock = fixture.repositories.readReviewExecutionClock(fixture.job.id, claimToken);
+    if (clock === null) throw new Error("Expected the Local execution clock");
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    await fixture.clock.advanceTo(softDeadlineAt + 1_000);
+    const originalRecord = fixture.repositories.recordReviewExtensionGrant.bind(fixture.repositories);
+    let durableGrant: ReviewExtensionGrantRecord | null | undefined;
+    let durableInput: ReviewExtensionGrantInput | undefined;
+    fixture.repositories.recordReviewExtensionGrant = (input: ReviewExtensionGrantInput) => {
+      durableInput = input;
+      const grant = originalRecord(input);
+      durableGrant = grant;
+      if (grant !== null) fixture.clock.setCurrent(softDeadlineAt + REVIEW_EXECUTION_DECISION_WINDOW_MS);
+      return grant;
+    };
+    decision.resolve("running");
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    await fixture.clock.flush();
+    const granted = durableGrant;
+    const recordedInput = durableInput;
+    expect(granted).not.toBeNull();
+    expect(granted).toBeDefined();
+    expect(recordedInput).toBeDefined();
+    if (granted === null || granted === undefined) throw new Error("Expected a durable Local extension grant");
+    if (recordedInput === undefined) throw new Error("Expected the recorded extension grant input");
+    expect(granted.grantedAtMs).toBe(clock.deadlineMs + 1_000);
+    expect(granted.extensionDeadlineMs).toBe(clock.deadlineMs + REVIEW_EXECUTION_EXTENSION_MS);
+    // The durable approval remains the truthful history of what was recorded
+    // before the cutoff; the runtime rejection does not overwrite it.
+    expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toEqual(granted);
+    expect(fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken)).toEqual({
+      status: "granted",
+      grant: granted,
+    });
+    const row = fixture.database.sqlite
+      .query<{ outcome: string; reason: string; decided_at_ms: number }, [string]>(
+        "SELECT outcome, reason, decided_at_ms FROM review_execution_extension_decisions_v1 WHERE claim_token = ?",
+      )
+      .get(claimToken);
+    expect(row).toEqual({
+      outcome: "granted",
+      reason: "qualifying_progress",
+      decided_at_ms: clock.deadlineMs + 1_000,
+    });
+    fixture.repositories.recordReviewExtensionGrant = originalRecord;
+    expect(
+      fixture.repositories.recordReviewExtensionGrant({
+        ...recordedInput,
+        nonce: "nonce-reuse",
+        grantId: "grant-reuse",
+      }),
+    ).toBeNull();
+    expect(fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken)).toEqual({
+      status: "granted",
+      grant: granted,
+    });
+    expect(logs.entries).toHaveLength(1);
+    expect(logs.entries[0]).toMatchObject({
+      decision: "rejected",
+      reason: "expired_decision_window",
+      decisionNowMs: clock.deadlineMs + REVIEW_EXECUTION_DECISION_WINDOW_MS,
+    });
+    expect(logs.entries.some((entry) => entry.decision === "granted")).toBeFalse();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.aborted).toBeTrue();
+    expect(
+      fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + REVIEW_EXECUTION_EXTENSION_MS),
+    ).toBeFalse();
+    await fixture.clock.advanceTo(softDeadlineAt + REVIEW_EXECUTION_EXTENSION_MS);
+    expect(fixture.posts).toBe(0);
+    fixture.resolveSession(analysisOutput());
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+    expect(fixture.cleaned).toBeTrue();
+  } finally {
+    logs.restore();
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test.each([
+  ["before cutoff", 13_999, "lease_expired" as const],
+  ["at cutoff", 14_000, "expired_decision_window" as const],
+] as const)("#429 storage rechecks the decision cutoff after a stalled live identity failure %s", async (_label, stallMs, reason) => {
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => new Promise<SoftDeadlineVerdict>(() => {}),
+  });
+  const claimToken = fixture.job.claimToken!;
+  try {
+    const clock = fixture.repositories.readReviewExecutionClock(fixture.job.id, claimToken);
+    if (clock === null) throw new Error("Expected the Local execution clock");
+    fixture.database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 1_000).toISOString(), fixture.job.id);
+    const staleNow = clock.deadlineMs + 1_000;
+    stallLocalExtensionClassify(fixture.repositories, () => fixture.clock.setCurrent(fixture.clock.base + stallMs));
+    const input: ReviewExtensionGrantInput = {
+      jobId: fixture.job.id,
+      claimToken,
+      attemptId: claimToken,
+      descriptorDigest: clock.descriptorDigest,
+      agentIncarnation: clock.agentIncarnation,
+      nonce: "nonce-stall-live",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      grantId: "grant-stall-live",
+      softDeadlineMs: clock.deadlineMs,
+      extensionMs: REVIEW_EXECUTION_EXTENSION_MS,
+      now: staleNow,
+    };
+    const grant = fixture.repositories.recordReviewExtensionGrant(input);
+    expect(grant).toBeNull();
+    expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toBeNull();
+    expect(fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken)).toEqual({
+      status: "rejected",
+      reason,
+    });
+    const row = fixture.database.sqlite
+      .query<{ outcome: string; reason: string; decided_at_ms: number }, [string]>(
+        "SELECT outcome, reason, decided_at_ms FROM review_execution_extension_decisions_v1 WHERE claim_token = ?",
+      )
+      .get(claimToken);
+    expect(row).toEqual({
+      outcome: "rejected",
+      reason,
+      decided_at_ms: clock.deadlineMs + 1_000 + stallMs,
+    });
+  } finally {
     await fixture.dispose();
   }
 });

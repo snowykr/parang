@@ -3363,8 +3363,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       const suppliedNowMs = input.now;
       const elapsedSinceEntryMs = (): number =>
         typeof suppliedNowMs === "number" ? Math.max(0, Math.floor(performance.now() - enteredAtMonotonicMs)) : 0;
-      const nowMs =
+      const freshDecisionNowMs = (): number =>
         typeof suppliedNowMs === "number" ? suppliedNowMs + elapsedSinceEntryMs() : (suppliedNowMs ?? Date.now());
+      const nowMs = freshDecisionNowMs();
       const valid =
         reviewExtensionIdentity(input.jobId) &&
         reviewExtensionIdentity(input.claimToken) &&
@@ -3486,7 +3487,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           return null;
         }
       }
-      const decisionNowMs = typeof suppliedNowMs === "number" ? suppliedNowMs + elapsedSinceEntryMs() : nowMs;
+      const decisionNowMs = freshDecisionNowMs();
       if (decisionNowMs < clock.deadline_ms) return null;
       if (decisionNowMs >= clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
         this.recordReviewExtensionDecisionRejection(
@@ -3502,9 +3503,31 @@ export class RepositoryWork extends RepositoryLifecycle {
         );
         return null;
       }
+      const classifyStartedAtMonotonicMs = performance.now();
       const live = this.classifyReviewExtensionLiveIdentity(input, decisionNowMs);
+      // The recorded decision time includes monotonic time spent in live identity
+      // revalidation, while the pre-transaction lock wait stays cutoff-only.
+      const liveDecisionNowMs =
+        typeof suppliedNowMs === "number"
+          ? suppliedNowMs + Math.max(0, Math.floor(performance.now() - classifyStartedAtMonotonicMs))
+          : (suppliedNowMs ?? Date.now());
+      const cutoffDecisionNowMs = freshDecisionNowMs();
+      if (cutoffDecisionNowMs >= clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
+        this.recordReviewExtensionDecisionRejection(
+          input.claimToken,
+          input.jobId,
+          "expired_decision_window",
+          cutoffDecisionNowMs,
+          {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          },
+        );
+        return null;
+      }
       if (!live.ok) {
-        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, live.reason, nowMs, {
+        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, live.reason, liveDecisionNowMs, {
           descriptorDigest: input.descriptorDigest,
           agentIncarnation: input.agentIncarnation,
           nonce: input.nonce,
@@ -3512,11 +3535,17 @@ export class RepositoryWork extends RepositoryLifecycle {
         return null;
       }
       if (live.environmentId !== clock.environment_id) {
-        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "identity_conflict", nowMs, {
-          descriptorDigest: input.descriptorDigest,
-          agentIncarnation: input.agentIncarnation,
-          nonce: input.nonce,
-        });
+        this.recordReviewExtensionDecisionRejection(
+          input.claimToken,
+          input.jobId,
+          "identity_conflict",
+          liveDecisionNowMs,
+          {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          },
+        );
         return null;
       }
       if (
@@ -3524,11 +3553,32 @@ export class RepositoryWork extends RepositoryLifecycle {
           .query("SELECT 1 FROM review_execution_extension_decisions_v1 WHERE grant_id = ? AND outcome = 'granted'")
           .get(input.grantId)
       ) {
-        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "identity_conflict", nowMs, {
-          descriptorDigest: input.descriptorDigest,
-          agentIncarnation: input.agentIncarnation,
-          nonce: input.nonce,
-        });
+        this.recordReviewExtensionDecisionRejection(
+          input.claimToken,
+          input.jobId,
+          "identity_conflict",
+          liveDecisionNowMs,
+          {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          },
+        );
+        return null;
+      }
+      const finalDecisionNowMs = freshDecisionNowMs();
+      if (finalDecisionNowMs >= clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
+        this.recordReviewExtensionDecisionRejection(
+          input.claimToken,
+          input.jobId,
+          "expired_decision_window",
+          finalDecisionNowMs,
+          {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          },
+        );
         return null;
       }
       const extensionDeadlineMs = clock.deadline_ms + input.extensionMs;
@@ -3552,7 +3602,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.producerSeq,
           input.milestoneSeq,
           input.extensionMs,
-          input.now ?? decisionNowMs,
+          liveDecisionNowMs,
           clock.deadline_ms,
           extensionDeadlineMs,
         ).changes;

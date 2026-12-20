@@ -2354,7 +2354,24 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       const residentExpired =
         remaining < task.descriptor.limits.authorizationMs &&
         message.resultDigest === reviewAgentResultDigest(expiredWithoutAnalysisResult(task.digest));
-      if (residentExpired || this.executionDeadlineReached(task)) {
+      if (residentExpired) {
+        this.expireExecution(task);
+        return;
+      }
+      const softDeadlineAt = this.softDeadlineAt(task);
+      const now = this.monotonicNow();
+      if (
+        !task.executionDecision &&
+        !task.executionExtension &&
+        now >= softDeadlineAt &&
+        now < softDeadlineAt + EXECUTION_DECISION_WINDOW_MS
+      ) {
+        // A terminal result can beat the soft-deadline timer. Open the original
+        // decision window before settling so result-first matches timer-first.
+        this.startExecutionDecision(task);
+        if (task.settled || task.executionExpired) return;
+      }
+      if (this.executionDeadlineReached(task)) {
         this.expireExecution(task);
         return;
       }

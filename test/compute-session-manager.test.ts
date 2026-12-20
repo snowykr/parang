@@ -9845,6 +9845,14 @@ async function softDeadlineExecution(
     if (timers.delete(handle)) return;
     originalClearTimeout(handle as ReturnType<typeof setTimeout>);
   }) as typeof clearTimeout);
+  let timersRestored = false;
+  const restoreTimers = () => {
+    if (timersRestored) return;
+    timersRestored = true;
+    timers.clear();
+    clearTimeoutSpy.mockRestore();
+    setTimeoutSpy.mockRestore();
+  };
   const respondOn = (transport: TransportFixture, request: SoftDeadlineStatusRequest, verdict: SoftDeadlineVerdict) => {
     transport.emit({
       version: 1,
@@ -9868,102 +9876,117 @@ async function softDeadlineExecution(
       phase: verdict === "running" ? "awaiting_children" : verdict === "terminal" ? "terminal" : "unknown",
     });
   };
-  const f = fixture({
-    hello: { ...hello, clockSampleMs: offset + clock },
-    options: {
-      monotonicNow: () => clock,
-      responseTimeoutMs: 500,
-      livenessTimeoutMs: 500,
-      reconnectBaseMs: 1,
-      reconnectMaxMs: 2,
-      random: () => 0.5,
-      ...(input.logAttemptEvent === undefined ? {} : { logAttemptEvent: input.logAttemptEvent }),
-    },
-    onMessage: (message, transport) => {
-      if (message.type === "reconcile")
-        transport.emit({
-          version: 1,
-          type: "reconcile_ack",
-          attempts: message.attempts.map((attempt) => ({
-            ...attempt,
-            state: executionClock === undefined ? ("preparing" as const) : ("running" as const),
-            resultDigest: null,
-            ...(executionClock === undefined ? {} : { executionClock }),
-            ...(appliedGrants.has(attempt.attemptId) ? { extensionGrant: appliedGrants.get(attempt.attemptId)! } : {}),
-          })),
-        });
-      if (message.type === "direct_prepare")
-        transport.emit({
-          version: 1,
-          type: "direct_ready",
-          attemptId: message.descriptor.attemptId,
-          descriptorDigest: message.descriptorDigest,
-        });
-      if (message.type === "direct_start") {
-        requestDigest = message.descriptorDigest;
-        executionClock = {
-          startedAtMs: offset + clock,
-          durationMs: softMs,
-          deadlineMs: offset + clock + softMs,
-        };
-        transport.emit({
-          version: 1,
-          type: "start_ack",
-          attemptId: message.descriptor.attemptId,
-          descriptorDigest: requestDigest,
-          state: "running",
-          executionClock,
-        });
-      }
-      const type = (message as { type: string }).type;
-      if (type === "status_request") {
-        const request = message as unknown as SoftDeadlineStatusRequest;
-        statusRequests.push(request);
-        input.onStatusRequest?.(request, (verdict) => respondOn(transport, request, verdict));
-      } else if (type === "extension_grant") {
-        const grant = message as unknown as SoftDeadlineExtensionGrant;
-        extensionGrants.push(grant);
-        const applied: SoftDeadlineInventoryGrant = {
-          attemptId: grant.attemptId,
-          descriptorDigest: grant.descriptorDigest,
-          agentIncarnation: grant.agentIncarnation,
-          nonce: grant.nonce,
-          producerSeq: grant.producerSeq,
-          milestoneSeq: grant.milestoneSeq,
-          grantId: grant.grantId,
-          extensionMs: grant.extensionMs,
-        };
-        appliedGrants.set(grant.attemptId, applied);
-        if (input.acknowledgeExtension === false) return;
-        transport.emit({
-          version: 1,
-          type: "extension_ack",
-          ...applied,
-        });
-      }
-    },
+  let setupFixture: ReturnType<typeof fixture> | undefined;
+  const setup = async () => {
+    const f = fixture({
+      hello: { ...hello, clockSampleMs: offset + clock },
+      options: {
+        monotonicNow: () => clock,
+        responseTimeoutMs: 500,
+        livenessTimeoutMs: 500,
+        reconnectBaseMs: 1,
+        reconnectMaxMs: 2,
+        random: () => 0.5,
+        ...(input.logAttemptEvent === undefined ? {} : { logAttemptEvent: input.logAttemptEvent }),
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((attempt) => ({
+              ...attempt,
+              state: executionClock === undefined ? ("preparing" as const) : ("running" as const),
+              resultDigest: null,
+              ...(executionClock === undefined ? {} : { executionClock }),
+              ...(appliedGrants.has(attempt.attemptId)
+                ? { extensionGrant: appliedGrants.get(attempt.attemptId)! }
+                : {}),
+            })),
+          });
+        if (message.type === "direct_prepare")
+          transport.emit({
+            version: 1,
+            type: "direct_ready",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+          });
+        if (message.type === "direct_start") {
+          requestDigest = message.descriptorDigest;
+          executionClock = {
+            startedAtMs: offset + clock,
+            durationMs: softMs,
+            deadlineMs: offset + clock + softMs,
+          };
+          transport.emit({
+            version: 1,
+            type: "start_ack",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: requestDigest,
+            state: "running",
+            executionClock,
+          });
+        }
+        const type = (message as { type: string }).type;
+        if (type === "status_request") {
+          const request = message as unknown as SoftDeadlineStatusRequest;
+          statusRequests.push(request);
+          input.onStatusRequest?.(request, (verdict) => respondOn(transport, request, verdict));
+        } else if (type === "extension_grant") {
+          const grant = message as unknown as SoftDeadlineExtensionGrant;
+          extensionGrants.push(grant);
+          const applied: SoftDeadlineInventoryGrant = {
+            attemptId: grant.attemptId,
+            descriptorDigest: grant.descriptorDigest,
+            agentIncarnation: grant.agentIncarnation,
+            nonce: grant.nonce,
+            producerSeq: grant.producerSeq,
+            milestoneSeq: grant.milestoneSeq,
+            grantId: grant.grantId,
+            extensionMs: grant.extensionMs,
+          };
+          appliedGrants.set(grant.attemptId, applied);
+          if (input.acknowledgeExtension === false) return;
+          transport.emit({
+            version: 1,
+            type: "extension_ack",
+            ...applied,
+          });
+        }
+      },
+    });
+    setupFixture = f;
+    await f.manager.poll();
+    await until(() => f.registry.environment.status === "ready");
+    f.registry.reserve();
+    const abort = new AbortController();
+    const completion = f.manager
+      .execute({
+        ...computeInput(await evidence(), abort.signal),
+        executionTimeoutMs: softMs,
+        onExecutionAdmitted: (remaining) => {
+          softDeadlineAt ??= clock + remaining;
+        },
+        onExecutionExpired: () => {
+          expired += 1;
+        },
+      })
+      .catch((error: unknown) => error);
+    await until(
+      () =>
+        executionClock !== undefined && f.registry.reservations[0]!.state === "RUNNING" && softDeadlineAt !== undefined,
+    );
+    await flush();
+    return { f, abort, completion };
+  };
+  const { f, abort, completion } = await setup().catch(async (error: unknown) => {
+    try {
+      await setupFixture?.manager.stop().catch(() => {});
+    } finally {
+      restoreTimers();
+    }
+    throw error;
   });
-  await f.manager.poll();
-  await until(() => f.registry.environment.status === "ready");
-  f.registry.reserve();
-  const abort = new AbortController();
-  const completion = f.manager
-    .execute({
-      ...computeInput(await evidence(), abort.signal),
-      executionTimeoutMs: softMs,
-      onExecutionAdmitted: (remaining) => {
-        softDeadlineAt ??= clock + remaining;
-      },
-      onExecutionExpired: () => {
-        expired += 1;
-      },
-    })
-    .catch((error: unknown) => error);
-  await until(
-    () =>
-      executionClock !== undefined && f.registry.reservations[0]!.state === "RUNNING" && softDeadlineAt !== undefined,
-  );
-  await flush();
   const fireDue = async (): Promise<void> => {
     for (;;) {
       const next = [...timers.values()]
@@ -10045,8 +10068,7 @@ async function softDeadlineExecution(
         await f.manager.stop().catch(() => {});
         await flush();
       } finally {
-        clearTimeoutSpy.mockRestore();
-        setTimeoutSpy.mockRestore();
+        restoreTimers();
       }
     },
   };
@@ -10214,6 +10236,126 @@ test("#268 a terminal SSH result during the soft-deadline decision completes nor
     expect(run.extensionGrants).toHaveLength(0);
     expect(run.statusRequests).toHaveLength(1);
     expect(run.messageTypes().filter((type) => type === "direct_start")).toHaveLength(1);
+  } finally {
+    await run.dispose();
+  }
+});
+
+test("#432 a result-first terminal result just past the soft deadline opens the decision window and is accepted without extending", async () => {
+  const progressEvents: Readonly<Record<string, unknown>>[] = [];
+  const run = await softDeadlineExecution({
+    onStatusRequest: () => {},
+    logAttemptEvent: (event, fields) => {
+      if (event === "compute_attempt_progress_decision") progressEvents.push(fields);
+    },
+  });
+  try {
+    const soft = run.softDeadlineAt();
+    await run.setClockWithoutFiringTimers(soft + 1);
+    expect(run.pendingTimerDueTimes()).toContain(soft);
+    expect(run.statusRequests).toHaveLength(0);
+    run.deliverResult();
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).toMatchObject({ kind: "analysis_completed" });
+    expect(run.expired()).toBe(0);
+    expect(run.cancels()).toHaveLength(0);
+    expect(run.extensionGrants).toHaveLength(0);
+    expect(
+      progressEvents.some(
+        (event) =>
+          event.stage === "request" && event.softDeadlineAtMs === soft && event.decisionDeadlineAtMs === soft + 15_000,
+      ),
+    ).toBeTrue();
+    await run.flush();
+    expect(run.pendingTimerDueTimes()).toHaveLength(0);
+  } finally {
+    await run.dispose();
+  }
+});
+
+test("#432 timer-first and result-first terminal results at the soft deadline produce the same accepted outcome", async () => {
+  const runScenario = async (timerFirst: boolean) => {
+    const run = await softDeadlineExecution({ onStatusRequest: () => {} });
+    try {
+      const soft = run.softDeadlineAt();
+      if (timerFirst) {
+        await run.advanceTo(soft);
+        expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+        run.deliverResult();
+      } else {
+        await run.setClockWithoutFiringTimers(soft + 1);
+        run.deliverResult();
+        expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+      }
+      const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+      return {
+        outcome,
+        expired: run.expired(),
+        cancels: run.cancels().length,
+        extensionGrants: run.extensionGrants.length,
+        statusRequests: run.statusRequests.length,
+        pendingTimers: run.pendingTimerDueTimes().length,
+      };
+    } finally {
+      await run.dispose();
+    }
+  };
+  const resultFirst = await runScenario(false);
+  const timerFirst = await runScenario(true);
+  expect(resultFirst.outcome).toMatchObject({ kind: "analysis_completed" });
+  expect(timerFirst.outcome).toMatchObject({ kind: "analysis_completed" });
+  expect(resultFirst.outcome).toEqual(timerFirst.outcome);
+  for (const run of [resultFirst, timerFirst]) {
+    expect(run.expired).toBe(0);
+    expect(run.cancels).toBe(0);
+    expect(run.extensionGrants).toBe(0);
+    expect(run.statusRequests).toBe(1);
+    expect(run.pendingTimers).toBe(0);
+  }
+});
+
+test.each([
+  ["at", 0],
+  ["after", 1],
+] as const)("#432 a result-first terminal result %s the decision cutoff still expires without opening a decision window", async (when, offset) => {
+  const run = await softDeadlineExecution({ onStatusRequest: () => {} });
+  try {
+    const soft = run.softDeadlineAt();
+    await run.setClockWithoutFiringTimers(soft + 15_000 + offset);
+    run.deliverResult();
+    expect(await softDeadlineWait(() => run.expired() === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(0);
+    expect(run.extensionGrants).toHaveLength(0);
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(run.pendingTimerDueTimes()).toHaveLength(0);
+  } finally {
+    await run.dispose();
+  }
+});
+
+test.each([
+  ["at", 0],
+  ["after", 1],
+] as const)("#432 an unacknowledged extension cutoff still expires when a terminal result arrives %s the cutoff", async (when, offset) => {
+  const run = await softDeadlineExecution({ onStatusRequest: () => {}, acknowledgeExtension: false });
+  try {
+    const soft = run.softDeadlineAt();
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    run.respond("running");
+    expect(await softDeadlineWait(() => run.extensionGrants.length === 1)).toBeTrue();
+    await run.flush();
+    expect(run.expired()).toBe(0);
+    expect(run.pendingTimerDueTimes()).toContain(soft + 15_000);
+    await run.setClockWithoutFiringTimers(soft + 15_000 + offset);
+    run.deliverResult();
+    expect(await softDeadlineWait(() => run.expired() === 1)).toBeTrue();
+    expect(run.extensionGrants).toHaveLength(1);
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(run.pendingTimerDueTimes()).toHaveLength(0);
   } finally {
     await run.dispose();
   }
