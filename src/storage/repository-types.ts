@@ -1425,10 +1425,11 @@ export interface QueuedCiEvidence extends Partial<CiProofFields> {
   readonly ciApprovalWaiting: boolean;
 }
 /**
- * What holds a review on CI, shared by the Overview lanes and the CLI wait reason.
+ * What holds a review on CI for the Overview lanes.
  * A v1 FAILURE/ERROR rollup outranks unfinished activity; legacy rows keep their old order.
- * APPROVAL_WAITING outranks running checks; only a settled FAILED is a named wait reason;
- * CANCELLED keeps its existing Inactive placement without a reason. CI Off never holds.
+ * APPROVAL_WAITING outranks running checks; FAILED moves a held review to Inactive as the
+ * CI FAILED gate, and CANCELLED keeps its existing Inactive placement; neither names a wait
+ * reason. CI Off never holds.
  */
 export type QueuedCiHold = "APPROVAL_WAITING" | "FAILED" | "CANCELLED";
 export function queuedCiHold(evidence: QueuedCiEvidence): QueuedCiHold | undefined {

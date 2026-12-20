@@ -1939,8 +1939,9 @@ function ciDisplayEvidenceCurrent(
 /**
  * Queued jobs that would be claim candidates but for the remote source-preparation bound on
  * every eligible environment. Read-only: it shares the claim's candidate predicates and compute
- * projections, and never claims, reserves or releases anything. A fixed number of reads,
- * whatever the number of subjects; any other or unknown obstacle names no reason.
+ * projections, and never claims, reserves or releases anything. Non-candidates are discarded
+ * before any environment projection; a fixed number of reads, whatever the number of subjects;
+ * any other or unknown obstacle names no reason.
  */
 export function queuedSourcePreparationWaits(
   database: ParangDatabase,
@@ -1948,25 +1949,7 @@ export function queuedSourcePreparationWaits(
   at: string = now(),
 ): ReadonlySet<string> {
   if (subjects.length === 0) return new Set();
-  const environments = new ComputeEnvironmentStore(database);
-  if (environments.admissionHold().held) return new Set();
-  // Claim first frees undispatched reservations. Until then the capacity
-  // snapshot may understate available lanes; don't assert an exclusive cause.
-  if (
-    database.sqlite
-      .query(`SELECT 1 FROM compute_environment_reservations ${RECLAIMABLE_UNDISPATCHED_SQL} LIMIT 1`)
-      .get(at)
-  )
-    return new Set();
-  const eligible = environments.listEligible(at);
-  // Nothing has a free lane: the wait is for capacity, not for preparation.
-  if (eligible.length === 0) return new Set();
-  const preparations = environments.remotePreparations();
-  const blocked = subjects.filter((subject) =>
-    eligible.every((environment) => !preparations.hasRoom(environment.id, subject.repositoryId)),
-  );
-  if (blocked.length === 0) return new Set();
-  return new Set(
+  const claimCandidates = new Set(
     database.sqlite
       .query<{ id: string }, [string, string]>(
         `SELECT review_jobs.id FROM review_jobs
@@ -1986,9 +1969,30 @@ export function queuedSourcePreparationWaits(
           AND ${CLAIM_QUEUE_HOLDS_SQL}
           AND ${CLAIM_AUTHORITY_SQL}`,
       )
-      .all(JSON.stringify(blocked.map((subject) => subject.id)), at)
+      .all(JSON.stringify(subjects.map((subject) => subject.id)), at)
       .map((row) => row.id),
   );
+  if (claimCandidates.size === 0) return new Set();
+  const environments = new ComputeEnvironmentStore(database);
+  if (environments.admissionHold().held) return new Set();
+  // Claim first frees undispatched reservations. Until then the capacity
+  // snapshot may understate available lanes; don't assert an exclusive cause.
+  if (
+    database.sqlite
+      .query(`SELECT 1 FROM compute_environment_reservations ${RECLAIMABLE_UNDISPATCHED_SQL} LIMIT 1`)
+      .get(at)
+  )
+    return new Set();
+  const eligible = environments.listEligible(at);
+  // Nothing has a free lane: the wait is for capacity, not for preparation.
+  if (eligible.length === 0) return new Set();
+  const preparations = environments.remotePreparations();
+  const blocked = subjects.filter(
+    (subject) =>
+      claimCandidates.has(subject.id) &&
+      eligible.every((environment) => !preparations.hasRoom(environment.id, subject.repositoryId)),
+  );
+  return new Set(blocked.map((subject) => subject.id));
 }
 
 /**
