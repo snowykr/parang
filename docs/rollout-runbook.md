@@ -42,7 +42,7 @@ warning and ignores them; the dashboard's repository list (or
 `parang repo list --json`) shows what the database holds.
 ### Stop and requeue work on a disabled worker
 
-SDK and version upgrades of residents are covered in [Upgrading from 0.5.7 to 0.5.8](#upgrading-from-057-to-058). A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state and verify a successful handshake and journal reconciliation before restoring capacity.
+SDK and version upgrades of residents are covered in [Upgrading from 0.5.7 to 0.5.8](#upgrading-from-057-to-058). A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state; verify a successful handshake and journal reconciliation, and actual readiness with `parang review-agent probe --readiness` against that same resident, before restoring capacity. The readiness probe never stops, restarts or replaces the resident.
 
 Use HTTPS or localhost for Web Locks. Do not use this action to recover a crashed or disconnected worker. Reconnect the original worker and reconcile its journal first. While termination is being checked, no other review of that PR can start, even on a new commit. Lost termination evidence can block the PR indefinitely.
 
@@ -130,24 +130,54 @@ progress checker, SSH through a nonce-bound `status_request` sent to the owning
 resident, which keeps a pre-authorized bounded hold for the check. Only a
 `running` verdict with `qualifying_progress` for a still-live claim and matching
 immutable descriptor, incarnation, PR/request/description/policy, with no Stop or
-supersession and an authenticated response within the window, receives the one
-controller-authorized extension of 1,800,000 ms (30 minutes). The extension
-deadline is always anchored at the original soft deadline, never at response
-time. There is no second extension and no extra decision window at the hard cap,
-so the absolute bound is the configured deadline plus 30 minutes (90 minutes by
-default). The immutable clock survives worker restart and reconnect; a reconnect
-replays the same grant without granting again, while a controller restart that
-finds an applied grant without its monotonic state logs
+supersession and an authenticated response before the window's hard cutoff,
+receives the one controller-authorized extension of 1,800,000 ms (30 minutes).
+The extension deadline is always anchored at the original soft deadline, never
+at response time. There is no second extension and no extra decision window at
+the hard cap, so the absolute bound is the configured deadline plus 30 minutes
+(90 minutes by default). The cutoff is enforced with fresh monotonic time,
+including time spent revalidating live identity and waiting on storage; an
+authorization or grant resolving at or after it is rejected as
+`expired_decision_window` and not applied, and a Local grant already recorded
+before the cutoff remains history but is not applied once the runtime cutoff
+has elapsed. The immutable clock survives worker restart and reconnect; a
+reconnect replays the same grant without granting again, while a controller
+restart that finds an applied grant without its monotonic state logs
 `compute_attempt_extension_state_lost` and cancels through the existing drain
 path instead of re-granting or resetting the deadline. Stop, expired lease,
 head/base/request/policy supersession, PR closure and terminal results keep
-priority: a terminal result during the check follows normal completion without
-an extension. `stale` (`no_qualifying_progress`), `unknown` (`missing`,
+priority: a terminal result that arrives after the soft deadline but before the
+15-second cutoff opens the same decision window before settling and completes
+without an extension; a terminal result at or after the cutoff expires without
+one. `stale` (`no_qualifying_progress`), `unknown` (`missing`,
 `uncorrelatable`, `producer_stale`, `unreachable`), no response, or an
 invalid/expired decision uses the existing cancellation path without an
 extension. A review that still exceeds its effective deadline keeps the
 existing `review_session_stale` retry rules, and the timeout detail includes
-`progressReason` when one was observed.
+`progressReason` when one was observed. For a remote review, the manager hands
+off the absolute post-result deadline it confirmed for the result: the soft
+deadline, the bounded decision window, or the extension hard cap only once the
+resident acknowledged the grant (`extension_ack`). An unacknowledged durable
+grant is history and does not extend the publication deadline; the result
+keeps only the soft deadline plus the decision window. This deadline bounds
+post-result verification and publication. The last synchronous deadline check
+runs under the publication POST fence's writer lock after the DB fence write
+and immediately before the transaction COMMIT; Local publication rechecks its
+confirmed execution deadline the same way. If it finds the deadline expired,
+the transaction rolls back the fence and defers publication in pre-POST state
+without a POST. A failed COMMIT likewise leaves no durable fence and stays on
+the pre-POST transient retry path (`publication_prepost_transient`). Only a
+successful COMMIT confirms the durable POST fence: a delay in that COMMIT
+itself, including fsync, does not make the confirmed fence an unsent
+pre-POST retry, and one POST is attempted immediately. Any failure after
+the committed fence is ambiguous and reconciliation-only, never an automatic
+second POST.
+Expiry detected during post-result verification or before the fence COMMIT
+defers as `review_session_stale` with the ordinary 60-second retry rather than
+aborting as `controller_context_lost`; once the fence COMMIT succeeds, a later
+expiry does not turn the attempted POST into a deferral or a second attempt. A
+completed result on a live claim is retained until an accepted or negative
+receipt exists.
 
 Qualifying progress is host-observed and deduplicated, never inferred from model
 claims or arbitrary traffic. The isolated review process writes a bounded
@@ -194,12 +224,13 @@ hard cap), PR closure, claim revocation, and worker shutdown abort active
 analysis. The host awaits session settlement before workspace cleanup, and the
 supervisor requires descendant drain proof and output EOF before acknowledging
 completion. Cancellation sends SIGTERM and escalates after 250 milliseconds;
-that grace is not a cleanup completion guarantee. Drain/cleanup and remote API
-responses can extend total elapsed time beyond the deadline. There is no normal
-service runtime limit in either supported worker unit. On an explicit service
-stop, both system and user units instead apply a 90-second stop budget with
-`KillMode=control-group`; forced termination at that boundary must not be treated
-as successful drain or permission to delete an unproven workspace.
+that grace is not a cleanup completion guarantee. Drain/cleanup can extend
+total elapsed time beyond the deadline; post-result remote verification and
+publication are bounded by the manager-confirmed post-result deadline. There is
+no normal service runtime limit in either supported worker unit. On an explicit
+service stop, both system and user units instead apply a 90-second stop budget
+with `KillMode=control-group`; forced termination at that boundary must not be
+treated as successful drain or permission to delete an unproven workspace.
 
 A review that a worker shutdown interrupts is not a result. Unless its review
 POST was already fenced (that case is left to publication reconciliation), the
@@ -1090,7 +1121,18 @@ closed pull request still ends its queued and running reviews:
 CI** on), `pull_request_closed` when the worker running the review sees it first.
 Completed-review discovery and webhooks, which also end them as
 `pull_request_closed` in a repository that is on, do not read a repository that
-is off or removed. `repo
+is off or removed. Completed-review discovery also re-reads a non-manual
+`pull_request_closed` job's ended pull request until a verified observation
+whose pull request read began after the job finished is recorded. A snapshot row
+alone never retires this terminal discovery seed: a terminal snapshot recorded
+before the job finished, or a legacy row whose `observed_at` is storage write
+time without verified GET-start provenance, cannot suppress the re-read.
+Discovery captures `observedAt` before the GET and records verified observations
+as `review.completed_state_observed` or `review.completed_not_resolved` audit
+evidence. A terminal observation (merged, or stale `closed`, `merged` or
+`merged_with_fix`) retires the non-manual closed seed across heads; other
+observations match the job's head. That snapshot read has its own bounded
+budget, separate from the closure probe, and stops on worker shutdown. `repo
 remove` keeps history and requests known webhook cleanup; webhook intent can
 remain pending until the normal reconciliation loop succeeds. `repo add` (or the
 dashboard add form) lists a removed repository again with the same id, settings,
@@ -1272,9 +1314,9 @@ request at admission or after the analysis fails with a transient GitHub error
 such as a 502 or a timeout (`github_unavailable`), is deferred and run again
 until its evidence has had three such runs, and then fails visibly with that
 code and the Retry button. A run stopped by its deadline waits 60 seconds
-before it runs again, except when the deadline fires in the publication step and
-that step returns without posting: then it is queued again after about a second
-(or at the retry time of the publication intent the run deferred). A
+before it runs again, including when the deadline fires during post-result
+verification or publication preflight; a publication intent deferred under its
+own budget without a deadline expiry keeps its own retry time. A
 failed publication check or GitHub read waits 60 seconds, so its three runs span
 a few minutes. A finished analysis is not kept across such a
 deferral: the next run analyses again. A failed analysis is reported with its
@@ -1679,6 +1721,9 @@ controller:
    proves a resident only while a `review-agent serve` process of that account
    is running (see
    [Checking a resident after an upgrade](#checking-a-resident-after-an-upgrade)).
+   `parang review-agent probe --readiness` is new in this build, requires a
+   running resident and performs the actual readiness check described there; it
+   never prints a synthetic hello when no resident is running.
 5. Update the controller and continue only when it runs 0.5.8.
    - User units: `parang update --to v0.5.8 --yes` (not `--now`) only schedules
      the update; wait until `parang update --status` reports `completed` and
@@ -1690,8 +1735,18 @@ controller:
      same 0.5.8 build; start only the control plane, confirm the schema 124
      migration and stable startup, then start the worker.
 6. Second verification, through the controller. Once the controller has
-   started the 0.5.8 resident, repeat the probe of step 4: with a resident
-   running it must succeed against it. For enabled Local, wait until
+   started the 0.5.8 resident, verify it with
+   `parang review-agent probe --readiness` from the new entrypoint and the same
+   roots as step 4. It must succeed against that same resident: it reruns the
+   executor preparation and sandbox/provider check, matches build, SDK, policy,
+   environment, capabilities and configured preset, and confirms the same
+   `agentId` and incarnation without stopping, restarting or replacing the
+   resident. Ordinary `parang review-agent probe` remains the installed-CLI,
+   compatibility and GitHub-login check; it does not run the readiness check.
+   If readiness fails, the resident is left running and the fault must be
+   recovered manually (fix the reported Git, disk, namespace/provider or build
+   condition, or drain and stop the resident as in step 3 to switch it); the
+   probe never restarts or replaces it. For enabled Local, wait until
    `parang env show local` reports `ready` after worker startup. Local is
    checked automatically; `env test` only accepts SSH environments.
    For each SSH environment, read the current revision with `parang env show <id>`,
@@ -1735,7 +1790,26 @@ Rollback keeps the controller, worker and every resident on one build and SDK:
 
 ### Checking a resident after an upgrade
 
-Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. When no resident is listening, the probe does not start one and does not fail for that reason: it prints the probing CLI's own handshake, which proves only the installed version and SDK. Confirm that a `review-agent serve` process of that account is running before treating a successful probe as resident evidence. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match; the required capability set includes `review_progress_extension_v1`. If just one revision is known, the probe cannot verify the build and fails. An older resident without `review_progress_extension_v1` is reported as incompatible, and the controller rejects it as `agent_incompatible`. The probe never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
+Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. When no resident is listening, this probe does not start one and does not fail for that reason: it prints the probing CLI's own handshake, which proves only the installed version and SDK. Use `parang review-agent probe --readiness` for the actual readiness check; `--readiness` must immediately follow `probe`, and the remaining flags are the same roots as attach. Confirm that a `review-agent serve` process of that account is running before treating a successful probe as resident evidence. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match; the required capability set includes `review_progress_extension_v1`. If just one revision is known, the probe cannot verify the build and fails. An older resident without `review_progress_extension_v1` is reported as incompatible, and the controller rejects it as `agent_incompatible`. The probe never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
+
+`parang review-agent probe --readiness` exists only in the new build and
+requires a running resident. Without one it fails and prints no hello; it never
+starts `serve` and never prints a synthetic hello. It skips the GitHub login
+check, reruns the full executor preparation and sandbox/provider probe even
+while the resident is alive, verifies build, SDK, environment, review policy,
+required capabilities and configured preset, and handshakes twice to require
+the same `agentId` and incarnation. On success it prints exactly one resident
+hello JSON line. It never stops, restarts or replaces the resident: it uses its
+own private `agent.probe.lock`, leaves `agent.lock` and existing resident
+connections untouched, and reports a resident changed between its handshakes as
+a failure. Over SSH or WSL it runs the fixed `review-agent probe --readiness`
+command with a private pinned known-hosts file, a 16 KiB output limit and a
+timeout of up to 300 seconds; raw stderr and provider diagnostics are not
+returned. A readiness failure leaves the executor blocked or quarantined and is
+recovered manually by fixing the reported Git, disk, namespace/provider or
+build condition; if the entrypoint or resident is an older build, switch it to
+the matching new build as in the upgrade steps. The probe never performs that
+recovery or replaces the resident.
 
 For local provisioning failures, read the probe's second stderr line for the failing check, path and system error code when available. A missing GJC directory requires provisioning the worker's provider directory, not changing a socket or deleting a journal. Check root ownership, socket permissions and the configured root manifest separately.
 
@@ -1747,10 +1821,12 @@ Correlate the run ID with the reservation's claim token and the resident journal
 - `controller_preparation_drain_unresolved` means a controller-side cache writer could not prove it had stopped. If the attempt still owns its undispatched claim, the controller ends it with that code and schedules no retry. If the reaper already won, `controller_preparation_timeout` remains the run outcome, including on terminal fourth expiry; any scheduled or active successor is unchanged. The late diagnosis is an audit event, not another failed run or another notification. The worker retains the repository cache lock in either case. Only that attempt owns the terminal outcome: any later job that finds the same repository's cache still held defers as `controller_repository_cache_held` with a 60-second backoff. That deferral is nonterminal and uncounted — no failure notification, no fault, and no spent preparation budget — and a job for a different repository is unaffected. Recover the held cache only after the supervised stop and native descendant verification below; unrelated caches continue normally.
 - A descriptor records what was offered. A supervisor heartbeat can come from Git source preparation. Neither records a review start.
 - `not_started` proves no supervised child launched; `supervisor_drained` proves physical termination. Neither receipt by itself says whether the resident recorded a result or whether logical start admission occurred. Reconciliation checks the resident's terminal record and result digest separately. An absent row (`unknown`) is not a no-result receipt.
-- An `environment_fault` blocks new placement on that worker session. It does not cancel healthy siblings. An ordinary reconnect can resume supervision without restoring placement. Once outstanding supervision and delivery are finished, request a fresh operator probe; admission requires a compatible agent and successful journal reconciliation.
+- An `environment_fault` blocks new placement on that worker session and does not cancel healthy siblings. The quarantine survives ordinary reconnects and a coordinator restart on the same environment revision and agent; journal reconciliation or an ACK and a compatible hello never clear it by themselves; a later healthy attachment only arms a separate readiness revalidation, which clears the quarantine only after the pinned `parang review-agent probe --readiness` check succeeds against the same resident (same `agentId` and incarnation, with the full preparation and sandbox/provider probe). Automatic revalidation retries with bounded exponential backoff (1 second doubling to a 60-second cap), and a failed check keeps the session blocked with `Executor capability revalidation failed`. An explicit operator probe preempts that backoff but also keeps the quarantine until readiness succeeds, and a failed explicit probe schedules no automatic retry. The probe never stops, restarts or replaces the resident, and readiness requires the new build; a persistent readiness failure needs manual recovery. Admission requires a compatible agent, successful journal reconciliation and no unresolved quarantine. A quarantine already cleared by a successful readiness verification is not recreated from the old negative receipt on restart.
+- An `authorization_expired` negative result is deferred as `review_analysis_failed`, not as an `environment_fault`; it does not quarantine the session. Its slot stays occupied until an authenticated drained ACK or reconciliation snapshot supplies the exact typed drain receipt; a receipt-less ACK or snapshot does not release it.
+- A stalled agent frame write is detected after a bounded write timeout of up to 30 seconds (capped below the maximum authorization lease), not by the remaining lease, and detaches only that exact attachment as `attachment_write_timeout`, even while a poll is waiting on the write; healthy receives do not prevent it, and it does not quarantine the environment. The timeout is not shortened to the remaining lease: when 1 second remains, the resident authorization lease can expire first (`authorization_expired`), so detach before lease expiry is not guaranteed.
 - `Review result rejected: commit binding (baseSha)` or `(headSha)` means the analysis returned but failed validation against that attempt's commits. `resultRejection` in the controller's attempt detail and log records the rule and, for commit binding, the field. `invalid_result` identifies other validation failures. Neither diagnosis permits publishing the result or rewriting its commits. A generic `Remote analysis process failed` without this metadata does not establish a specific cause, especially on older attempts. A later successful retry does not change that evidence.
-- A matching accepted or negative result has its own receipt. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
-- For `review_session_stale`, inspect `review_execution_extension_decisions_v1` for the exact claim (`outcome`, `reason`, `producer_seq`, `milestone_seq`, `decided_at_ms`, `base_deadline_ms`, `extended_deadline_ms`) and the remote worker's `compute_attempt_progress_decision` event (`verdict`, `reason`, `phase`, `producerSeq`, `milestoneSeq`, `milestoneAgeMs`, `decisionAtMs`, `softDeadlineAtMs`, and grant/hard-deadline fields). `compute_attempt_extension_ack` confirms application (including via reconciliation); `compute_attempt_extension_state_lost` means the controller lost its monotonic grant state across a restart and preserves cancellation rather than granting again. A `stale`/`no_qualifying_progress`, `unknown`/`missing`/`producer_stale`, or no-response rejection is a bounded decision observation, not proof of a stalled or dead process; none extends the execution.
+- A matching accepted or negative result has its own receipt. The acknowledgement wait is bounded by the review abort/deadline; a stalled ACK leaves the durable receipt replayable. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
+- For `review_session_stale`, inspect `review_execution_extension_decisions_v1` for the exact claim (`outcome`, `reason`, `producer_seq`, `milestone_seq`, `decided_at_ms`, `base_deadline_ms`, `extended_deadline_ms`) and the remote worker's `compute_attempt_progress_decision` event (`verdict`, `reason`, `phase`, `producerSeq`, `milestoneSeq`, `milestoneAgeMs`, `decisionAtMs`, `softDeadlineAtMs`, and grant/hard-deadline fields). `compute_attempt_extension_ack` confirms application (including via reconciliation); `compute_attempt_extension_state_lost` means the controller lost its monotonic grant state across a restart and preserves cancellation rather than granting again. A `stale`/`no_qualifying_progress`, `unknown`/`missing`/`producer_stale`, or no-response rejection is a bounded decision observation, not proof of a stalled or dead process; none extends the execution. `expired_decision_window` means the decision resolved at or after the 15-second cutoff and was not applied; a Local grant already recorded before the cutoff remains history but is not applied after it. An unacknowledged extension grant remains history only and does not extend the post-result publication deadline.
 
 For an exact run with `controller_preparation_timeout`, look for its late-drain diagnosis on a read-only controller database connection. Bind `:attempt_id` to the original run ID (the old reservation's claim token), not the job ID or current claim:
 
@@ -1763,7 +1839,7 @@ WHERE reconciliation_key = 'review.controller_preparation_drain_unresolved:' || 
 
 This event records when the controller learned it could not verify drain. No event does not prove drain, and a `RELEASED` descriptorless reservation is not native drain proof. For either an unresolved-drain run outcome or its late audit event, identify the affected controller review worker from the attempt journal. Stop that worker under supervision and verify its native descendants have stopped before restarting it. Check the current job and any successor before requesting another review; do not manually rewrite the settled timeout or reset its retry budget. Do not unlink the lock file, discard the cache, or release pins to bypass drain verification.
 
-In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. GitHub read and controller source failures can occur before a descriptor exists (`remote review preparation failed`). On the resident, `agent_source_failures` in its private `attempts.sqlite` records the first source preparation failure for the exact descriptor, with a fixed kind (below) and local observation time in epoch milliseconds. These records contain no exception text or source bytes. `agent_preparation_failures`, where it exists, describes the bundle transfer used before 0.5.5. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
+In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. `remote review preparation failed` logs a controller `stage` of `github_identity_or_pr`, `github_snapshot`, `github_source_identity` or `controller_source` (GitHub read and controller source failures can occur before a descriptor exists), or the manager's `pre_dispatch`, `session_readiness` or `descriptor`; a preparation error without a stage is logged as `descriptor`. `compute_attempt_first_failure` carries the manager's bounded `stage` (`pre_dispatch`, `session_readiness` or `descriptor`) only for an early preparation failure, with bounded session state (`ready`, `hasChannel`, `hasHello`, `agentIncarnationMatch`, `attachment`) on `session_readiness`; the later attempt-failure form logs `phase` instead. On the resident, `agent_source_failures` in its private `attempts.sqlite` records the first source preparation failure for the exact descriptor, with a fixed kind (below) and local observation time in epoch milliseconds. These records contain no exception text or source bytes. `agent_preparation_failures`, where it exists, describes the bundle transfer used before 0.5.5. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
 
 A worker that cannot fetch the review source reports one of three kinds, shown as the attempt's first failure reason:
 
@@ -2366,9 +2442,10 @@ After a crash, an unexpired claim remains protected until its lease expires;
 process exit alone does not prove a formal review was absent. GitHub completion
 observation remains authoritative. A thrown runtime failure and lease recovery
 (`runtime_recovery`) are not retried automatically. A failed analysis before
-the POST (`review_analysis_failed`: the review process exited non-zero or
-overran its output budget, or its result was malformed, cited source it does
-not hold or could not be rendered) runs again a minute later as a new claim
+the POST (`review_analysis_failed`: the review process exited non-zero,
+overran its output budget, the resident reported an expired authorization lease,
+or its result was malformed, cited source it does not hold or could not be
+rendered) runs again a minute later as a new claim
 with its own checkout and critics, sharing at most three runs with a deadline
 overrun (`review_session_stale`); the job then fails with the code of its last
 run. A failed pre-POST GitHub read, checkout fetch or publication check
@@ -2517,10 +2594,12 @@ and run with an active lease. `SUPERSEDED_PRE_POST` means the pair validates, it
 exact owner job ended `CANCELLED`/`head_changed` with the run ended `CANCELLED`
 (`claim_cancelled`/`head_changed`), and current evidence shows another head on
 the same pull request with no active request or live work on the pair's head;
-the other-head evidence is an uncleared review request, or, when that request
-has been cleared, a live `QUEUED`/`RUNNING` job on another head. If the
-other-head request was cleared and no newer job is live, the validated pair is
-`UNKNOWN`, not `SUPERSEDED_PRE_POST`. `UNKNOWN` is reserved for validated pairs
+live work here is a `QUEUED` job, or a `RUNNING` job with a claim token, an
+unexpired lease and a `RUNNING` review run. The other-head evidence is an
+uncleared review request, or, when that request has been cleared, live work on
+another head. A `RUNNING` row without all three running conditions is not live
+work. If the other-head request was cleared and no newer job is live, the
+validated pair is `UNKNOWN`, not `SUPERSEDED_PRE_POST`. `UNKNOWN` is reserved for validated pairs
 whose liveness or supersession cannot otherwise be established (for example a
 returned head A→B→A), not for pairs that fail validation. When identity,
 provenance or ownership evidence is missing or conflicting (for example missing
@@ -2777,7 +2856,10 @@ An SSH resident must advertise the new required capability
 `review_progress_extension_v1` and implement the nonce-bound progress/extension
 messages; an older resident is rejected as `agent_incompatible` and cannot take
 reviews. `parang review-agent probe` checks the same required capability set,
-build and policy. The resident journal also gains immutable
+build and policy; against a running resident,
+`parang review-agent probe --readiness` performs the actual readiness check
+(new in this build, rerunning preparation without stopping or replacing the
+resident). The resident journal also gains immutable
 `agent_execution_extension_grants` and bounded
 `agent_execution_extension_rejections` tables. Use the existing
 [update](#updating) or [manual shared-database upgrade](#manual-shared-database-upgrades)
@@ -2785,8 +2867,10 @@ procedure with the paired resident switch below. `parang update` moves only the
 controller's user units, never an SSH resident: drain, stop both roles, retain a
 consistent backup, put controller and worker on the same build, update every SSH
 resident to that build, terminate its old `review-agent serve` process so the
-controller starts the new build, then verify `parang review-agent probe`,
-`env test` and Local readiness before restoring lanes. Keep resident runtime-root
+controller starts the new build, then verify
+`parang review-agent probe --readiness` against the running resident, `env test`
+and Local readiness before restoring lanes. A failed readiness check keeps the executor blocked and is
+recovered manually; the probe never restarts or replaces the resident. Keep resident runtime-root
 and workspace copies from before the switch and restore them with the matching
 build; do not run an older resident against roots used by the new build. There
 is no mixed-version operation.

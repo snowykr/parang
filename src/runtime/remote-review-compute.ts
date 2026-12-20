@@ -76,23 +76,52 @@ export interface RemoteReviewDelivery {
 }
 
 export type RemoteReviewNegativeOutcome =
-  | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
-  | { readonly kind: "pr_checkout_rejected"; readonly reason: string }
+  | {
+      readonly kind: "checkout_policy_blocked";
+      readonly checkoutPolicyBlock: CheckoutPolicyBlock;
+      readonly postResultDeadlinePerfNow?: number;
+    }
+  | {
+      readonly kind: "pr_checkout_rejected";
+      readonly reason: string;
+      readonly postResultDeadlinePerfNow?: number;
+    }
   | {
       readonly kind: "analysis_process_failed";
       readonly reason: string;
       /** Present only for a closed worker-side result rejection; `reason` is then derived from it. */
       readonly resultRejection?: ReviewResultRejection;
+      readonly postResultDeadlinePerfNow?: number;
     }
-  | { readonly kind: "controller_rejected_analysis"; readonly reason: string }
-  | { readonly kind: "environment_fault"; readonly reason: string };
+  | {
+      readonly kind: "controller_rejected_analysis";
+      readonly reason: string;
+      readonly postResultDeadlinePerfNow?: number;
+    }
+  | {
+      readonly kind: "authorization_expired";
+      readonly reason: string;
+      readonly postResultDeadlinePerfNow?: number;
+    }
+  | {
+      readonly kind: "environment_fault";
+      readonly reason: string;
+      readonly postResultDeadlinePerfNow?: number;
+    };
 
+/**
+ * `postResultDeadlinePerfNow` is the absolute `performance.now()` deadline the
+ * manager confirmed for the handed-off result: the soft cap, the bounded
+ * decision window, or the ACK-applied extension hard cap. Never inferred from
+ * grant history, and never persisted with a negative receipt.
+ */
 export type RemoteReviewOutcome =
   | {
       readonly kind: "analysis_completed";
       readonly stdout: string;
       readonly result: ReviewAgentResult;
       readonly delivery: RemoteReviewDelivery;
+      readonly postResultDeadlinePerfNow?: number;
     }
   | RemoteReviewNegativeOutcome;
 
@@ -101,9 +130,13 @@ export class RemoteReviewEnvironmentError extends Error {
   override readonly name = "RemoteReviewEnvironmentError";
 }
 
+/** Bounded preparation stage carried with a controller-side failure for log attribution. */
+export type RemoteReviewPreparationStage = "pre_dispatch" | "session_readiness" | "descriptor";
+
 /** A controller-only failure before any remote protocol request is authorized. */
 export class RemoteReviewPreparationError extends Error {
   override readonly name = "RemoteReviewPreparationError";
+  readonly stage?: RemoteReviewPreparationStage;
 
   constructor(
     readonly reason:
@@ -114,9 +147,13 @@ export class RemoteReviewPreparationError extends Error {
       | "assignment_incompatible"
       | "descriptor_fence_lost"
       | "descriptor_failed",
-    options?: ErrorOptions & { readonly message?: string },
+    options?: ErrorOptions & {
+      readonly message?: string;
+      readonly stage?: RemoteReviewPreparationStage;
+    },
   ) {
     super(options?.message ?? `Controller remote-review preparation failed: ${reason}`, options);
+    if (options?.stage !== undefined) this.stage = options.stage;
   }
 }
 

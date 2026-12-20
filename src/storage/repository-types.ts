@@ -648,6 +648,7 @@ export interface PublicationStoreV2 {
     owner?: { readonly jobId: string; readonly jobEpoch: string; readonly jobClaimToken: string },
   ): { readonly claimToken: string } | null;
   publicationActionIsActiveV2(intentId: string, actionId: string): boolean;
+  withPublicationFenceLock<T>(operation: () => T): T;
   fencePublicationV2(input: {
     readonly intentId: string;
     readonly actionId: string;
@@ -1626,6 +1627,7 @@ export interface CompletedReviewSnapshot {
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;
   readonly submittedAt?: string;
+  /** Verified start of the pull request state GET for this observation; absent when only the snapshot write time is known. */
   readonly observedAt?: string;
 }
 export interface CompletedReviewObservation {
@@ -1645,6 +1647,7 @@ export interface CompletedReviewObservation {
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;
   readonly submittedAt?: string;
+  /** Verified start of the pull request state GET for this observation; absent when only the snapshot write time is known. */
   readonly observedAt?: string;
 }
 export interface DashboardReviewActivity {

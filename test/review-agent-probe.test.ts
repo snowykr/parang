@@ -1,13 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, chown, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { createServer, type Server, type Socket } from "node:net";
+import { existsSync } from "node:fs";
+import { chmod, chown, mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { connect, createServer, type Server, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { verifyResidentBuild } from "../src/cli/review-agent.js";
+import { parseReviewAgentArguments, verifyResidentBuild } from "../src/cli/review-agent.js";
 import { COMPUTE_REQUIRED_CAPABILITIES, COMPUTE_SDK_VERSION } from "../src/runtime/compute-agent-channel.js";
 import { validateComputeLinuxRoot } from "../src/runtime/compute-wsl.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
 import { encodeReviewAgentFrame, type ReviewAgentMessage } from "../src/runtime/review-agent-protocol.js";
 import { parangRevision, parangVersion } from "../src/version.js";
 
@@ -121,13 +123,14 @@ function hello(runtimeVersion: string, runtimeRevision = parangRevision()): Hell
 }
 
 /** A resident stand-in on the real socket path that greets each connection with one framed hello. */
-async function listenResident(roots: Provisioned, greeting?: Hello, mode = 0o600): Promise<Server> {
+async function listenResident(roots: Provisioned, greeting?: Hello | (() => Hello), mode = 0o600): Promise<Server> {
   const connections = new Set<Socket>();
   const server = createServer((socket) => {
     connections.add(socket);
     socket.on("error", () => {});
     socket.on("close", () => connections.delete(socket));
-    if (greeting) socket.write(encodeReviewAgentFrame(greeting));
+    const next = typeof greeting === "function" ? greeting() : greeting;
+    if (next) socket.write(encodeReviewAgentFrame(next));
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -150,6 +153,43 @@ async function listenResident(roots: Provisioned, greeting?: Hello, mode = 0o600
 async function probe(roots: Provisioned): Promise<{ code: number; stdout: string; stderr: string }> {
   const child = Bun.spawn(
     [process.execPath, "--no-env-file", bin, "review-agent", "probe", "--runtime-root", roots.runtimeRoot],
+    { cwd: roots.base, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: roots.env },
+  );
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { code, stdout, stderr };
+}
+
+async function configureReadiness(roots: Provisioned): Promise<void> {
+  await writeFile(
+    join(roots.agentDir, "models.yml"),
+    "profiles:\n  review-luna:\n    required_providers: [openai-codex]\n    model_mapping:\n      default: openai-codex/gpt-6-luna:low\n",
+    { mode: 0o600 },
+  );
+  await writeFile(roots.env.PARANG_CONFIG_PATH!, JSON.stringify({ providers: {}, gjc: { preset: "review-luna" } }), {
+    mode: 0o600,
+  });
+}
+
+async function readinessProbe(roots: Provisioned): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      bin,
+      "review-agent",
+      "probe",
+      "--readiness",
+      "--runtime-root",
+      roots.runtimeRoot,
+      "--workspace-root",
+      join(roots.runtimeRoot, "workspaces"),
+      "--cache-root",
+      join(roots.runtimeRoot, "source-cache"),
+    ],
     { cwd: roots.base, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: roots.env },
   );
   const [stdout, stderr, code] = await Promise.all([
@@ -376,4 +416,155 @@ linuxOnly(
     expect(result.stdout).not.toContain(GH_MARKER);
   },
   20_000,
+);
+
+test("probe accepts --readiness only immediately after the fixed probe command", () => {
+  const roots = { runtimeRoot: "/runtime", workspaceRoot: "/workspace", cacheRoot: "/cache" };
+  expect(
+    parseReviewAgentArguments([
+      "probe",
+      "--readiness",
+      "--runtime-root",
+      roots.runtimeRoot,
+      "--workspace-root",
+      roots.workspaceRoot,
+      "--cache-root",
+      roots.cacheRoot,
+    ]),
+  ).toEqual({ command: "probe", readiness: true, ...roots });
+  expect(parseReviewAgentArguments(["probe", "--runtime-root", roots.runtimeRoot])).toEqual({
+    command: "probe",
+    runtimeRoot: roots.runtimeRoot,
+  });
+  for (const args of [
+    ["attach", "--readiness"],
+    ["serve", "--readiness"],
+    ["capabilities", "--readiness"],
+    ["probe", "--runtime-root", roots.runtimeRoot, "--readiness"],
+    ["probe", "--readiness", "--readiness"],
+    ["probe", "--readiness", "--command", "/bin/sh"],
+  ])
+    expect(() => parseReviewAgentArguments(args)).toThrow();
+});
+
+linuxOnly(
+  "readiness probe requires a running resident and never prints a synthetic hello",
+  async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    await configureReadiness(roots);
+    const result = await readinessProbe(roots);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(operatorMessage(result.stderr)).toMatch(/not running/i);
+    expect(existsSync(join(roots.runtimeRoot, "agent.lock"))).toBe(false);
+    expect(existsSync(join(roots.runtimeRoot, "agent.probe.lock"))).toBe(false);
+    expectNoUntrustedPayload(result.stdout + result.stderr);
+  },
+  20_000,
+);
+
+linuxOnly(
+  "readiness probe reruns prepare with a live resident and fails without printing hello",
+  async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    await configureReadiness(roots);
+    const greeting = hello(parangVersion());
+    await listenResident(roots, greeting);
+    const attached = connect(roots.socketPath);
+    let attachedClosed = false;
+    attached.on("close", () => {
+      attachedClosed = true;
+    });
+    attached.on("error", () => {});
+    await new Promise<void>((resolve, reject) => {
+      attached.once("connect", resolve);
+      attached.once("error", reject);
+    });
+    // The resident is alive, but the actual prepare probe must still run and fail on git.
+    // Fail only prepare's `git --version`; parangRevision() still needs git to verify the resident build.
+    const realGit = Bun.which("git");
+    if (realGit === null) throw new Error("git is required for the review-agent probe test");
+    await writeFile(
+      join(roots.base, "bin", "git"),
+      `#!/bin/sh\n[ "$1" = "--version" ] && exit 1\nexec '${realGit}' "$@"\n`,
+      { mode: 0o700 },
+    );
+    const result = await readinessProbe(roots);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(existsSync(join(roots.runtimeRoot, "agent.lock"))).toBe(false);
+    expect(existsSync(join(roots.runtimeRoot, "agent.probe.lock"))).toBe(true);
+    expect((await stat(join(roots.runtimeRoot, "agent.probe.lock"))).mode & 0o777).toBe(0o600);
+    expect(result.stderr).not.toContain(GH_MARKER);
+    await Bun.sleep(20);
+    expect(attachedClosed).toBe(false);
+    expect(attached.destroyed).toBe(false);
+    attached.destroy();
+    expectNoUntrustedPayload(result.stdout + result.stderr);
+  },
+  60_000,
+);
+
+linuxOnly(
+  "readiness probe reruns prepare for the live resident and prints its hello without disturbing an existing attachment",
+  async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    await configureReadiness(roots);
+    const greeting = hello(parangVersion());
+    await listenResident(roots, greeting);
+    const attached = connect(roots.socketPath);
+    let attachedClosed = false;
+    attached.on("close", () => {
+      attachedClosed = true;
+    });
+    attached.on("error", () => {});
+    await new Promise<void>((resolve, reject) => {
+      attached.once("connect", resolve);
+      attached.once("error", reject);
+    });
+    // Readiness must not depend on the network login check.
+    await writeFile(join(roots.base, "bin", "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    // The resident owns agent.lock; readiness must use its own lock without waiting on this one.
+    const residentLock = await acquireNativeFileLock(join(roots.runtimeRoot, "agent.lock"), 0);
+    try {
+      const result = await readinessProbe(roots);
+      expect(result.code).toBe(0);
+      expect(result.stdout.endsWith("\n")).toBe(true);
+      expect(result.stdout.trimEnd().split("\n")).toHaveLength(1);
+      expect(JSON.parse(result.stdout)).toEqual(greeting);
+      expect(result.stderr).not.toContain(GH_MARKER);
+      await Bun.sleep(20);
+      expect(attachedClosed).toBe(false);
+      expect(attached.destroyed).toBe(false);
+      attached.destroy();
+      expect(existsSync(join(roots.runtimeRoot, "agent.lock"))).toBe(true);
+      expect(existsSync(join(roots.runtimeRoot, "agent.probe.lock"))).toBe(true);
+    } finally {
+      residentLock();
+    }
+  },
+  60_000,
+);
+
+linuxOnly(
+  "readiness probe fails when the resident changes between the two handshakes",
+  async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    await configureReadiness(roots);
+    const first = hello(parangVersion());
+    const second = { ...first, agentIncarnation: "replacement-incarnation-marker" };
+    let greetings = 0;
+    await listenResident(roots, () => (greetings++ === 0 ? first : second));
+    const result = await readinessProbe(roots);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(operatorMessage(result.stderr)).toMatch(/changed during readiness/i);
+    expect(existsSync(join(roots.runtimeRoot, "agent.lock"))).toBe(false);
+    expectNoUntrustedPayload(result.stdout + result.stderr);
+  },
+  60_000,
 );
