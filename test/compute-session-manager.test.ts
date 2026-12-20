@@ -441,6 +441,7 @@ function seedControllerAttempt(
   startAcknowledged = true,
   agentId: string | null = "agent",
   reserveAfterReady = false,
+  queued = false,
 ) {
   const repositories = new Repositories(database);
   const at = new Date().toISOString();
@@ -457,6 +458,14 @@ function seedControllerAttempt(
     (id,label,kind,enabled,lane_limit,priority,revision,connection_json,pinned_host_key_json,created_at,updated_at)
     VALUES ('remote','Remote','ssh',1,3,0,2,?,?,?,?)`)
     .run(JSON.stringify(environments.connection), JSON.stringify(environments.pinnedHostKey), at, at);
+  if (queued) {
+    database.sqlite
+      .query(`INSERT INTO review_jobs
+      (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,requested_at)
+      VALUES ('job','repo',1,?,?,?,'QUEUED',?)`)
+      .run("1".repeat(40), "2".repeat(40), "c".repeat(64), at);
+    return repositories;
+  }
   database.sqlite
     .query(`INSERT INTO review_jobs
     (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,requested_at,started_at,claim_token,heartbeat_at,lease_expires_at)
@@ -10744,16 +10753,44 @@ for (const entry of ["start_ack", "running", "drained"] as const)
     expect(await run.completion).toMatchObject({ kind: "analysis_completed" });
   });
 
-test.each([
-  "poll",
-  "result",
-] as const)("execution expires at the configured duration despite a lagging resident clock: %s", async (trigger) => {
+test("execution expires at the configured duration despite a lagging resident clock: poll", async () => {
   const run = await divergedExecution(-60_000, "start_ack");
   await run.poll(3_600_000 - 51);
   expect(run.expired()).toBe(0);
   run.advance(1);
-  if (trigger === "result") await run.deliver();
-  else await run.poll(0, false);
+  await run.poll(0, false);
+  expect(run.expired()).toBe(1);
+  expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
+});
+
+test("#432 a terminal result at the decision cutoff still expires despite a lagging resident clock", async () => {
+  const run = await divergedExecution(-60_000, "start_ack");
+  await run.poll(3_600_000 - 51);
+  expect(run.expired()).toBe(0);
+  run.advance(1 + 15_000);
+  await run.deliver();
+  expect(run.expired()).toBe(1);
+  expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
+});
+
+test("#432 a terminal result at the soft deadline completes without extending despite a lagging resident clock", async () => {
+  const run = await divergedExecution(-60_000, "start_ack");
+  await run.poll(3_600_000 - 51);
+  expect(run.expired()).toBe(0);
+  run.advance(1);
+  await run.deliver();
+  expect(await run.completion).toMatchObject({ kind: "analysis_completed" });
+  expect(run.expired()).toBe(0);
+  expect(run.cancels()).toBe(0);
+  expect(run.registry.extensionGrants.size).toBe(0);
+});
+
+test("a resident expiration result at the soft deadline still expires despite a lagging resident clock", async () => {
+  const run = await divergedExecution(-60_000, "start_ack");
+  await run.poll(3_600_000 - 51);
+  expect(run.expired()).toBe(0);
+  run.advance(1);
+  await run.deliver(true);
   expect(run.expired()).toBe(1);
   expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
 });
@@ -10826,7 +10863,8 @@ test.each([
 
 test("authorization_expired keeps the retry slot occupied until reconciliation proves an exact drain receipt", async () => {
   const database = new ParangDatabase(":memory:");
-  const repositories = seedControllerAttempt(database, descriptorDigest, false, "agent", true);
+  // Seed a queued job so the environment is observed ready with its real free lane.
+  const repositories = seedControllerAttempt(database, descriptorDigest, false, "agent", false, true);
   database.sqlite.query("UPDATE compute_environments SET lane_limit=1 WHERE id='remote'").run();
   const store = repositories.computeEnvironments;
   const digests = new Map<string, string>();
@@ -10889,13 +10927,39 @@ test("authorization_expired keeps the retry slot occupied until reconciliation p
     for (const session of sessions.values()) session.lastReconcile = -Infinity;
     await f.manager.poll();
   };
+  const claimAndReserve = (claimToken: string, attempt: number): boolean => {
+    try {
+      return database.transaction(() => {
+        const claimedAt = new Date().toISOString();
+        database.sqlite
+          .query(
+            `UPDATE review_jobs SET state='RUNNING',claim_token=?,started_at=?,heartbeat_at=?,lease_expires_at=?,error=NULL,completion_code=NULL,retry_not_before=NULL WHERE id='job'`,
+          )
+          .run(claimToken, claimedAt, claimedAt, new Date(Date.now() + 60_000).toISOString());
+        database.sqlite
+          .query(
+            `INSERT INTO review_runs (id,job_id,attempt,state,started_at,environment_id) VALUES (?,'job',?,'RUNNING',?,'remote')`,
+          )
+          .run(claimToken, attempt, claimedAt);
+        // A RUNNING claim without its reservation is a legacy claim and must
+        // not expose a free lane even inside the claim transaction.
+        expect(store.get("remote")?.availableLanes).toBe(0);
+        if (!store.reserve({ jobId: "job", claimToken, environmentId: "remote", configurationRevision: 2 })) {
+          throw new Error("reserve rejected");
+        }
+        return true;
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === "reserve rejected") return false;
+      throw error;
+    }
+  };
   try {
     await f.manager.poll();
     await until(() => store.get("remote")?.status === "ready");
-    expect(store.get("remote")).toMatchObject({ onlineLanes: 1, availableLanes: 1 });
-    expect(
-      store.reserve({ jobId: "job", claimToken: "attempt", environmentId: "remote", configurationRevision: 2 }),
-    ).toBeTrue();
+    // No RUNNING claim exists yet, so the ready environment exposes its real lane.
+    expect(store.get("remote")).toMatchObject({ status: "ready", onlineLanes: 1, availableLanes: 1 });
+    expect(claimAndReserve("attempt", 1)).toBeTrue();
     const first = f.manager.execute(computeInput(source));
     await until(
       () => store.listReservations("remote").find((row) => row.claimToken === "attempt")?.state === "RUNNING",
@@ -10952,22 +11016,17 @@ test("authorization_expired keeps the retry slot occupied until reconciliation p
       claim_token: null,
     });
     expect(store.listReservations("remote")).toMatchObject([{ claimToken: "attempt", state: "RUNNING" }]);
+    expect(store.get("remote")?.availableLanes).toBe(0);
     // The deferred retry claims a distinct attempt; the occupied physical slot
-    // still protects the host lane before any drain evidence.
-    const claimedAt = new Date().toISOString();
-    database.sqlite
-      .query(
-        `UPDATE review_jobs SET state='RUNNING',claim_token='attempt-2',started_at=?,heartbeat_at=?,lease_expires_at=?,error=NULL,completion_code=NULL,retry_not_before=NULL WHERE id='job'`,
-      )
-      .run(claimedAt, claimedAt, new Date(Date.now() + 60_000).toISOString());
-    database.sqlite
-      .query(
-        `INSERT INTO review_runs (id,job_id,attempt,state,started_at,environment_id) VALUES ('attempt-2','job',2,'RUNNING',?,'remote')`,
-      )
-      .run(claimedAt);
-    expect(
-      store.reserve({ jobId: "job", claimToken: "attempt-2", environmentId: "remote", configurationRevision: 2 }),
-    ).toBeFalse();
+    // still protects the host lane before any drain evidence. Claim creation and
+    // reservation share one transaction so a rejected reservation rolls back
+    // without leaving a legacy RUNNING claim behind.
+    expect(claimAndReserve("attempt-2", 2)).toBeFalse();
+    expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "QUEUED",
+      claim_token: null,
+    });
+    expect(database.sqlite.query("SELECT * FROM review_runs WHERE id='attempt-2'").all()).toEqual([]);
     expect(store.get("remote")?.availableLanes).toBe(0);
 
     remoteState = "drained";
@@ -10976,9 +11035,11 @@ test("authorization_expired keeps the retry slot occupied until reconciliation p
     await until(() => store.get("remote")?.status === "reconciling");
     expect(store.listReservations("remote")).toMatchObject([{ claimToken: "attempt", state: "RUNNING" }]);
     expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
-    expect(
-      store.reserve({ jobId: "job", claimToken: "attempt-2", environmentId: "remote", configurationRevision: 2 }),
-    ).toBeFalse();
+    expect(claimAndReserve("attempt-2", 2)).toBeFalse();
+    expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "QUEUED",
+      claim_token: null,
+    });
 
     includeDrainReceipt = true;
     await forceReconcile();
@@ -10991,9 +11052,7 @@ test("authorization_expired keeps the retry slot occupied until reconciliation p
     expect(store.get("remote")).toMatchObject({ onlineLanes: 1, availableLanes: 1 });
     expect(repositories.readNegativeComputeResult("attempt")).toEqual(receipt);
     expect(repositories.readNegativeComputeResult("attempt-2")).toBeNull();
-    expect(
-      store.reserve({ jobId: "job", claimToken: "attempt-2", environmentId: "remote", configurationRevision: 2 }),
-    ).toBeTrue();
+    expect(claimAndReserve("attempt-2", 2)).toBeTrue();
 
     const retry = f.manager.execute({ ...computeInput(source), attemptId: "attempt-2" });
     await until(
@@ -12032,17 +12091,18 @@ test("#420 forward wall-clock jump during writer-lock wait cannot expire an in-w
   const holdLockMs = 750;
   const wallForwardJumpDelayMs = waitMarginMs;
   const wallForwardJumpMs = decisionWindowMs;
+  const realPerformanceNow = performance.now.bind(performance);
   let frozenMonotonicMs = initialNow + 1_000;
   let monotonicLive = false;
   let monotonicOrigin = 0;
   const currentMonotonic = (): number =>
-    frozenMonotonicMs + (monotonicLive ? Math.floor(performance.now() - monotonicOrigin) : 0);
+    frozenMonotonicMs + (monotonicLive ? Math.floor(realPerformanceNow() - monotonicOrigin) : 0);
   let frozenWallMs = initialNow + 1_000;
   let wallLive = false;
   let wallOrigin = 0;
   let wallForwardJumpStartedAt: number | undefined;
   const wallNow = (): number => {
-    const at = performance.now();
+    const at = realPerformanceNow();
     const wall = frozenWallMs + (wallLive ? Math.floor(at - wallOrigin) : 0);
     return wallForwardJumpStartedAt !== undefined && at - wallForwardJumpStartedAt >= wallForwardJumpDelayMs
       ? wall + wallForwardJumpMs
@@ -12112,15 +12172,39 @@ test("#420 forward wall-clock jump during writer-lock wait cannot expire an in-w
         },
         recordExecutionExtension: (input) => {
           const inputNow = input.now!;
-          const waitStartedAt = performance.now();
+          const waitStartedAt = realPerformanceNow();
           const wallBeforeWaitMs = Date.now();
-          monotonicOrigin = performance.now();
+          monotonicOrigin = realPerformanceNow();
           monotonicLive = true;
-          wallOrigin = performance.now();
+          wallOrigin = realPerformanceNow();
           wallLive = true;
-          wallForwardJumpStartedAt = performance.now();
-          const record = repositories.recordReviewExtensionGrant(input);
-          const waitedMs = performance.now() - waitStartedAt;
+          wallForwardJumpStartedAt = realPerformanceNow();
+          // #429 records the monotonic classify cost added to the supplied decision
+          // time. Keep the real clock through the writer-lock wait so
+          // freshDecisionNowMs includes that elapsed time, then pin it at the
+          // post-lock instant once the immediate transaction is acquired. The
+          // in-transaction classify cost is therefore 0 and the exact grantedAtMs
+          // assertion cannot drift by a real millisecond.
+          let postLockMonotonicMs: number | undefined;
+          const deterministicClock = spyOn(performance, "now").mockImplementation(() =>
+            postLockMonotonicMs === undefined ? realPerformanceNow() : postLockMonotonicMs,
+          );
+          const transaction = database.transaction.bind(database);
+          const writerLock = spyOn(database, "transaction").mockImplementation(
+            <T>(operation: () => T): T =>
+              transaction(() => {
+                postLockMonotonicMs = realPerformanceNow();
+                return operation();
+              }),
+          );
+          let record: ReturnType<typeof repositories.recordReviewExtensionGrant>;
+          try {
+            record = repositories.recordReviewExtensionGrant(input);
+          } finally {
+            writerLock.mockRestore();
+            deterministicClock.mockRestore();
+          }
+          const waitedMs = realPerformanceNow() - waitStartedAt;
           const monotonicAfterMs = currentMonotonic();
           const wallAfterMs = wallNow();
           wallForwardJumpStartedAt = undefined;
