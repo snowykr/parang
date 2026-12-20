@@ -1,7 +1,8 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { type ControlPlaneRuntime, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
-import type { GhGateway, PullRequestData } from "../src/github-user/gh-gateway.js";
+import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { renderFormalReview } from "../src/review/renderer.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -40,6 +41,22 @@ const pullRequest: PullRequestData = {
   isDraft: false,
   mergeable: "MERGEABLE",
 };
+
+function canonicalCommentBody(reviewedHeadSha: string): string {
+  return renderFormalReview({
+    verdict: "APPROVED",
+    summary: "Read-only analysis completed.",
+    findings: [],
+    verification: ["Inspected admitted revisions."],
+    limitations: [],
+    axisCoverage: { A1: "Inspected", A2: "Inspected", A3: "Inspected", A4: "Inspected", A5: "Inspected" },
+    axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+    reviewedHeadSha,
+    baseSha,
+    evidenceDigest: "e".repeat(64),
+    marker: `<!-- parang:pub.v2:${"c".repeat(64)} -->`,
+  });
+}
 
 function admitNativeJob(repositories: Repositories, configured: RepositoryInput): ReviewJob {
   repositories.upsertRepository({ ...configured, githubHost: "github.com" });
@@ -203,6 +220,205 @@ test("#423-follow a delayed review read after an OPEN state read keeps the same-
     expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
   } finally {
     releaseReviewReads.resolve();
+    try {
+      await stop?.();
+    } finally {
+      setSystemTime();
+      database.close();
+    }
+  }
+});
+
+// #423-sibling: the #329 verified COMMENT early-save path can outlive the
+// OPEN state read when a worker ends the same-head job with
+// pull_request_closed. A sibling PR's 503 aborts the batch before its final
+// observation timestamp is applied, so the early-saved COMMENT must already
+// carry the state GET start time or it would retire the recovery candidate.
+test("#423-sibling a verified COMMENT saved before a sibling 503 keeps its OPEN read time and the same-head pull_request_closed recovery candidate", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+  const t1 = Date.parse("2026-12-20T10:00:10.000Z");
+  const t2 = Date.parse("2026-12-20T10:00:20.000Z");
+  const t3 = Date.parse("2026-12-20T10:00:30.000Z");
+  const reviewSubmittedAt = new Date(t0 + 5_000).toISOString();
+  const commentReview: PullRequestReview = {
+    id: Date.parse(reviewSubmittedAt),
+    state: "COMMENTED",
+    commitId: headSha,
+    login: "reviewer",
+    submittedAt: reviewSubmittedAt,
+    body: canonicalCommentBody(headSha),
+  };
+  const siblingNumber = pullRequest.number + 1;
+  const siblingHeadSha = "d".repeat(40);
+  const siblingPullRequest: PullRequestData = {
+    ...pullRequest,
+    number: siblingNumber,
+    headRefOid: siblingHeadSha,
+    authorLogin: "contributor",
+    requestedReviewers: ["reviewer"],
+  };
+  let pullRequestState = "OPEN";
+  let siblingFails = true;
+  const reviewReadStarted = Promise.withResolvers<void>();
+  const releaseReviewReads = Promise.withResolvers<void>();
+  const commentRetained = Promise.withResolvers<void>();
+  let reviewReadHeld = false;
+  const holdReviewRead = async (): Promise<void> => {
+    if (!reviewReadHeld) {
+      reviewReadHeld = true;
+      reviewReadStarted.resolve();
+    }
+    await releaseReviewReads.promise;
+  };
+  const gateway: GhGateway = {
+    verifyUser: async () => ({ id: "101", login: "reviewer" }),
+    listOpenPullRequests: async () => [
+      {
+        number: pullRequest.number,
+        headSha: pullRequest.headRefOid,
+        baseSha: pullRequest.baseRefOid,
+        authorLogin: "reviewer",
+        requestedReviewers: ["reviewer"],
+      },
+      {
+        number: siblingNumber,
+        headSha: siblingHeadSha,
+        baseSha: siblingPullRequest.baseRefOid,
+        authorLogin: siblingPullRequest.authorLogin,
+        requestedReviewers: siblingPullRequest.requestedReviewers,
+      },
+    ],
+    getPullRequest: async (ref) => {
+      if (ref.number === siblingNumber) {
+        await commentRetained.promise;
+        if (siblingFails) throw new Error("HTTP 503: Service Unavailable (https://api.github.com/graphql)");
+        return siblingPullRequest;
+      }
+      return {
+        ...pullRequest,
+        authorLogin: "reviewer",
+        requestedReviewers: ["reviewer"],
+        state: pullRequestState,
+      };
+    },
+    getPullRequestChecks: async () => ciRollupChecks(null, []),
+    getPullRequestReviews: async (ref) => {
+      if (ref.number !== pullRequest.number) return [];
+      await holdReviewRead();
+      return [commentReview];
+    },
+    getPullRequestReviewRequests: async (ref) => {
+      if (ref.number !== pullRequest.number) return [];
+      await holdReviewRead();
+      return [];
+    },
+    getPullRequestCommitShas: async () => [headSha],
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+  };
+  const latestSnapshot = () =>
+    database.sqlite
+      .query(
+        "SELECT head_sha, status, review_state, stale_reason, submitted_at, observed_at, verified_comment_review FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(repository.id, pullRequest.number);
+  let stop: ReturnType<typeof startDaemonLifecycle> | undefined;
+  let discovered: readonly CompletedReviewObservation[] | undefined;
+  try {
+    setSystemTime(t0);
+    const configured = { ...repository, githubHost: "github.com" };
+    const job = admitNativeJob(repositories, configured);
+    const claimToken = job.claimToken;
+    if (!claimToken) throw new Error("expected a claimed review job");
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(job.id);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const runtime: ControlPlaneRuntime = {
+      refreshCi: async () => undefined,
+      reconciliationIntervalMs: 600_000,
+      discoverCompletedReviews: async (repo, scope, beginRead, retainEvidence) => {
+        const result = await control.discoverCompletedReviews!(
+          repo,
+          scope,
+          beginRead,
+          (number, submittedAt, coverage) => {
+            retainEvidence?.(number, submittedAt, coverage);
+            if (number === pullRequest.number && coverage?.verifiedCommentReview === true) commentRetained.resolve();
+          },
+        );
+        discovered = result;
+        return result;
+      },
+    };
+    const lifecycle = startDaemonLifecycle(repositories, runtime);
+    stop = lifecycle;
+
+    await reviewReadStarted.promise;
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
+
+    setSystemTime(t1);
+    const detail = { phase: "controller", code: "pull_request_closed" };
+    repositories.cancelReviewJob(job.id, claimToken, "pull_request_closed", detail, {
+      kind: "stale_request",
+      code: "pull_request_closed",
+      detail,
+      retry: "none",
+      phase: "controller",
+    });
+    const candidate = {
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      inactiveCard: false,
+      finishedAt: new Date(t1).toISOString(),
+    };
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+
+    setSystemTime(t2);
+    releaseReviewReads.resolve();
+    await lifecycle.startupReady;
+
+    expect(discovered).toBeUndefined();
+    expect(latestSnapshot()).toEqual({
+      head_sha: headSha,
+      status: "RESOLVED",
+      review_state: "COMMENTED",
+      stale_reason: null,
+      submitted_at: reviewSubmittedAt,
+      observed_at: new Date(t0).toISOString(),
+      verified_comment_review: 1,
+    });
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+
+    setSystemTime(t3);
+    pullRequestState = "MERGED";
+    siblingFails = false;
+    await lifecycle.refresh();
+    const recovered = discovered?.find((item) => item.pullRequestNumber === pullRequest.number);
+    if (!recovered) throw new Error("expected a merged terminal observation after the sibling failure");
+    expect(recovered).toMatchObject({
+      repositoryId: configured.id,
+      pullRequestNumber: pullRequest.number,
+      headSha,
+      status: "STALE",
+      staleReason: "merged",
+    });
+    expect(recovered.observedAt).toBe(new Date(t3).toISOString());
+    expect(latestSnapshot()).toMatchObject({
+      head_sha: headSha,
+      status: "STALE",
+      stale_reason: "merged",
+      observed_at: new Date(t3).toISOString(),
+    });
+    expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
+  } finally {
+    releaseReviewReads.resolve();
+    commentRetained.resolve();
     try {
       await stop?.();
     } finally {

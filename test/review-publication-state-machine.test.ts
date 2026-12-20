@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6029,6 +6029,570 @@ test("#422-follow deadline passed during a synchronous publication lock wait pre
   } finally {
     clearTimeout(abortTimer);
     setSystemTime();
+    database.close();
+  }
+});
+
+test("#422-commit deadline passed at the synchronous pre-COMMIT approval check prevents POST and restores pre-POST retry state", async () => {
+  const database = new ParangDatabase(":memory:");
+  const clock = Date.now();
+  setSystemTime(clock);
+  const deadline = clock + 30_000;
+  const abortController = new AbortController();
+  const abortTimer = setTimeout(
+    () => abortController.abort(new DOMException("review execution deadline exceeded", "AbortError")),
+    deadline - clock,
+  );
+  try {
+    const repositories = new Repositories(database);
+    const { input } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    let posts = 0;
+    const gateway: GhGateway = {
+      verifyUser: async () => ({ id: input.publisherUserId, login: input.publisherLogin }),
+      getPullRequest: async () => {
+        throw new Error("unexpected pull request read");
+      },
+      getPullRequestChecks: async () => [],
+      run: async (args) => {
+        if (args.includes("POST")) posts += 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: 555,
+            commit_id: headSha,
+            state: "APPROVED",
+            submitted_at: requestEpoch,
+          }),
+          stderr: "",
+        };
+      },
+    };
+    let fenceEntered = false;
+    let fenceAccepted = false;
+    const originalFence = repositories.fencePublicationV2.bind(repositories);
+    repositories.fencePublicationV2 = (fenceInput) => {
+      fenceEntered = true;
+      const fenced = originalFence(fenceInput);
+      fenceAccepted = fenced;
+      // The synchronous pre-COMMIT approval check runs after the fence write in
+      // the same turn; the wall clock has crossed the deadline by then, while
+      // the abort timer still has not run.
+      setSystemTime(deadline + 1);
+      expect(abortController.signal.aborted).toBe(false);
+      return fenced;
+    };
+    const outcome = await publishReview("APPROVED", {
+      repositories,
+      repositoryId: repository.id,
+      gateway,
+      publisherUserId: input.publisherUserId,
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+      isCurrent: async () => true,
+      pr: { owner: repository.owner, repo: repository.name, number: 7, headSha },
+      body: input.body,
+      verifyMutationTarget: async () => "formal_review",
+      mutationAllowed: () => !abortController.signal.aborted && Date.now() < deadline,
+      jobId: input.nativeAuthority.jobId,
+      jobClaimToken: input.nativeAuthority.jobClaimToken,
+      evidenceEpoch: input.evidenceEpoch,
+      requestEpoch: input.requestEpoch,
+      ciFingerprint: input.ciFingerprint,
+      baseSha: input.baseSha,
+      reviewConfigId: input.reviewConfigId,
+      policyDigest: input.policyDigest,
+      channel: "review",
+      descriptionIdentity: {
+        observedDescriptionDigest: input.observedDescriptionDigest,
+        projectionDigest: input.projectionDigest,
+        snapshotKey: input.descriptionSnapshotKey,
+      },
+      sourceSnapshotDigest: input.nativeAuthority.sourceSnapshotDigest,
+      acceptedSynthesisDigest: input.nativeAuthority.acceptedSynthesisDigest,
+      nativeAuthority: input.nativeAuthority,
+    });
+    expect(fenceEntered).toBe(true);
+    expect(fenceAccepted).toBe(true);
+    expect(posts).toBe(0);
+    expect(["deferred", "stale"]).toContain(outcome.kind);
+    expect(outcome.kind).not.toBe("ambiguous");
+    expect(outcome.kind).not.toBe("published");
+    const actionState = database.sqlite
+      .query<
+        {
+          state: string;
+          publication_target: string | null;
+          post_fenced_at: string | null;
+          confirmed_at: string | null;
+        },
+        [string]
+      >("SELECT state, publication_target, post_fenced_at, confirmed_at FROM action_reservations WHERE id = ?")
+      .get(action.actionId);
+    expect(actionState).not.toBeNull();
+    expect(["DEFERRED", "RELEASED"]).toContain(actionState!.state);
+    expect(actionState).toMatchObject({
+      publication_target: null,
+      post_fenced_at: null,
+      confirmed_at: null,
+    });
+    expect(repositories.publicationActionIsActiveV2(action.intentId, action.actionId)).toBeFalse();
+    const intentState = database.sqlite
+      .query<{ state: string; confirmed_at: string | null }, [string]>(
+        "SELECT state, confirmed_at FROM review_publication_intents WHERE id = ?",
+      )
+      .get(action.intentId);
+    expect(intentState).not.toBeNull();
+    expect(["DEFERRED", "RELEASED"]).toContain(intentState!.state);
+    expect(intentState?.confirmed_at).toBeNull();
+    expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
+    const retried = repositories.materializePublicationIntentV2(input);
+    expect(
+      repositories.reservePublicationIntentV2(retried.intentId, retried.actionId, {
+        jobId: input.nativeAuthority.jobId,
+        jobEpoch: input.evidenceEpoch,
+        jobClaimToken: input.nativeAuthority.jobClaimToken,
+      }),
+    ).not.toBeNull();
+  } finally {
+    clearTimeout(abortTimer);
+    setSystemTime();
+    database.close();
+  }
+});
+
+test("#422-commit successful COMMIT fsync delay confirms publication exactly once and preserves the sealed target and protocol", async () => {
+  const database = new ParangDatabase(":memory:");
+  const clock = Date.now();
+  setSystemTime(clock);
+  const deadline = clock + 30_000;
+  const abortController = new AbortController();
+  const abortTimer = setTimeout(
+    () => abortController.abort(new DOMException("review execution deadline exceeded", "AbortError")),
+    deadline - clock,
+  );
+  let restoreExec: (() => void) | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const { input } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    let posts = 0;
+    const postArgs: string[][] = [];
+    const gateway: GhGateway = {
+      verifyUser: async () => ({ id: input.publisherUserId, login: input.publisherLogin }),
+      getPullRequest: async () => {
+        throw new Error("unexpected pull request read");
+      },
+      getPullRequestChecks: async () => [],
+      run: async (args) => {
+        if (args.includes("POST")) {
+          posts += 1;
+          postArgs.push([...args]);
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: 555,
+            commit_id: headSha,
+            state: "APPROVED",
+            submitted_at: requestEpoch,
+          }),
+          stderr: "",
+        };
+      },
+    };
+    let fenceEntered = false;
+    const originalFence = repositories.fencePublicationV2.bind(repositories);
+    repositories.fencePublicationV2 = (fenceInput) => {
+      fenceEntered = true;
+      return originalFence(fenceInput);
+    };
+    const exec = database.sqlite.exec.bind(database.sqlite);
+    let advancedAtCommit = false;
+    const execSpy = spyOn(database.sqlite, "exec").mockImplementation((sql) => {
+      if (sql === "COMMIT" && fenceEntered && !advancedAtCommit) {
+        advancedAtCommit = true;
+        // The wall clock crosses the deadline during the synchronous COMMIT
+        // (fsync delay); the durable POST fence still commits successfully.
+        setSystemTime(deadline + 1);
+        expect(abortController.signal.aborted).toBe(false);
+      }
+      return exec(sql);
+    });
+    restoreExec = () => execSpy.mockRestore();
+    const dependencies: Parameters<typeof publishReview>[1] = {
+      repositories,
+      repositoryId: repository.id,
+      gateway,
+      publisherUserId: input.publisherUserId,
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+      isCurrent: async () => true,
+      pr: { owner: repository.owner, repo: repository.name, number: 7, headSha },
+      body: input.body,
+      verifyMutationTarget: async () => "formal_review",
+      mutationAllowed: () => !abortController.signal.aborted && Date.now() < deadline,
+      jobId: input.nativeAuthority.jobId,
+      jobClaimToken: input.nativeAuthority.jobClaimToken,
+      evidenceEpoch: input.evidenceEpoch,
+      requestEpoch: input.requestEpoch,
+      ciFingerprint: input.ciFingerprint,
+      baseSha: input.baseSha,
+      reviewConfigId: input.reviewConfigId,
+      policyDigest: input.policyDigest,
+      channel: "review",
+      descriptionIdentity: {
+        observedDescriptionDigest: input.observedDescriptionDigest,
+        projectionDigest: input.projectionDigest,
+        snapshotKey: input.descriptionSnapshotKey,
+      },
+      sourceSnapshotDigest: input.nativeAuthority.sourceSnapshotDigest,
+      acceptedSynthesisDigest: input.nativeAuthority.acceptedSynthesisDigest,
+      nativeAuthority: input.nativeAuthority,
+    };
+    const outcome = await publishReview("APPROVED", dependencies);
+    expect(fenceEntered).toBe(true);
+    expect(advancedAtCommit).toBe(true);
+    expect(posts).toBe(1);
+    expect(postArgs).toEqual([["api", "repos/acme/outcomes/pulls/7/reviews", "--method", "POST", "--input", "-"]]);
+    expect(outcome).toMatchObject({
+      kind: "published",
+      code: "publication_confirmed",
+      publication: {
+        publication: "formal_review",
+        reviewId: 555,
+        reviewHeadSha: headSha,
+        reviewState: "APPROVED",
+        submittedAt: requestEpoch,
+      },
+    });
+    const actionState = database.sqlite
+      .query<
+        {
+          state: string;
+          publication_target: string | null;
+          publication_protocol: string | null;
+          post_fenced_at: string | null;
+          confirmed_at: string | null;
+          detail_json: string | null;
+        },
+        [string]
+      >(
+        "SELECT state, publication_target, publication_protocol, post_fenced_at, confirmed_at, detail_json FROM action_reservations WHERE id = ?",
+      )
+      .get(action.actionId);
+    expect(actionState).not.toBeNull();
+    expect(actionState).toMatchObject({
+      state: "CONFIRMED",
+      publication_target: "formal_review",
+      publication_protocol: "github_review_v1",
+      confirmed_at: expect.any(String),
+    });
+    expect(actionState?.post_fenced_at).not.toBeNull();
+    expect(JSON.parse(actionState!.detail_json!)).toMatchObject({
+      event: "post-confirmed",
+      target: "formal_review",
+      projectedRequestEpochAtFence: requestEpoch,
+    });
+    const intentState = database.sqlite
+      .query<{ state: string; confirmed_at: string | null }, [string]>(
+        "SELECT state, confirmed_at FROM review_publication_intents WHERE id = ?",
+      )
+      .get(action.intentId);
+    expect(intentState).not.toBeNull();
+    expect(intentState).toMatchObject({ state: "CONFIRMED", confirmed_at: expect.any(String) });
+    expect(
+      repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
+        jobId: input.nativeAuthority.jobId,
+        jobEpoch: input.evidenceEpoch,
+        jobClaimToken: input.nativeAuthority.jobClaimToken,
+      }),
+    ).toBeNull();
+    expect(posts).toBe(1);
+  } finally {
+    restoreExec?.();
+    clearTimeout(abortTimer);
+    setSystemTime();
+    database.close();
+  }
+});
+
+test("#422-commit successful COMMIT fsync delay followed by POST failure stays ambiguous and cannot republish", async () => {
+  const database = new ParangDatabase(":memory:");
+  const clock = Date.now();
+  setSystemTime(clock);
+  const deadline = clock + 30_000;
+  const abortController = new AbortController();
+  const abortTimer = setTimeout(
+    () => abortController.abort(new DOMException("review execution deadline exceeded", "AbortError")),
+    deadline - clock,
+  );
+  let restoreExec: (() => void) | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const { input } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    let posts = 0;
+    const gateway: GhGateway = {
+      verifyUser: async () => ({ id: input.publisherUserId, login: input.publisherLogin }),
+      getPullRequest: async () => {
+        throw new Error("unexpected pull request read");
+      },
+      getPullRequestChecks: async () => [],
+      run: async (args) => {
+        if (args.includes("POST")) {
+          posts += 1;
+          throw new Error("injected review POST failure after delayed COMMIT");
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: 555,
+            commit_id: headSha,
+            state: "APPROVED",
+            submitted_at: requestEpoch,
+          }),
+          stderr: "",
+        };
+      },
+    };
+    let fenceEntered = false;
+    const originalFence = repositories.fencePublicationV2.bind(repositories);
+    repositories.fencePublicationV2 = (fenceInput) => {
+      fenceEntered = true;
+      return originalFence(fenceInput);
+    };
+    const exec = database.sqlite.exec.bind(database.sqlite);
+    let advancedAtCommit = false;
+    const execSpy = spyOn(database.sqlite, "exec").mockImplementation((sql) => {
+      if (sql === "COMMIT" && fenceEntered && !advancedAtCommit) {
+        advancedAtCommit = true;
+        setSystemTime(deadline + 1);
+        expect(abortController.signal.aborted).toBe(false);
+      }
+      return exec(sql);
+    });
+    restoreExec = () => execSpy.mockRestore();
+    const dependencies: Parameters<typeof publishReview>[1] = {
+      repositories,
+      repositoryId: repository.id,
+      gateway,
+      publisherUserId: input.publisherUserId,
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+      isCurrent: async () => true,
+      pr: { owner: repository.owner, repo: repository.name, number: 7, headSha },
+      body: input.body,
+      verifyMutationTarget: async () => "formal_review",
+      mutationAllowed: () => !abortController.signal.aborted && Date.now() < deadline,
+      jobId: input.nativeAuthority.jobId,
+      jobClaimToken: input.nativeAuthority.jobClaimToken,
+      evidenceEpoch: input.evidenceEpoch,
+      requestEpoch: input.requestEpoch,
+      ciFingerprint: input.ciFingerprint,
+      baseSha: input.baseSha,
+      reviewConfigId: input.reviewConfigId,
+      policyDigest: input.policyDigest,
+      channel: "review",
+      descriptionIdentity: {
+        observedDescriptionDigest: input.observedDescriptionDigest,
+        projectionDigest: input.projectionDigest,
+        snapshotKey: input.descriptionSnapshotKey,
+      },
+      sourceSnapshotDigest: input.nativeAuthority.sourceSnapshotDigest,
+      acceptedSynthesisDigest: input.nativeAuthority.acceptedSynthesisDigest,
+      nativeAuthority: input.nativeAuthority,
+    };
+    const outcome = await publishReview("APPROVED", dependencies);
+    expect(fenceEntered).toBe(true);
+    expect(advancedAtCommit).toBe(true);
+    expect(posts).toBe(1);
+    expect(outcome).toMatchObject({ kind: "ambiguous", code: "publication_ambiguous" });
+    const actionState = database.sqlite
+      .query<
+        {
+          state: string;
+          publication_target: string | null;
+          publication_protocol: string | null;
+          post_fenced_at: string | null;
+          confirmed_at: string | null;
+        },
+        [string]
+      >(
+        "SELECT state, publication_target, publication_protocol, post_fenced_at, confirmed_at FROM action_reservations WHERE id = ?",
+      )
+      .get(action.actionId);
+    expect(actionState).not.toBeNull();
+    expect(actionState).toMatchObject({
+      state: "AMBIGUOUS",
+      publication_target: "formal_review",
+      publication_protocol: "github_review_v1",
+      confirmed_at: null,
+    });
+    expect(actionState?.post_fenced_at).not.toBeNull();
+    const retried = repositories.materializePublicationIntentV2(input);
+    expect(
+      repositories.reservePublicationIntentV2(retried.intentId, retried.actionId, {
+        jobId: input.nativeAuthority.jobId,
+        jobEpoch: input.evidenceEpoch,
+        jobClaimToken: input.nativeAuthority.jobClaimToken,
+      }),
+    ).toBeNull();
+    const duplicate = await publishReview("APPROVED", dependencies);
+    expect(duplicate).toMatchObject({ kind: "duplicate", code: "publication_duplicate_active" });
+    expect(posts).toBe(1);
+  } finally {
+    restoreExec?.();
+    clearTimeout(abortTimer);
+    setSystemTime();
+    database.close();
+  }
+});
+
+test("#422-commit outer publication COMMIT rollback prevents POST, avoids ambiguous classification, and leaves pre-POST retry state", async () => {
+  const database = new ParangDatabase(":memory:");
+  let restoreExec: (() => void) | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const { input } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    let posts = 0;
+    const gateway: GhGateway = {
+      verifyUser: async () => ({ id: input.publisherUserId, login: input.publisherLogin }),
+      getPullRequest: async () => {
+        throw new Error("unexpected pull request read");
+      },
+      getPullRequestChecks: async () => [],
+      run: async (args) => {
+        if (args.includes("POST")) posts += 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: 555,
+            commit_id: headSha,
+            state: "APPROVED",
+            submitted_at: requestEpoch,
+          }),
+          stderr: "",
+        };
+      },
+    };
+    let fenceEntered = false;
+    const originalFence = repositories.fencePublicationV2.bind(repositories);
+    repositories.fencePublicationV2 = (fenceInput) => {
+      fenceEntered = true;
+      return originalFence(fenceInput);
+    };
+    const exec = database.sqlite.exec.bind(database.sqlite);
+    let commitFailed = false;
+    let rollbackState:
+      | {
+          state: string;
+          publication_target: string | null;
+          post_fenced_at: string | null;
+          confirmed_at: string | null;
+        }
+      | null
+      | undefined;
+    const execSpy = spyOn(database.sqlite, "exec").mockImplementation((sql) => {
+      if (sql === "COMMIT" && fenceEntered && !commitFailed) {
+        commitFailed = true;
+        throw new Error("injected outer publication COMMIT failure");
+      }
+      const result = exec(sql);
+      if (sql === "ROLLBACK" && commitFailed && rollbackState === undefined) {
+        rollbackState = database.sqlite
+          .query<
+            {
+              state: string;
+              publication_target: string | null;
+              post_fenced_at: string | null;
+              confirmed_at: string | null;
+            },
+            [string]
+          >("SELECT state, publication_target, post_fenced_at, confirmed_at FROM action_reservations WHERE id = ?")
+          .get(action.actionId);
+      }
+      return result;
+    });
+    restoreExec = () => execSpy.mockRestore();
+    const outcome = await publishReview("APPROVED", {
+      repositories,
+      repositoryId: repository.id,
+      gateway,
+      publisherUserId: input.publisherUserId,
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+      isCurrent: async () => true,
+      pr: { owner: repository.owner, repo: repository.name, number: 7, headSha },
+      body: input.body,
+      verifyMutationTarget: async () => "formal_review",
+      mutationAllowed: () => true,
+      jobId: input.nativeAuthority.jobId,
+      jobClaimToken: input.nativeAuthority.jobClaimToken,
+      evidenceEpoch: input.evidenceEpoch,
+      requestEpoch: input.requestEpoch,
+      ciFingerprint: input.ciFingerprint,
+      baseSha: input.baseSha,
+      reviewConfigId: input.reviewConfigId,
+      policyDigest: input.policyDigest,
+      channel: "review",
+      descriptionIdentity: {
+        observedDescriptionDigest: input.observedDescriptionDigest,
+        projectionDigest: input.projectionDigest,
+        snapshotKey: input.descriptionSnapshotKey,
+      },
+      sourceSnapshotDigest: input.nativeAuthority.sourceSnapshotDigest,
+      acceptedSynthesisDigest: input.nativeAuthority.acceptedSynthesisDigest,
+      nativeAuthority: input.nativeAuthority,
+    });
+    expect(fenceEntered).toBe(true);
+    expect(commitFailed).toBe(true);
+    expect(rollbackState).toEqual({
+      state: "RESERVED",
+      publication_target: null,
+      post_fenced_at: null,
+      confirmed_at: null,
+    });
+    expect(posts).toBe(0);
+    expect(outcome).toMatchObject({ kind: "deferred", code: "publication_prepost_transient" });
+    const actionState = database.sqlite
+      .query<
+        {
+          state: string;
+          publication_target: string | null;
+          post_fenced_at: string | null;
+          confirmed_at: string | null;
+        },
+        [string]
+      >("SELECT state, publication_target, post_fenced_at, confirmed_at FROM action_reservations WHERE id = ?")
+      .get(action.actionId);
+    expect(actionState).toEqual({
+      state: "RELEASED",
+      publication_target: null,
+      post_fenced_at: null,
+      confirmed_at: null,
+    });
+    expect(repositories.publicationActionIsActiveV2(action.intentId, action.actionId)).toBeFalse();
+    const intentState = database.sqlite
+      .query<{ state: string; confirmed_at: string | null; released_at: string | null }, [string]>(
+        "SELECT state, confirmed_at, released_at FROM review_publication_intents WHERE id = ?",
+      )
+      .get(action.intentId);
+    expect(intentState).not.toBeNull();
+    expect(intentState).toMatchObject({ state: "RELEASED", confirmed_at: null });
+    expect(intentState?.released_at).not.toBeNull();
+    expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
+    const retried = repositories.materializePublicationIntentV2(input);
+    expect(
+      repositories.reservePublicationIntentV2(retried.intentId, retried.actionId, {
+        jobId: input.nativeAuthority.jobId,
+        jobEpoch: input.evidenceEpoch,
+        jobClaimToken: input.nativeAuthority.jobClaimToken,
+      }),
+    ).not.toBeNull();
+  } finally {
+    restoreExec?.();
     database.close();
   }
 });

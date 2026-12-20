@@ -160,12 +160,22 @@ deadline, the bounded decision window, or the extension hard cap only once the
 resident acknowledged the grant (`extension_ack`). An unacknowledged durable
 grant is history and does not extend the publication deadline; the result
 keeps only the soft deadline plus the decision window. This deadline bounds
-post-result verification and publication, and the publication POST fence
-rechecks it under its writer lock, so a synchronous wait that crosses it
-prevents POST and leaves pre-POST state; Local publication rechecks its
-confirmed execution deadline the same way. Expiry during post-result
-verification or publication defers as `review_session_stale` with the ordinary
-60-second retry rather than aborting as `controller_context_lost`, and a
+post-result verification and publication. The last synchronous deadline check
+runs under the publication POST fence's writer lock after the DB fence write
+and immediately before the transaction COMMIT; Local publication rechecks its
+confirmed execution deadline the same way. If it finds the deadline expired,
+the transaction rolls back the fence and defers publication in pre-POST state
+without a POST. A failed COMMIT likewise leaves no durable fence and stays on
+the pre-POST transient retry path (`publication_prepost_transient`). Only a
+successful COMMIT confirms the durable POST fence: a delay in that COMMIT
+itself, including fsync, does not make the confirmed fence an unsent
+pre-POST retry, and one POST is attempted immediately. Any failure after
+the committed fence is ambiguous and reconciliation-only, never an automatic
+second POST.
+Expiry detected during post-result verification or before the fence COMMIT
+defers as `review_session_stale` with the ordinary 60-second retry rather than
+aborting as `controller_context_lost`; once the fence COMMIT succeeds, a later
+expiry does not turn the attempted POST into a deferral or a second attempt. A
 completed result on a live claim is retained until an accepted or negative
 receipt exists.
 

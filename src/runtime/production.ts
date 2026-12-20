@@ -1215,6 +1215,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     reviews: readonly PullRequestReview[],
+    observedAt?: string,
   ): Parameters<Repositories["recordCompletedReviewSnapshot"]>[0] | undefined => {
     if (
       viewer.id === undefined ||
@@ -1241,6 +1242,7 @@ async function createProductionRoleRuntime(
       publisherUserId: viewer.id,
       githubHost: identityHost,
       submittedAt: completion.submittedAt,
+      ...(observedAt === undefined ? {} : { observedAt }),
     };
   };
   const retainHeadCommentCompletion = (
@@ -1847,7 +1849,13 @@ async function createProductionRoleRuntime(
         // A later review on H2 must not erase verified COMMENT coverage when
         // the current head returns to H1, even without any prior local history.
         const coverage = commentReviewAllowed
-          ? headCommentCompletion(repository, pullRequestNumber, headSha, reviews)
+          ? headCommentCompletion(
+              repository,
+              pullRequestNumber,
+              headSha,
+              reviews,
+              stateReadStarts.get(pullRequestNumber),
+            )
           : undefined;
         const latestRequest = requests
           .filter((request) => request.login.toLowerCase() === viewerLogin)
