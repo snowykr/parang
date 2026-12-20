@@ -565,3 +565,153 @@ test("#423-webhook a delayed review webhook after pull_request_closed keeps the 
     }
   }
 });
+
+// #444-legacy: a terminal snapshot written before the same-head job ended, and
+// a legacy storage-time dismissed snapshot written after it, carry no verified
+// GET-start provenance. Neither may retire a non-manual pull_request_closed
+// recovery candidate; only a later state GET that began after the job finished
+// can complete recovery.
+test("#444-legacy pre-termination terminal rows and legacy storage-time dismissed rows without provenance keep the terminal candidate until a later GET observes closure", async () => {
+  for (const variant of ["closed", "merged", "merged_with_fix", "dismissed"] as const) {
+    const database = new ParangDatabase(":memory:");
+    const repositories = new Repositories(database);
+    const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+    const tPre = t0 + 5_000;
+    const t1 = t0 + 10_000;
+    const t2 = t0 + 20_000;
+    const t3 = t0 + 30_000;
+    let pullRequestState = "OPEN";
+    const gateway: GhGateway = {
+      verifyUser: async () => ({ id: "101", login: "reviewer" }),
+      listOpenPullRequests: async () => [],
+      getPullRequest: async () => ({ ...pullRequest, state: pullRequestState }),
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
+      getPullRequestReviews: async () => [],
+      getPullRequestReviewRequests: async () => [],
+      getPullRequestCommitShas: async () => [headSha],
+      run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    };
+    const latestSnapshot = () =>
+      database.sqlite
+        .query(
+          "SELECT head_sha, status, review_state, stale_reason, submitted_at, observed_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(repository.id, pullRequest.number);
+    let stop: ReturnType<typeof startDaemonLifecycle> | undefined;
+    const scopes: Array<"all" | "terminal_candidates"> = [];
+    let discovered: readonly CompletedReviewObservation[] | undefined;
+    try {
+      setSystemTime(t0);
+      const configured = { ...repository, githubHost: "github.com" };
+      const job = admitNativeJob(repositories, configured);
+      const claimToken = job.claimToken;
+      if (!claimToken) throw new Error("expected a claimed review job");
+      database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(job.id);
+
+      if (variant !== "dismissed") {
+        setSystemTime(tPre);
+        repositories.recordCompletedReviewSnapshot({
+          repositoryId: configured.id,
+          pullRequestNumber: pullRequest.number,
+          headSha,
+          status: "STALE",
+          staleReason: variant,
+        });
+        expect(latestSnapshot()).toMatchObject({
+          head_sha: headSha,
+          status: "STALE",
+          stale_reason: variant,
+          observed_at: new Date(tPre).toISOString(),
+        });
+      }
+
+      setSystemTime(t1);
+      const detail = { phase: "controller", code: "pull_request_closed" };
+      repositories.cancelReviewJob(job.id, claimToken, "pull_request_closed", detail, {
+        kind: "stale_request",
+        code: "pull_request_closed",
+        detail,
+        retry: "none",
+        phase: "controller",
+      });
+      const candidate = {
+        repositoryId: configured.id,
+        pullRequestNumber: pullRequest.number,
+        headSha,
+        inactiveCard: false,
+        finishedAt: new Date(t1).toISOString(),
+      };
+      expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+
+      if (variant === "dismissed") {
+        setSystemTime(t2);
+        repositories.recordCompletedReviewSnapshot({
+          repositoryId: configured.id,
+          pullRequestNumber: pullRequest.number,
+          headSha,
+          status: "STALE",
+          staleReason: "dismissed",
+        });
+        expect(latestSnapshot()).toMatchObject({
+          head_sha: headSha,
+          status: "STALE",
+          stale_reason: "dismissed",
+          observed_at: new Date(t2).toISOString(),
+        });
+        expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+      }
+
+      const control = await createProductionControlRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+        seams: { gateway },
+      });
+      repositories.upsertRepository({ ...configured, enabled: false });
+      expect(repositories.listEnabledRepositories()).toEqual([]);
+      expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([candidate]);
+
+      setSystemTime(t3);
+      pullRequestState = "CLOSED";
+      const runtime: ControlPlaneRuntime = {
+        refreshCi: async () => undefined,
+        reconciliationIntervalMs: 600_000,
+        discoverCompletedReviews: async (repo, scope, beginRead, retainEvidence) => {
+          scopes.push(scope ?? "all");
+          const result = await control.discoverCompletedReviews!(repo, scope, beginRead, retainEvidence);
+          discovered = result;
+          return result;
+        },
+      };
+      const lifecycle = startDaemonLifecycle(repositories, runtime);
+      stop = lifecycle;
+      await lifecycle.startupReady;
+
+      expect(scopes).toEqual(["terminal_candidates"]);
+      const recovered = discovered?.find((item) => item.pullRequestNumber === pullRequest.number);
+      if (!recovered) throw new Error("expected a closed terminal observation from terminal-only discovery");
+      expect(recovered).toMatchObject({
+        repositoryId: configured.id,
+        pullRequestNumber: pullRequest.number,
+        headSha,
+        status: "STALE",
+        staleReason: "closed",
+      });
+      expect(recovered.observedAt).toBe(new Date(t3).toISOString());
+      expect(latestSnapshot()).toMatchObject({
+        head_sha: headSha,
+        status: "STALE",
+        stale_reason: "closed",
+        observed_at: new Date(t3).toISOString(),
+      });
+      expect(repositories.listTerminalReviewCandidates(configured.id)).toEqual([]);
+    } finally {
+      try {
+        await stop?.();
+      } finally {
+        setSystemTime();
+        database.close();
+      }
+    }
+  }
+});

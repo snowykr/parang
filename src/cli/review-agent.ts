@@ -79,7 +79,7 @@ export function verifyResidentBuild(resident: ReviewAgentBuild, local: ReviewAge
 
 class IncompatibleResidentError extends Error {
   constructor(
-    readonly field: "SDK" | "environment" | "policy" | "capabilities",
+    readonly field: "SDK" | "environment" | "policy" | "capabilities" | "preset",
     readonly sdkVersion?: string,
   ) {
     super(`Incompatible resident ${field}`);
@@ -113,6 +113,10 @@ export function reviewAgentFailureDiagnostic(error: unknown): string {
       ? "Resident review agent build differs from this executor; stop the existing resident so the next attach starts this build."
       : "Resident review agent build cannot be verified against this executor; stop the existing resident so the next attach starts this build.";
   const message = error instanceof Error ? error.message : "";
+  if (/Resident review agent (?:is not running|stopped during readiness)/i.test(message))
+    return "Executor review agent is not running; keep the existing resident running before probing readiness.";
+  if (/Resident review agent changed during readiness/i.test(message))
+    return "Executor review agent changed during readiness; keep the same resident running and retry.";
   if (/PARANG_REVIEW_ENVIRONMENT_ID|PARANG_GJC_AGENT_DIR/.test(message))
     return "Provision the executor environment identity and host-local GJC provider directory.";
   if (/GitHub login/.test(message))
@@ -169,12 +173,16 @@ export function reviewAgentProbeDetail(error: unknown): string | undefined {
   return undefined;
 }
 
-export function parseReviewAgentArguments(
-  args: readonly string[],
-): ComputeAgentRootOptions & { command: "attach" | "serve" | "probe" | "capabilities"; runtimeRoot: string } {
+export function parseReviewAgentArguments(args: readonly string[]): ComputeAgentRootOptions & {
+  command: "attach" | "serve" | "probe" | "capabilities";
+  runtimeRoot: string;
+  readiness?: true;
+} {
   const [command, ...rest] = args;
   if (command !== "attach" && command !== "serve" && command !== "probe" && command !== "capabilities")
     throw new Error("Expected fixed review-agent attach, serve, probe, or capabilities command");
+  const readiness = command === "probe" && rest[0] === "--readiness";
+  if (readiness) rest.shift();
   const roots: { runtimeRoot: string; workspaceRoot?: string; cacheRoot?: string } = {
     runtimeRoot: join(homedir(), ".parang-review-agent"),
   };
@@ -194,7 +202,7 @@ export function parseReviewAgentArguments(
     roots[key] = value;
   }
   computeAgentRootArguments(roots);
-  return { command, ...roots };
+  return { command, ...(readiness ? { readiness: true as const } : {}), ...roots };
 }
 type AgentRoots = Required<ComputeAgentRootOptions> & { readonly agentDir: string };
 function rootManifest(roots: AgentRoots): string {
@@ -273,6 +281,75 @@ async function attachSocket(path: string, roots: AgentRoots): Promise<Socket> {
     throw error;
   }
 }
+type ResidentHello = Extract<ReviewAgentMessage, { type: "hello" }>;
+
+async function readResidentHello(socket: Socket): Promise<ResidentHello> {
+  return new Promise<ResidentHello>((resolve, reject) => {
+    const decoder = new ReviewAgentFrameDecoder();
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error("Resident readiness handshake timed out"));
+    }, 5_000);
+    const finish = (): void => {
+      clearTimeout(timer);
+      socket.destroy();
+    };
+    socket.on("data", (bytes) => {
+      try {
+        const message = decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)[0];
+        if (!message) return;
+        if (message.type !== "hello") throw new Error("Resident readiness handshake is invalid");
+        finish();
+        resolve(message);
+      } catch (error) {
+        finish();
+        reject(error);
+      }
+    });
+    socket.once("error", (error) => {
+      finish();
+      reject(error);
+    });
+    socket.once("close", () => {
+      clearTimeout(timer);
+      reject(new Error("Resident readiness handshake closed"));
+    });
+  });
+}
+
+function verifyResidentHello(hello: ResidentHello): void {
+  const revisions = hello.capabilities.filter((value) => value.startsWith("runtime-revision-v1:"));
+  const revision = revisions[0]?.slice("runtime-revision-v1:".length);
+  if (revisions.length > 1 || (revision !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)))
+    throw new Error("Resident readiness handshake is invalid");
+  verifyResidentBuild(
+    { version: hello.runtimeVersion, revision },
+    { version: parangVersion(), revision: parangRevision() },
+  );
+  // Local installs can share the same package version and have no revision.
+  // The controller still requires a compatible SDK, policy and feature set.
+  if (hello.sdkVersion !== COMPUTE_SDK_VERSION) throw new IncompatibleResidentError("SDK", hello.sdkVersion);
+  if (hello.environmentId !== process.env.PARANG_REVIEW_ENVIRONMENT_ID)
+    throw new IncompatibleResidentError("environment");
+  if (hello.policyDigest !== gjcReviewPolicyDigest()) throw new IncompatibleResidentError("policy");
+  if (!COMPUTE_REQUIRED_CAPABILITIES.every((capability) => hello.capabilities.includes(capability)))
+    throw new IncompatibleResidentError("capabilities");
+}
+
+async function acquirePrivateLock(runtimeRoot: string, name: string) {
+  const { acquireNativeFileLock } = await import("../runtime/native-child-process.js");
+  const lockPath = join(runtimeRoot, name);
+  const lockFile = await open(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  try {
+    const stat = await lockFile.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)
+      throw new Error("Unsafe resident singleton lock");
+  } finally {
+    await lockFile.close();
+  }
+  return acquireNativeFileLock(lockPath, 0, { closeOnExec: true });
+}
+
 async function identity(root: string): Promise<string> {
   const path = join(root, "agent-id");
   try {
@@ -383,6 +460,7 @@ async function prepare(roots: AgentRoots & { temporaryRoot: string }, lockFd: nu
 export async function runReviewAgent(args: readonly string[]): Promise<number> {
   const parsed = parseReviewAgentArguments(args);
   const { command } = parsed;
+  const readiness = command === "probe" && parsed.readiness === true;
   const computeRoots = await prepareComputeAgentRoots(parsed);
   const configuredAgentDir = process.env.PARANG_GJC_AGENT_DIR;
   if (!configuredAgentDir) throw new Error("Provision PARANG_GJC_AGENT_DIR on the executor");
@@ -451,7 +529,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     });
     return 0;
   }
-  if (command === "probe") {
+  if (command === "probe" && !readiness) {
     const { configuredGitHubHost, loadConfigFile } = await import("../config/load.js");
     const { checkReviewSourceLogin } = await import("../runtime/review-source-fetch.js");
     const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
@@ -470,75 +548,41 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     } catch (error) {
       if (!connectionUnavailable(error)) throw error;
     }
+    if (!resident && readiness) throw new Error("Resident review agent is not running");
     if (resident) {
-      const hello = await new Promise<Extract<ReviewAgentMessage, { type: "hello" }>>((resolve, reject) => {
-        const socket = resident!;
-        const decoder = new ReviewAgentFrameDecoder();
-        const timer = setTimeout(() => {
-          socket.destroy();
-          reject(new Error("Resident readiness handshake timed out"));
-        }, 5_000);
-        const finish = (): void => {
-          clearTimeout(timer);
-          socket.destroy();
-        };
-        socket.on("data", (bytes) => {
-          try {
-            const message = decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)[0];
-            if (!message) return;
-            if (message.type !== "hello") throw new Error("Resident readiness handshake is invalid");
-            finish();
-            resolve(message);
-          } catch (error) {
-            finish();
-            reject(error);
-          }
-        });
-        socket.once("error", (error) => {
-          finish();
-          reject(error);
-        });
-        socket.once("close", () => {
-          clearTimeout(timer);
-          reject(new Error("Resident readiness handshake closed"));
-        });
-      });
+      const hello = await readResidentHello(resident);
       // A resident of another build is not readiness evidence for this executor; it is never stopped here.
-      if (command === "probe") {
-        const revisions = hello.capabilities.filter((value) => value.startsWith("runtime-revision-v1:"));
-        const revision = revisions[0]?.slice("runtime-revision-v1:".length);
-        if (revisions.length > 1 || (revision !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)))
-          throw new Error("Resident readiness handshake is invalid");
-        verifyResidentBuild(
-          { version: hello.runtimeVersion, revision },
-          { version: parangVersion(), revision: parangRevision() },
-        );
-        // Local installs can share the same package version and have no revision.
-        // The controller still requires a compatible SDK, policy and feature set.
-        if (hello.sdkVersion !== COMPUTE_SDK_VERSION) throw new IncompatibleResidentError("SDK", hello.sdkVersion);
-        if (hello.environmentId !== process.env.PARANG_REVIEW_ENVIRONMENT_ID)
-          throw new IncompatibleResidentError("environment");
-        if (hello.policyDigest !== gjcReviewPolicyDigest()) throw new IncompatibleResidentError("policy");
-        if (!COMPUTE_REQUIRED_CAPABILITIES.every((capability) => hello.capabilities.includes(capability)))
-          throw new IncompatibleResidentError("capabilities");
+      if (command === "probe") verifyResidentHello(hello);
+      if (readiness) {
+        const release = await acquirePrivateLock(runtimeRoot, "agent.probe.lock");
+        try {
+          const settings = await prepare(roots, release.fd);
+          if (!hello.presets.includes(settings.preset)) throw new IncompatibleResidentError("preset");
+          let next: Socket;
+          try {
+            next = await attachSocket(join(runtimeRoot, "agent.sock"), roots);
+          } catch (error) {
+            if (connectionUnavailable(error)) throw new Error("Resident review agent stopped during readiness");
+            throw error;
+          }
+          const after = await readResidentHello(next);
+          verifyResidentHello(after);
+          if (after.agentId !== hello.agentId || after.agentIncarnation !== hello.agentIncarnation)
+            throw new Error("Resident review agent changed during readiness");
+          if (!after.presets.includes(settings.preset)) throw new IncompatibleResidentError("preset");
+          process.stdout.write(`${JSON.stringify(after)}\n`);
+        } finally {
+          release();
+        }
+        return 0;
       }
       process.stdout.write(`${JSON.stringify(hello)}\n`);
       return 0;
     }
   }
-  const { acquireNativeFileLock } = await import("../runtime/native-child-process.js");
   const { disableProcessDumpable } = await import("../runtime/process-hardening.js");
   disableProcessDumpable();
-  const lockPath = join(runtimeRoot, "agent.lock");
-  const lockFile = await open(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-  try {
-    const stat = await lockFile.stat();
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)
-      throw new Error("Unsafe resident singleton lock");
-  } finally {
-    await lockFile.close();
-  }
-  const release = await acquireNativeFileLock(lockPath, 0, { closeOnExec: true });
+  const release = await acquirePrivateLock(runtimeRoot, "agent.lock");
   try {
     const settings = await prepare(roots, release.fd);
     const agentId = await identity(runtimeRoot);

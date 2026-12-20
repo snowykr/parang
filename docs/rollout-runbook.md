@@ -42,7 +42,7 @@ warning and ignores them; the dashboard's repository list (or
 `parang repo list --json`) shows what the database holds.
 ### Stop and requeue work on a disabled worker
 
-SDK and version upgrades of residents are covered in [Upgrading from 0.5.7 to 0.5.8](#upgrading-from-057-to-058). A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state and verify a successful handshake and journal reconciliation before restoring capacity.
+SDK and version upgrades of residents are covered in [Upgrading from 0.5.7 to 0.5.8](#upgrading-from-057-to-058). A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state; verify a successful handshake and journal reconciliation, and actual readiness with `parang review-agent probe --readiness` against that same resident, before restoring capacity. The readiness probe never stops, restarts or replaces the resident.
 
 Use HTTPS or localhost for Web Locks. Do not use this action to recover a crashed or disconnected worker. Reconnect the original worker and reconcile its journal first. While termination is being checked, no other review of that PR can start, even on a new commit. Lost termination evidence can block the PR indefinitely.
 
@@ -1122,8 +1122,16 @@ CI** on), `pull_request_closed` when the worker running the review sees it first
 Completed-review discovery and webhooks, which also end them as
 `pull_request_closed` in a repository that is on, do not read a repository that
 is off or removed. Completed-review discovery also re-reads a non-manual
-`pull_request_closed` job's ended pull request only until a snapshot observation
-made after it finished is recorded; that snapshot read has its own bounded
+`pull_request_closed` job's ended pull request until a verified observation
+whose pull request read began after the job finished is recorded. A snapshot row
+alone never retires this terminal discovery seed: a terminal snapshot recorded
+before the job finished, or a legacy row whose `observed_at` is storage write
+time without verified GET-start provenance, cannot suppress the re-read.
+Discovery captures `observedAt` before the GET and records verified observations
+as `review.completed_state_observed` or `review.completed_not_resolved` audit
+evidence. A terminal observation (merged, or stale `closed`, `merged` or
+`merged_with_fix`) retires the non-manual closed seed across heads; other
+observations match the job's head. That snapshot read has its own bounded
 budget, separate from the closure probe, and stops on worker shutdown. `repo
 remove` keeps history and requests known webhook cleanup; webhook intent can
 remain pending until the normal reconciliation loop succeeds. `repo add` (or the
@@ -1713,6 +1721,9 @@ controller:
    proves a resident only while a `review-agent serve` process of that account
    is running (see
    [Checking a resident after an upgrade](#checking-a-resident-after-an-upgrade)).
+   `parang review-agent probe --readiness` is new in this build, requires a
+   running resident and performs the actual readiness check described there; it
+   never prints a synthetic hello when no resident is running.
 5. Update the controller and continue only when it runs 0.5.8.
    - User units: `parang update --to v0.5.8 --yes` (not `--now`) only schedules
      the update; wait until `parang update --status` reports `completed` and
@@ -1724,8 +1735,18 @@ controller:
      same 0.5.8 build; start only the control plane, confirm the schema 124
      migration and stable startup, then start the worker.
 6. Second verification, through the controller. Once the controller has
-   started the 0.5.8 resident, repeat the probe of step 4: with a resident
-   running it must succeed against it. For enabled Local, wait until
+   started the 0.5.8 resident, verify it with
+   `parang review-agent probe --readiness` from the new entrypoint and the same
+   roots as step 4. It must succeed against that same resident: it reruns the
+   executor preparation and sandbox/provider check, matches build, SDK, policy,
+   environment, capabilities and configured preset, and confirms the same
+   `agentId` and incarnation without stopping, restarting or replacing the
+   resident. Ordinary `parang review-agent probe` remains the installed-CLI,
+   compatibility and GitHub-login check; it does not run the readiness check.
+   If readiness fails, the resident is left running and the fault must be
+   recovered manually (fix the reported Git, disk, namespace/provider or build
+   condition, or drain and stop the resident as in step 3 to switch it); the
+   probe never restarts or replaces it. For enabled Local, wait until
    `parang env show local` reports `ready` after worker startup. Local is
    checked automatically; `env test` only accepts SSH environments.
    For each SSH environment, read the current revision with `parang env show <id>`,
@@ -1769,7 +1790,26 @@ Rollback keeps the controller, worker and every resident on one build and SDK:
 
 ### Checking a resident after an upgrade
 
-Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. When no resident is listening, the probe does not start one and does not fail for that reason: it prints the probing CLI's own handshake, which proves only the installed version and SDK. Confirm that a `review-agent serve` process of that account is running before treating a successful probe as resident evidence. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match; the required capability set includes `review_progress_extension_v1`. If just one revision is known, the probe cannot verify the build and fails. An older resident without `review_progress_extension_v1` is reported as incompatible, and the controller rejects it as `agent_incompatible`. The probe never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
+Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. When no resident is listening, this probe does not start one and does not fail for that reason: it prints the probing CLI's own handshake, which proves only the installed version and SDK. Use `parang review-agent probe --readiness` for the actual readiness check; `--readiness` must immediately follow `probe`, and the remaining flags are the same roots as attach. Confirm that a `review-agent serve` process of that account is running before treating a successful probe as resident evidence. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match; the required capability set includes `review_progress_extension_v1`. If just one revision is known, the probe cannot verify the build and fails. An older resident without `review_progress_extension_v1` is reported as incompatible, and the controller rejects it as `agent_incompatible`. The probe never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
+
+`parang review-agent probe --readiness` exists only in the new build and
+requires a running resident. Without one it fails and prints no hello; it never
+starts `serve` and never prints a synthetic hello. It skips the GitHub login
+check, reruns the full executor preparation and sandbox/provider probe even
+while the resident is alive, verifies build, SDK, environment, review policy,
+required capabilities and configured preset, and handshakes twice to require
+the same `agentId` and incarnation. On success it prints exactly one resident
+hello JSON line. It never stops, restarts or replaces the resident: it uses its
+own private `agent.probe.lock`, leaves `agent.lock` and existing resident
+connections untouched, and reports a resident changed between its handshakes as
+a failure. Over SSH or WSL it runs the fixed `review-agent probe --readiness`
+command with a private pinned known-hosts file, a 16 KiB output limit and a
+timeout of up to 300 seconds; raw stderr and provider diagnostics are not
+returned. A readiness failure leaves the executor blocked or quarantined and is
+recovered manually by fixing the reported Git, disk, namespace/provider or
+build condition; if the entrypoint or resident is an older build, switch it to
+the matching new build as in the upgrade steps. The probe never performs that
+recovery or replaces the resident.
 
 For local provisioning failures, read the probe's second stderr line for the failing check, path and system error code when available. A missing GJC directory requires provisioning the worker's provider directory, not changing a socket or deleting a journal. Check root ownership, socket permissions and the configured root manifest separately.
 
@@ -1781,7 +1821,7 @@ Correlate the run ID with the reservation's claim token and the resident journal
 - `controller_preparation_drain_unresolved` means a controller-side cache writer could not prove it had stopped. If the attempt still owns its undispatched claim, the controller ends it with that code and schedules no retry. If the reaper already won, `controller_preparation_timeout` remains the run outcome, including on terminal fourth expiry; any scheduled or active successor is unchanged. The late diagnosis is an audit event, not another failed run or another notification. The worker retains the repository cache lock in either case. Only that attempt owns the terminal outcome: any later job that finds the same repository's cache still held defers as `controller_repository_cache_held` with a 60-second backoff. That deferral is nonterminal and uncounted — no failure notification, no fault, and no spent preparation budget — and a job for a different repository is unaffected. Recover the held cache only after the supervised stop and native descendant verification below; unrelated caches continue normally.
 - A descriptor records what was offered. A supervisor heartbeat can come from Git source preparation. Neither records a review start.
 - `not_started` proves no supervised child launched; `supervisor_drained` proves physical termination. Neither receipt by itself says whether the resident recorded a result or whether logical start admission occurred. Reconciliation checks the resident's terminal record and result digest separately. An absent row (`unknown`) is not a no-result receipt.
-- An `environment_fault` blocks new placement on that worker session and does not cancel healthy siblings. The quarantine survives ordinary reconnects and a coordinator restart on the same environment revision and agent; a later healthy attachment can clear it through a separate automatic capability revalidation with bounded backoff, while a fresh operator probe still clears it immediately. Admission requires a compatible agent and successful journal reconciliation; a failed automatic revalidation keeps the session blocked with `Executor capability revalidation failed`. A quarantine already cleared by a probe or automatic revalidation is not recreated from the old negative receipt on restart.
+- An `environment_fault` blocks new placement on that worker session and does not cancel healthy siblings. The quarantine survives ordinary reconnects and a coordinator restart on the same environment revision and agent; journal reconciliation or an ACK and a compatible hello never clear it by themselves; a later healthy attachment only arms a separate readiness revalidation, which clears the quarantine only after the pinned `parang review-agent probe --readiness` check succeeds against the same resident (same `agentId` and incarnation, with the full preparation and sandbox/provider probe). Automatic revalidation retries with bounded exponential backoff (1 second doubling to a 60-second cap), and a failed check keeps the session blocked with `Executor capability revalidation failed`. An explicit operator probe preempts that backoff but also keeps the quarantine until readiness succeeds, and a failed explicit probe schedules no automatic retry. The probe never stops, restarts or replaces the resident, and readiness requires the new build; a persistent readiness failure needs manual recovery. Admission requires a compatible agent, successful journal reconciliation and no unresolved quarantine. A quarantine already cleared by a successful readiness verification is not recreated from the old negative receipt on restart.
 - An `authorization_expired` negative result is deferred as `review_analysis_failed`, not as an `environment_fault`; it does not quarantine the session. Its slot stays occupied until an authenticated drained ACK or reconciliation snapshot supplies the exact typed drain receipt; a receipt-less ACK or snapshot does not release it.
 - A stalled agent frame write is detected after a bounded write timeout of up to 30 seconds (capped below the maximum authorization lease), not by the remaining lease, and detaches only that exact attachment as `attachment_write_timeout`, even while a poll is waiting on the write; healthy receives do not prevent it, and it does not quarantine the environment. The timeout is not shortened to the remaining lease: when 1 second remains, the resident authorization lease can expire first (`authorization_expired`), so detach before lease expiry is not guaranteed.
 - `Review result rejected: commit binding (baseSha)` or `(headSha)` means the analysis returned but failed validation against that attempt's commits. `resultRejection` in the controller's attempt detail and log records the rule and, for commit binding, the field. `invalid_result` identifies other validation failures. Neither diagnosis permits publishing the result or rewriting its commits. A generic `Remote analysis process failed` without this metadata does not establish a specific cause, especially on older attempts. A later successful retry does not change that evidence.
@@ -2816,7 +2856,10 @@ An SSH resident must advertise the new required capability
 `review_progress_extension_v1` and implement the nonce-bound progress/extension
 messages; an older resident is rejected as `agent_incompatible` and cannot take
 reviews. `parang review-agent probe` checks the same required capability set,
-build and policy. The resident journal also gains immutable
+build and policy; against a running resident,
+`parang review-agent probe --readiness` performs the actual readiness check
+(new in this build, rerunning preparation without stopping or replacing the
+resident). The resident journal also gains immutable
 `agent_execution_extension_grants` and bounded
 `agent_execution_extension_rejections` tables. Use the existing
 [update](#updating) or [manual shared-database upgrade](#manual-shared-database-upgrades)
@@ -2824,8 +2867,10 @@ procedure with the paired resident switch below. `parang update` moves only the
 controller's user units, never an SSH resident: drain, stop both roles, retain a
 consistent backup, put controller and worker on the same build, update every SSH
 resident to that build, terminate its old `review-agent serve` process so the
-controller starts the new build, then verify `parang review-agent probe`,
-`env test` and Local readiness before restoring lanes. Keep resident runtime-root
+controller starts the new build, then verify
+`parang review-agent probe --readiness` against the running resident, `env test`
+and Local readiness before restoring lanes. A failed readiness check keeps the executor blocked and is
+recovered manually; the probe never restarts or replaces the resident. Keep resident runtime-root
 and workspace copies from before the switch and restore them with the matching
 build; do not run an older resident against roots used by the new build. There
 is no mixed-version operation.

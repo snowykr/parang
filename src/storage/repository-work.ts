@@ -995,9 +995,10 @@ const manualReviewWithInactiveCard = (jobs: string): string =>
 /**
  * A non-manual review cancelled because GitHub reported its pull request closed
  * or merged. Its immediate snapshot write is best effort, so it remains a
- * terminal discovery seed until an observation made after it finished is
- * recorded; any such observation ends the seed so a still-open pull request
- * cannot be re-read forever.
+ * terminal discovery seed until a verified observation made after it finished
+ * is recorded; any such observation ends the seed so a still-open pull request
+ * cannot be re-read forever. Snapshot rows alone carry no verified GET-start
+ * provenance and never retire this seed.
  */
 const nonManualPullRequestClosedJob = (jobs: string): string =>
   `(${jobs}.state = 'CANCELLED'
@@ -9949,17 +9950,23 @@ export class RepositoryWork extends RepositoryLifecycle {
     eventType: "review.completed_not_resolved" | "review.completed_state_observed",
   ): void {
     const headSha = snapshot.headSha.toLowerCase();
+    const staleReason = snapshot.staleReason?.toLowerCase();
+    const terminalObservation =
+      snapshot.status === "MERGED" ||
+      (snapshot.status === "STALE" &&
+        (staleReason === "closed" || staleReason === "merged" || staleReason === "merged_with_fix"));
     const detail = canonicalizeJson({ headSha, pullRequestNumber: snapshot.pullRequestNumber, observedAt });
     const subject = `${snapshot.pullRequestNumber}:${headSha}`;
     const candidates = this.database.sqlite
-      .query<{ id: string; ended_at: string }, [string, number, string, string]>(
+      .query<{ id: string; ended_at: string }, [string, number, number, string, string]>(
         `SELECT jobs.id, COALESCE(jobs.finished_at, jobs.requested_at) AS ended_at
          FROM review_jobs AS jobs
-         WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) = ?
+         WHERE jobs.repository_id = ? AND jobs.pull_request_number = ?
+           AND (? = 1 OR lower(jobs.head_sha) = ?)
            AND ${nonManualPullRequestClosedJob("jobs")}
            AND julianday(?) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))`,
       )
-      .all(snapshot.repositoryId, snapshot.pullRequestNumber, headSha, observedAt);
+      .all(snapshot.repositoryId, snapshot.pullRequestNumber, terminalObservation ? 1 : 0, headSha, observedAt);
     for (const candidate of candidates) {
       this.database.sqlite
         .query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
@@ -10338,6 +10345,7 @@ export class RepositoryWork extends RepositoryLifecycle {
            SELECT 1 FROM completed_review_snapshots AS terminal
            WHERE terminal.repository_id = jobs.repository_id
              AND terminal.pull_request_number = jobs.pull_request_number
+             AND NOT ${nonManualPullRequestClosedJob("jobs")}
              AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix'))
                OR (terminal.status = 'STALE' AND terminal.stale_reason = 'dismissed'
                  AND (NOT ${nonManualPullRequestClosedJob("jobs")}
@@ -10354,7 +10362,8 @@ export class RepositoryWork extends RepositoryLifecycle {
          )
          AND NOT EXISTS (
            SELECT 1 FROM audit_log AS observed
-           WHERE ${nonManualPullRequestClosedJob("jobs")}
+           WHERE observed.repository_id = jobs.repository_id
+             AND ${nonManualPullRequestClosedJob("jobs")}
              AND julianday(observed.created_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))
              AND (
                observed.reconciliation_key = 'review.completed_not_resolved:' || jobs.id || ':' || COALESCE(jobs.finished_at, jobs.requested_at)

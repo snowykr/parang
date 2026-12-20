@@ -10,6 +10,15 @@ export interface ComputeAgentRootOptions {
   readonly cacheRoot?: string;
 }
 
+export type ComputeAgentOperation = "attach" | "probe-readiness";
+
+/** Fixed argument sequences only; callers cannot inject arbitrary agent commands. */
+export function computeAgentOperationArguments(operation: ComputeAgentOperation): string[] {
+  if (operation === "attach") return ["attach"];
+  if (operation === "probe-readiness") return ["probe", "--readiness"];
+  throw new TypeError("Unknown review agent operation");
+}
+
 /** Fixed named flags only; root values are never interpreted as commands. */
 export function computeAgentRootArguments(roots: ComputeAgentRootOptions): string[] {
   const args: string[] = [];
@@ -149,6 +158,7 @@ export function buildWslAgentCommand(
   execution: Extract<ComputeExecution, { mode: "wsl" }>,
   entrypoint: string,
   roots: ComputeAgentRootOptions = {},
+  operation: ComputeAgentOperation = "attach",
 ): string {
   assertComputeWslDistribution(execution.distribution);
   assertComputeLinuxPath(entrypoint);
@@ -159,7 +169,7 @@ export function buildWslAgentCommand(
     "--exec",
     entrypoint,
     "review-agent",
-    "attach",
+    ...computeAgentOperationArguments(operation),
     ...computeAgentRootArguments(roots),
   ]);
 }

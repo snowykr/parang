@@ -22,6 +22,15 @@ import { sha256Hex } from "../src/contracts/canonical.js";
 import type { AgentReviewExecutor, createAgentReviewExecutor } from "../src/runtime/agent-review-execution.js";
 import { agentWorktreeMarkerName } from "../src/runtime/agent-worktree-custody.js";
 import {
+  COMPUTE_REQUIRED_CAPABILITIES,
+  COMPUTE_SDK_VERSION,
+  computeRuntimeDigest,
+} from "../src/runtime/compute-agent-channel.js";
+import { ComputeSessionManager, type ComputeSessionManagerOptions } from "../src/runtime/compute-session-manager.js";
+import type { ComputeSshSession } from "../src/runtime/compute-ssh.js";
+import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
+import type { RemoteReviewComputeInput } from "../src/runtime/remote-review-compute.js";
+import {
   ensurePrivateAgentRoot,
   ResidentReviewAgent,
   type ResidentReviewAgentOptions,
@@ -41,6 +50,9 @@ import {
   reviewAttemptDescriptorDigest,
 } from "../src/runtime/review-agent-protocol.js";
 import { ReviewSourceFetchError } from "../src/runtime/review-source-identity.js";
+import type { ComputeEnvironment } from "../src/storage/compute-environments.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
 import { CHECKOUT_POLICY_DIGEST } from "../src/storage/repository-types.js";
 import { startPreparedAttempt } from "./fixtures/review-agent-attempt.js";
 import { writeReviewSourceCommands } from "./fixtures/review-source.js";
@@ -6972,6 +6984,395 @@ test.skipIf(process.platform !== "linux")(
     }
   },
 );
+
+interface ResidentBridge extends ComputeSshSession {
+  readonly socket: Socket;
+}
+
+type ResidentHello = Extract<ReviewAgentMessage, { type: "hello" }>;
+type ResidentReadinessVerification = (
+  environment: ComputeEnvironment,
+  residentHello: ResidentHello,
+  signal: AbortSignal,
+) => Promise<void>;
+
+function connectResidentTransport(socketPath: string): ResidentBridge {
+  const socket = connect(socketPath);
+  let closed = false;
+  let finished = false;
+  let finishExit!: (result: { exitCode: number; stderr: string }) => void;
+  const exited = new Promise<{ exitCode: number; stderr: string }>((resolve) => {
+    finishExit = resolve;
+  });
+  const finish = (result: { exitCode: number; stderr: string }) => {
+    if (finished) return;
+    finished = true;
+    finishExit(result);
+  };
+  const stdout = new ReadableStream<Uint8Array>({
+    start(controller) {
+      socket.on("data", (bytes) => {
+        try {
+          controller.enqueue(typeof bytes === "string" ? Buffer.from(bytes) : bytes);
+        } catch {}
+      });
+      socket.on("error", (error) => {
+        try {
+          controller.error(error);
+        } catch {}
+        finish({ exitCode: 255, stderr: String(error) });
+      });
+      socket.once("close", () => {
+        try {
+          controller.close();
+        } catch {}
+        finish({ exitCode: 255, stderr: "resident bridge closed" });
+      });
+    },
+    cancel() {
+      socket.destroy();
+    },
+  });
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    if (socket.destroyed) return;
+    await new Promise<void>((resolve) => {
+      socket.once("close", () => resolve());
+      socket.destroy();
+    });
+  };
+  return {
+    socket,
+    stdout,
+    exited,
+    write: async (bytes) => {
+      if (closed || socket.destroyed) throw new Error("Resident bridge closed");
+      await new Promise<void>((resolve, reject) => {
+        socket.write(bytes, (error) => (error ? reject(error) : resolve()));
+      });
+    },
+    close,
+  };
+}
+
+function seedRemoteResidentAttempt(database: ParangDatabase) {
+  const repositories = new Repositories(database);
+  const at = new Date().toISOString();
+  const connection = { host: "fixture", entrypoint: "/opt/parang/bin/parang" };
+  const pinnedHostKey = { publicKey: "ssh-ed25519 fixture", fingerprint: "SHA256:fixture" };
+  repositories.upsertRepository({
+    id: "repo",
+    provider: "github",
+    externalId: "owner/repo",
+    owner: "owner",
+    name: "repo",
+    defaultBranch: "main",
+  });
+  database.sqlite
+    .query(`INSERT INTO compute_environments
+      (id,label,kind,enabled,lane_limit,priority,revision,connection_json,pinned_host_key_json,created_at,updated_at)
+      VALUES ('remote','Remote','ssh',1,3,0,2,?,?,?,?)`)
+    .run(JSON.stringify(connection), JSON.stringify(pinnedHostKey), at, at);
+  database.sqlite
+    .query(`INSERT INTO review_jobs
+      (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,requested_at,started_at,claim_token,heartbeat_at,lease_expires_at)
+      VALUES ('job','repo',1,?,?,?,'RUNNING',?,?,'attempt',?,?)`)
+    .run("1".repeat(40), "2".repeat(40), "c".repeat(64), at, at, at, new Date(Date.now() + 60_000).toISOString());
+  database.sqlite
+    .query(`INSERT INTO review_runs (id,job_id,attempt,state,started_at,environment_id)
+      VALUES ('attempt','job',1,'RUNNING',?,'remote')`)
+    .run(at);
+  const configuration = {
+    connection,
+    pinnedHostKey,
+    effectiveExecutionMode: "native" as const,
+    effectiveWslDistribution: null,
+  };
+  database.sqlite
+    .query(`INSERT INTO compute_environment_reservations
+      (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,descriptor_digest,started_at,reserved_at,updated_at)
+      VALUES ('attempt','job','remote',2,?,'RESERVED',NULL,NULL,NULL,NULL,?,?)`)
+    .run(JSON.stringify(configuration), at, at);
+  return { repositories, connection, pinnedHostKey };
+}
+
+test("#444-resident journal-only reconnect revalidation cannot clear a persistent readiness fault", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "parang-resident-")));
+  const runtimeRoot = join(root, "agent");
+  const policyDigest = "a".repeat(64);
+  const runtimeVersion = "test-runtime";
+  const expectedHello = {
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    runtimeVersion,
+    sdkVersion: COMPUTE_SDK_VERSION,
+    policyDigest,
+    presets: ["review-luna"],
+  };
+  let ready = true;
+  let preparations = 0;
+  const resident = new ResidentReviewAgent({
+    runtimeRoot,
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    runtimeVersion,
+    sdkVersion: COMPUTE_SDK_VERSION,
+    policyDigest,
+    runtimeDigest: computeRuntimeDigest(runtimeVersion, COMPUTE_SDK_VERSION),
+    presets: ["review-luna"],
+    capabilities: [...COMPUTE_REQUIRED_CAPABILITIES],
+    laneLimit: 3,
+    prepareDirectSource: async () => {
+      preparations++;
+      if (!ready) throw new Error("provider readiness failed");
+    },
+    execute: async () => ({
+      result: failedResult,
+      drainProof: { waitpidEchild: true, outputEof: true },
+    }),
+  });
+  const database = new ParangDatabase(":memory:");
+  const bridges: ResidentBridge[] = [];
+  const verifications: {
+    environment: ComputeEnvironment;
+    hello: ResidentHello;
+    signal: AbortSignal;
+  }[] = [];
+  let manager: ComputeSessionManager | undefined;
+  const monotonicClock = Math.floor(performance.now());
+  let executionDurationMs: number | undefined;
+  try {
+    await resident.listen();
+    const { repositories } = seedRemoteResidentAttempt(database);
+    const store = repositories.computeEnvironments;
+    const landing: ComputeLanding = {
+      kind: "linux",
+      facts: { os: "linux", architecture: "x86_64", libc: "glibc", kernelRelease: "6.1" },
+    };
+    const verifyResidentReadiness: ResidentReadinessVerification = async (environment, residentHello, signal) => {
+      verifications.push({ environment, hello: residentHello, signal });
+      expect(environment.id).toBe("remote");
+      expect(residentHello).toMatchObject(expectedHello);
+      expect(residentHello.capabilities).toEqual(expect.arrayContaining([...COMPUTE_REQUIRED_CAPABILITIES]));
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal.aborted).toBeFalse();
+      if (!ready) throw new Error("provider readiness failed");
+    };
+    const options: ComputeSessionManagerOptions & {
+      verifyResidentReadiness: ResidentReadinessVerification;
+    } = {
+      store,
+      monotonicNow: () => monotonicClock,
+      policyDigest,
+      readPreset: async () => "review-luna",
+      runtimeVersion,
+      hasLiveClaim: (jobId, claimToken) => repositories.hasLiveReviewClaim(jobId, claimToken),
+      hasCurrentClaim: (jobId, claimToken) => repositories.hasCurrentReviewClaim(jobId, claimToken),
+      heartbeat: (jobId, claimToken, evidence) => repositories.heartbeatRemoteReviewJob(jobId, claimToken, evidence),
+      readAcceptedResult: (claimToken) => repositories.readAcceptedComputeResult(claimToken),
+      readNegativeResult: (claimToken) => repositories.readNegativeComputeResult(claimToken),
+      recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
+      cancelUnrestoredAttempt: (jobId, claimToken) => repositories.cancelUnrestoredComputeAttempt(jobId, claimToken),
+      convergeRemoteReviewDrain: (proof) => repositories.convergeRemoteReviewDrain(proof),
+      readOrphanResult: (claimToken) => repositories.readOrphanComputeResult(claimToken),
+      recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
+      startExecutionClock: (input) => {
+        executionDurationMs = input.durationMs;
+        return repositories.startReviewExecutionClock(input);
+      },
+      recordExecutionExtension: (input) => repositories.recordReviewExtensionGrant(input),
+      readExecutionExtension: (jobId, claimToken) => repositories.getReviewExtensionGrant(jobId, claimToken),
+      readExecutionDecision: (jobId, claimToken) => repositories.getReviewExtensionDecision(jobId, claimToken),
+      recordExecutionExtensionRejection: (input) => repositories.recordReviewExtensionRejection(input),
+      resolveEndpoint: async (endpoint) => endpoint,
+      probeLanding: async () => ({ landing, unavailableDistributions: [] }),
+      discoverEntrypoint: async (config) => {
+        if (config.entrypoint === undefined) throw new Error("Resident fixture requires a configured entrypoint");
+        return config.entrypoint;
+      },
+      connect: async () => {
+        const bridge = connectResidentTransport(resident.socketPath);
+        bridges.push(bridge);
+        return bridge;
+      },
+      verifyResidentReadiness,
+      responseTimeoutMs: 500,
+      livenessTimeoutMs: 30_000,
+      reconnectGraceMs: 30_000,
+      reconnectBaseMs: 1,
+      reconnectMaxMs: 2,
+      random: () => 0.5,
+      pollIntervalMs: 60_000,
+    };
+    const sessionManager = new ComputeSessionManager(options);
+    manager = sessionManager;
+    const sessions = (
+      sessionManager as unknown as {
+        sessions: Map<
+          string,
+          {
+            channel?: unknown;
+            attachment?: number;
+            hello?: ResidentHello;
+            journalReconciled?: boolean;
+            admissionQuarantined?: true;
+            failures: number;
+          }
+        >;
+      }
+    ).sessions;
+    const session = () => [...sessions.values()][0];
+    const state = () => {
+      const environment = store.get("remote");
+      const current = session();
+      return {
+        environment:
+          environment === null
+            ? null
+            : {
+                status: environment.status,
+                diagnostic: environment.diagnostic,
+                onlineLanes: environment.onlineLanes,
+                availableLanes: environment.availableLanes,
+                configuredLanes: environment.configuredLanes,
+                reserved: environment.reserved,
+                unresolved: environment.unresolved,
+              },
+        session:
+          current === undefined
+            ? null
+            : {
+                hasChannel: current.channel !== undefined,
+                attachment: current.attachment ?? null,
+                journalReconciled: current.journalReconciled === true,
+                admissionQuarantined: current.admissionQuarantined === true,
+                failures: current.failures,
+                hello: current.hello ?? null,
+              },
+        bridges: bridges.length,
+        preparations,
+        verifications: verifications.length,
+        ready,
+      };
+    };
+    const waitFor = async (label: string, condition: () => boolean, timeoutMs = 2_000): Promise<void> => {
+      const deadline = performance.now() + timeoutMs;
+      while (!condition()) {
+        if (performance.now() >= deadline)
+          throw new Error(`${label} timed out after ${timeoutMs}ms: ${JSON.stringify(state())}`);
+        await Bun.sleep(2);
+      }
+    };
+    const pollUntil = async (label: string, condition: () => boolean, timeoutMs = 2_000): Promise<void> => {
+      const deadline = performance.now() + timeoutMs;
+      while (!condition()) {
+        if (performance.now() >= deadline)
+          throw new Error(`${label} timed out after ${timeoutMs}ms: ${JSON.stringify(state())}`);
+        await sessionManager.poll();
+        if (condition()) return;
+        await Bun.sleep(2);
+      }
+    };
+
+    await sessionManager.poll();
+    await waitFor("initial resident reconciliation", () => store.get("remote")?.status === "ready");
+    expect(session()?.hello).toMatchObject(expectedHello);
+    expect(session()?.hello?.capabilities).toEqual(expect.arrayContaining([...COMPUTE_REQUIRED_CAPABILITIES]));
+    expect(store.get("remote")?.availableLanes).toBeGreaterThan(0);
+    const initialVerifications = verifications.length;
+
+    const input: RemoteReviewComputeInput = {
+      jobId: "job",
+      attemptId: "attempt",
+      environmentId: "remote",
+      agentIncarnation: "incarnation",
+      repository: { id: "repo", host: "github.com", owner: "owner", name: "repo" },
+      repositoryNodeId: "R_123",
+      pullRequestNumber: 1,
+      pullRequestUrl: "https://github.com/owner/repo/pull/1",
+      headSha: "1".repeat(40),
+      baseSha: "2".repeat(40),
+      policyDigest,
+      admissionDigest: "e".repeat(64),
+      preset: "review-luna",
+      readonlyContext: "Admitted context",
+      deadline: new Date(Date.now() + 30_000).toISOString(),
+      signal: new AbortController().signal,
+    };
+    const outcome = await sessionManager.execute(input);
+    expect(executionDurationMs).toBeDefined();
+    expect(outcome).toEqual({
+      kind: "environment_fault",
+      reason: "Remote executor reported an environment fault",
+      postResultDeadlinePerfNow: monotonicClock + executionDurationMs!,
+    });
+    // The resident preparation passed before the fault was observed.
+    expect(preparations).toBe(1);
+    await waitFor(
+      "environment fault quarantine",
+      () =>
+        store.get("remote")?.status === "blocked" &&
+        store.get("remote")?.diagnostic === "Executor reported an environment fault" &&
+        store.listReservations("remote")[0]?.state === "RELEASED",
+    );
+    expect(store.get("remote")).toMatchObject({ status: "blocked", onlineLanes: 0, availableLanes: 0 });
+
+    // Inject a persistent provider readiness fault into the same surviving resident process.
+    ready = false;
+    const firstAttachment = session()?.attachment;
+    await bridges[0]!.close();
+    await waitFor("resident attachment detach", () => session()?.channel === undefined);
+    await pollUntil("resident reconnect and journal reconciliation", () => {
+      const current = session();
+      return (
+        bridges.length >= 2 &&
+        current?.channel !== undefined &&
+        current.hello !== undefined &&
+        current.journalReconciled === true
+      );
+    });
+    const reconnected = session();
+    expect(bridges.length).toBeGreaterThanOrEqual(2);
+    expect(reconnected?.channel).toBeDefined();
+    expect(reconnected?.journalReconciled).toBeTrue();
+    expect(reconnected?.attachment).toBeGreaterThan(firstAttachment ?? 0);
+    expect(reconnected?.hello).toMatchObject(expectedHello);
+    expect(reconnected?.hello?.capabilities).toEqual(expect.arrayContaining([...COMPUTE_REQUIRED_CAPABILITIES]));
+    expect(store.get("remote")).toMatchObject({ status: "blocked", onlineLanes: 0, availableLanes: 0 });
+    expect(store.get("remote")?.diagnostic).toBeTruthy();
+    expect(preparations).toBe(1);
+
+    // Journal-only revalidation must not clear quarantine while resident readiness is still faulted.
+    await pollUntil(
+      "quarantine revalidation attempt",
+      () => verifications.length > initialVerifications || store.get("remote")?.status === "ready",
+    );
+    const environment = store.get("remote");
+    expect({
+      status: environment?.status,
+      onlineLanes: environment?.onlineLanes,
+      availableLanes: environment?.availableLanes,
+      diagnostic: environment?.diagnostic,
+    }).toMatchObject({ status: "blocked", onlineLanes: 0, availableLanes: 0 });
+    expect(environment?.diagnostic).toBeTruthy();
+    expect(verifications.length).toBeGreaterThan(initialVerifications);
+    const verification = verifications.at(-1);
+    expect(verification?.environment.id).toBe("remote");
+    expect(verification?.hello).toMatchObject(expectedHello);
+    expect(verification?.signal).toBeInstanceOf(AbortSignal);
+    expect(verification?.signal.aborted).toBeFalse();
+    expect(preparations).toBe(1);
+  } finally {
+    await manager?.stop().catch(() => {});
+    await Promise.allSettled(bridges.map((bridge) => bridge.close()));
+    database.close();
+    await resident.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("an upgraded resident drops the old bundle spool and still replays a retained 0.5.4 result", async () => {
   const f = await fixture(async () => {

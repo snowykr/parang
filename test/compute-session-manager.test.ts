@@ -3213,6 +3213,8 @@ function fixture(
     recordExecutionExtensionRejection: (input) => registry.recordExtensionRejection(input),
     resolveEndpoint: async (endpoint) => endpoint,
     probeLanding: async () => ({ landing: input.landing ?? native, unavailableDistributions: [] }),
+    // Fake SSH transports do not execute the real readiness probe.
+    verifyResidentReadiness: async () => {},
     connect: async (config) => {
       connections.push(config);
       const connecting = input.beforeConnect?.(connections.length);
@@ -8911,6 +8913,198 @@ test("a manual probe clears environment-fault quarantine immediately during auto
   }
 });
 
+test("#444-quarantine automatic revalidation verifies resident readiness, keeps quarantine on rejection, and bounds retries", async () => {
+  let allowVerification = false;
+  let verificationCalls = 0;
+  const verified: {
+    environment: ComputeEnvironment;
+    hello: Extract<ReviewAgentMessage, { type: "hello" }>;
+    signal: AbortSignal;
+  }[] = [];
+  const verifyResidentReadiness = async (
+    environment: ComputeEnvironment,
+    residentHello: Extract<ReviewAgentMessage, { type: "hello" }>,
+    signal: AbortSignal,
+  ) => {
+    verificationCalls++;
+    verified.push({ environment, hello: residentHello, signal });
+    if (!allowVerification) throw new Error("Resident readiness is still faulted");
+  };
+  const options = { livenessTimeoutMs: 300_000, verifyResidentReadiness };
+  const f = await runningAttempt(options);
+  const realNow = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+  const pollUntil = async (condition: () => boolean) => {
+    for (let attempt = 0; attempt < 100 && !condition(); attempt++) {
+      await Bun.sleep(2);
+      await f.manager.poll();
+    }
+    expect(condition()).toBeTrue();
+  };
+  const settlePolls = async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await Bun.sleep(2);
+      await f.manager.poll();
+    }
+  };
+  const expectBlocked = async () => {
+    await until(
+      () => f.registry.environment.status === "blocked" && f.registry.observations.at(-1)?.status === "blocked",
+    );
+    expect(f.registry.environment.onlineLanes).toBe(0);
+    expect(f.registry.readQuarantineState()).toMatchObject({
+      status: "blocked",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+    });
+  };
+  try {
+    f.emit({
+      category: "environment_fault",
+      analysis: null,
+      diagnostic: "",
+      sourceDigest: null,
+      synthesisDigest: null,
+    });
+    expect((await f.completion).kind).toBe("environment_fault");
+    await until(() => f.registry.environment.status === "blocked");
+    await f.transports[0]!.close();
+    offset = 1_000;
+    await pollUntil(() => verificationCalls === 1);
+    await expectBlocked();
+    expect(verified[0]!.environment.id).toBe("remote");
+    expect(verified[0]!.hello.agentId).toBe("agent");
+    expect(verified[0]!.hello.agentIncarnation).toBe("incarnation");
+    expect(verified[0]!.signal).toBeInstanceOf(AbortSignal);
+    expect(verified[0]!.signal.aborted).toBeFalse();
+
+    // A rejected readiness check starts the bounded backoff instead of retrying on every poll.
+    await settlePolls();
+    expect(verificationCalls).toBe(1);
+
+    offset += 1_000;
+    await pollUntil(() => verificationCalls === 2);
+    await expectBlocked();
+
+    // The second failure backs off for 2s; 1.5s is not enough.
+    offset += 1_500;
+    await settlePolls();
+    expect(verificationCalls).toBe(2);
+    offset += 1_000;
+    await pollUntil(() => verificationCalls === 3);
+    await expectBlocked();
+
+    // Continue through the exponential schedule up to the 60s cap.
+    for (const delayMs of [4_000, 8_000, 16_000, 32_000, 60_000]) {
+      offset += delayMs;
+      const nextCalls = verificationCalls + 1;
+      await pollUntil(() => verificationCalls === nextCalls);
+      await expectBlocked();
+    }
+    expect(verificationCalls).toBe(8);
+
+    // The capped delay is 60s: 59s cannot retry, crossing 60s retries once and only
+    // an accepted readiness check clears the quarantine.
+    offset += 59_000;
+    await settlePolls();
+    expect(verificationCalls).toBe(8);
+    expect(f.registry.environment.status).toBe("blocked");
+    offset += 2_000;
+    allowVerification = true;
+    await pollUntil(() => verificationCalls === 9);
+    await until(() => f.registry.environment.status === "ready");
+    expect(f.registry.environment.onlineLanes).toBe(3);
+    expect(verificationCalls).toBe(9);
+  } finally {
+    f.abort.abort();
+    await f.manager.stop();
+    clock.mockRestore();
+  }
+});
+
+test("#444-quarantine explicit probe keeps quarantine until resident readiness verification succeeds", async () => {
+  let allowVerification = false;
+  let verificationCalls = 0;
+  const verified: {
+    environment: ComputeEnvironment;
+    hello: Extract<ReviewAgentMessage, { type: "hello" }>;
+    signal: AbortSignal;
+  }[] = [];
+  const verifyResidentReadiness = async (
+    environment: ComputeEnvironment,
+    residentHello: Extract<ReviewAgentMessage, { type: "hello" }>,
+    signal: AbortSignal,
+  ) => {
+    verificationCalls++;
+    verified.push({ environment, hello: residentHello, signal });
+    if (!allowVerification) throw new Error("Resident readiness is still faulted");
+  };
+  const options = { livenessTimeoutMs: 30_000, verifyResidentReadiness };
+  const f = await runningAttempt(options);
+  const pollUntil = async (condition: () => boolean) => {
+    for (let attempt = 0; attempt < 100 && !condition(); attempt++) {
+      await Bun.sleep(2);
+      await f.manager.poll();
+    }
+    expect(condition()).toBeTrue();
+  };
+  const probe = (generation: number) =>
+    f.registry.probes.push({
+      environmentId: "remote",
+      configurationRevision: 2,
+      generation,
+      kind: "retry",
+      requestedAt: new Date().toISOString(),
+    });
+  try {
+    f.emit({
+      category: "environment_fault",
+      analysis: null,
+      diagnostic: "",
+      sourceDigest: null,
+      synthesisDigest: null,
+    });
+    expect((await f.completion).kind).toBe("environment_fault");
+    await until(() => f.registry.environment.status === "blocked");
+    expect(verificationCalls).toBe(0);
+
+    probe(1);
+    await pollUntil(() => f.registry.probes.length === 0 && verificationCalls === 1);
+    await until(
+      () => f.registry.environment.status === "blocked" && f.registry.observations.at(-1)?.status === "blocked",
+    );
+    expect(verificationCalls).toBe(1);
+    expect(verified[0]!.environment.id).toBe("remote");
+    expect(verified[0]!.hello.agentId).toBe("agent");
+    expect(verified[0]!.hello.agentIncarnation).toBe("incarnation");
+    expect(verified[0]!.signal).toBeInstanceOf(AbortSignal);
+    expect(verified[0]!.signal.aborted).toBeFalse();
+    expect(f.registry.environment.onlineLanes).toBe(0);
+    expect(f.registry.readQuarantineState()).toMatchObject({
+      status: "blocked",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+    });
+
+    // A rejected probe does not schedule a retry or clear the quarantine.
+    await Bun.sleep(2);
+    await f.manager.poll();
+    expect(verificationCalls).toBe(1);
+    expect(f.registry.environment.status).toBe("blocked");
+
+    allowVerification = true;
+    probe(2);
+    await pollUntil(() => f.registry.probes.length === 0 && verificationCalls === 2);
+    await until(() => f.registry.environment.status === "ready");
+    expect(f.registry.environment.onlineLanes).toBe(3);
+    expect(verificationCalls).toBe(2);
+  } finally {
+    f.abort.abort();
+    await f.manager.stop();
+  }
+});
+
 test("#439 a coordinator restart on the same environment revision and agent keeps environment-fault quarantine through ordinary reconciliation until separate automatic revalidation", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = seedControllerAttempt(database, descriptorDigest, false, "agent", true);
@@ -13019,6 +13213,7 @@ test("#268 exact regression: SSH extension rejects upstream head drift with unch
       monotonicNow: () => Date.now(),
       resolveEndpoint: async (endpoint) => endpoint,
       probeLanding: async () => ({ landing: native, unavailableDistributions: [] }),
+      verifyResidentReadiness: async () => {},
       connect: async () => {
         const transport = new TransportFixture((message, transport) => {
           if (message.type === "reconcile")

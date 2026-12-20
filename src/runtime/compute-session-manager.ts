@@ -42,6 +42,7 @@ import {
   discoverComputeSshEntrypoint,
   discoverComputeSshHostKeys,
   openComputeSshSession,
+  probeComputeSshAgentReadiness,
   probeComputeSshLanding,
   resolveComputeSshEndpoint,
 } from "./compute-ssh.js";
@@ -60,6 +61,7 @@ import {
   DIRECT_HOST_PREPARATIONS,
   DIRECT_PREPARATION_DRAIN_MARGIN_MS,
   expiredWithoutAnalysisResult,
+  parseReviewAgentMessage,
   parseReviewResultRejection,
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
@@ -94,6 +96,11 @@ const QUARANTINE_REVALIDATION_BASE_MS = 1_000;
 const QUARANTINE_REVALIDATION_MAX_MS = 60_000;
 
 type Hello = Extract<ReviewAgentMessage, { type: "hello" }>;
+export type ResidentReadinessVerification = (
+  environment: ComputeEnvironment,
+  hello: Hello,
+  signal: AbortSignal,
+) => Promise<void>;
 type AcceptedReceipt = Pick<
   RemoteReviewDelivery,
   "environmentId" | "agentIncarnation" | "descriptorDigest" | "resultDigest"
@@ -121,6 +128,7 @@ export interface ComputeSessionManagerOptions {
   readonly connect?: (config: ComputeSshConfig, options: { signal: AbortSignal }) => Promise<ComputeSshSession>;
   readonly resolveEndpoint?: typeof resolveComputeSshEndpoint;
   readonly probeLanding?: typeof probeComputeSshLanding;
+  readonly verifyResidentReadiness?: ResidentReadinessVerification;
   readonly discoverHostKeys?: typeof discoverComputeSshHostKeys;
   readonly discoverEntrypoint?: typeof discoverComputeSshEntrypoint;
   readonly hasLiveClaim: (jobId: string, claimToken: string) => boolean;
@@ -189,6 +197,9 @@ interface QuarantineRevalidation {
   quarantinedAttachment?: number;
   armedAttachment?: number;
 }
+interface ActiveReadinessVerification {
+  readonly controller: AbortController;
+}
 interface Session {
   readonly key: string;
   environment: ComputeEnvironment;
@@ -200,6 +211,7 @@ interface Session {
   /** Resident minus controller monotonic time at hello; only bounds preparation. */
   clockOffsetMs?: number;
   execution?: ComputeSshConfig["execution"];
+  sshConfig?: ComputeSshConfig;
   ready: boolean;
   blocked: boolean;
   replayAttemptsLeft?: number;
@@ -222,6 +234,7 @@ interface Session {
   readonly pendingOrphanResults: Map<string, RemoteReviewDelivery>;
   admissionQuarantined?: true;
   quarantineRevalidation?: QuarantineRevalidation;
+  readinessVerification?: ActiveReadinessVerification;
   faultQuarantineChecked?: true;
   restoredFaultQuarantine?: { readonly agentId: string | null; readonly agentIncarnation: string };
   admissionIncompatibility?: { kind: "policy" } | { kind: "preset"; admittedPreset: string };
@@ -358,6 +371,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         connection: session.environment.connection,
         pinnedHostKey: session.environment.pinnedHostKey,
       });
+      this.cancelReadinessVerification(session, new Error("Compute coordinator stopped"));
       this.observe(session, "offline", "Compute coordinator stopped");
       session.abort.abort();
     }
@@ -513,6 +527,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (existing) {
           // The current key confirms the saved transport still matches. Write any
           // waiting contact before this pass can remove the session.
+          if (existing.environment.revision !== environment.revision)
+            this.cancelReadinessVerification(existing, new Error("Compute environment revision changed"));
           existing.environment = environment;
           this.flushPeerContact(existing);
         }
@@ -561,6 +577,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (channel) this.traceAttachmentDetach(session, "attachment_removed");
         // A delivered ACK can outlive close while its write is still pending.
         // Invalidate the attachment before any continuation can publish again.
+        this.cancelReadinessVerification(session, new Error("Compute session removed"));
         delete session.channel;
         session.ready = false;
         session.journalReconciled = false;
@@ -1182,6 +1199,160 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       performance.now() +
       Math.min(QUARANTINE_REVALIDATION_MAX_MS, QUARANTINE_REVALIDATION_BASE_MS * 2 ** (state.failures - 1));
   }
+  private cancelReadinessVerification(session: Session, reason?: unknown): void {
+    const active = session.readinessVerification;
+    if (active === undefined) return;
+    delete session.readinessVerification;
+    if (!active.controller.signal.aborted)
+      active.controller.abort(reason ?? new Error("Resident readiness verification cancelled"));
+  }
+  private async verifyQuarantineReadiness(
+    session: Session,
+    channel: ComputeAgentChannel,
+    environment: ComputeEnvironment,
+    hello: Hello,
+    expectedQuarantine: QuarantineRevalidation | undefined,
+    preset: string | undefined,
+  ): Promise<"verified" | "failed" | "stale"> {
+    if (session.readinessVerification !== undefined) return "stale";
+    const attachment = session.attachment;
+    const revision = environment.revision;
+    const helloSnapshot = {
+      environmentId: hello.environmentId,
+      agentId: hello.agentId,
+      agentIncarnation: hello.agentIncarnation,
+      runtimeVersion: hello.runtimeVersion,
+      sdkVersion: hello.sdkVersion,
+      policyDigest: hello.policyDigest,
+      presets: [...hello.presets],
+      capabilities: [...hello.capabilities],
+    };
+    const sameList = (left: readonly string[], right: readonly string[]): boolean => {
+      if (left.length !== right.length) return false;
+      const sortedLeft = [...left].sort();
+      const sortedRight = [...right].sort();
+      return sortedLeft.every((value, index) => value === sortedRight[index]);
+    };
+    const controller = new AbortController();
+    const active: ActiveReadinessVerification = { controller };
+    session.readinessVerification = active;
+    const abort = (): void => {
+      if (!controller.signal.aborted)
+        controller.abort(session.abort.signal.reason ?? new Error("Compute session stopped"));
+    };
+    if (session.abort.signal.aborted) abort();
+    else session.abort.signal.addEventListener("abort", abort, { once: true });
+    const helloUnchanged = (): boolean => {
+      const current = session.hello;
+      return (
+        current === hello &&
+        current.environmentId === helloSnapshot.environmentId &&
+        current.agentId === helloSnapshot.agentId &&
+        current.agentIncarnation === helloSnapshot.agentIncarnation &&
+        current.runtimeVersion === helloSnapshot.runtimeVersion &&
+        current.sdkVersion === helloSnapshot.sdkVersion &&
+        current.policyDigest === helloSnapshot.policyDigest &&
+        sameList(current.presets, helloSnapshot.presets) &&
+        sameList(current.capabilities, helloSnapshot.capabilities)
+      );
+    };
+    const stillAttached = (): boolean =>
+      !controller.signal.aborted &&
+      !this.stopped &&
+      !session.abort.signal.aborted &&
+      this.sessions.get(session.key) === session &&
+      session.channel === channel &&
+      session.attachment === attachment &&
+      helloUnchanged() &&
+      session.journalReconciled === true &&
+      session.admissionQuarantined === true &&
+      session.quarantineRevalidation === expectedQuarantine;
+    const configMatches = (): boolean =>
+      stillAttached() &&
+      session.environment.revision === revision &&
+      this.options.store.get(environment.id)?.revision === revision &&
+      this.preset === preset &&
+      preset !== undefined &&
+      hello.presets.includes(preset);
+    let cleanupAbort = (): void => {};
+    try {
+      if (controller.signal.aborted) return "stale";
+      const verify =
+        this.options.verifyResidentReadiness ??
+        ((target: ComputeEnvironment, residentHello: Hello, signal: AbortSignal) =>
+          this.defaultVerifyResidentReadiness(session, target, residentHello, signal));
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => reject(new Error("Resident readiness verification aborted"));
+        if (controller.signal.aborted) {
+          onAbort();
+          return;
+        }
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        cleanupAbort = () => controller.signal.removeEventListener("abort", onAbort);
+        Promise.resolve(verify(environment, hello, controller.signal)).then(resolve, reject);
+      });
+      if (!stillAttached()) return "stale";
+      return configMatches() ? "verified" : "failed";
+    } catch {
+      return stillAttached() ? "failed" : "stale";
+    } finally {
+      cleanupAbort();
+      session.abort.signal.removeEventListener("abort", abort);
+      if (session.readinessVerification === active) delete session.readinessVerification;
+    }
+  }
+  private async defaultVerifyResidentReadiness(
+    session: Session,
+    environment: ComputeEnvironment,
+    hello: Hello,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const config = session.sshConfig;
+    if (config === undefined) throw new Error("Missing executor readiness SSH configuration");
+    if (
+      environment.connection === null ||
+      environment.pinnedHostKey === null ||
+      config.environmentId !== environment.id ||
+      config.hostKey.publicKey !== environment.pinnedHostKey.publicKey ||
+      config.hostKey.fingerprint !== environment.pinnedHostKey.fingerprint
+    )
+      throw new Error("Executor readiness SSH configuration does not match the environment");
+    const result = await probeComputeSshAgentReadiness(config, {
+      signal,
+      timeoutMs: Math.min(30_000, this.livenessTimeoutMs),
+    });
+    const probed = parseReviewAgentMessage(result);
+    if (probed.type !== "hello") throw new Error("Executor readiness probe did not return a hello message");
+    if (!this.matchesResidentReadinessHello(environment, hello, probed))
+      throw new Error("Executor readiness probe hello does not match the current resident");
+  }
+  private matchesResidentReadinessHello(environment: ComputeEnvironment, expected: Hello, actual: Hello): boolean {
+    const preset = this.preset;
+    const sameList = (left: readonly string[], right: readonly string[]): boolean => {
+      if (left.length !== right.length) return false;
+      const sortedLeft = [...left].sort();
+      const sortedRight = [...right].sort();
+      return sortedLeft.every((value, index) => value === sortedRight[index]);
+    };
+    const revisionCapabilities = (hello: Hello) =>
+      hello.capabilities.filter((capability) => capability.startsWith("runtime-revision-v1:"));
+    return (
+      preset !== undefined &&
+      actual.environmentId === environment.id &&
+      actual.environmentId === expected.environmentId &&
+      actual.agentId === expected.agentId &&
+      actual.agentIncarnation === expected.agentIncarnation &&
+      actual.runtimeVersion === expected.runtimeVersion &&
+      actual.sdkVersion === expected.sdkVersion &&
+      actual.policyDigest === expected.policyDigest &&
+      actual.policyDigest === this.options.policyDigest &&
+      sameList(actual.presets, expected.presets) &&
+      actual.presets.includes(preset) &&
+      sameList(actual.capabilities, expected.capabilities) &&
+      sameList(revisionCapabilities(actual), revisionCapabilities(expected)) &&
+      COMPUTE_REQUIRED_CAPABILITIES.every((capability) => actual.capabilities.includes(capability))
+    );
+  }
   private observe(
     session: Session,
     status: ComputeEnvironmentObservation["status"],
@@ -1393,21 +1564,23 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const snapshot = snapshots[0];
     const requestedMode = snapshot?.effectiveExecutionMode ?? connection.executionMode ?? "auto";
     const requestedDistribution = snapshot?.effectiveWslDistribution ?? connection.wslDistribution;
-    session.execution = selectComputeExecution(probe.landing, {
+    const execution = selectComputeExecution(probe.landing, {
       mode: requestedMode === "native" ? "native-linux" : requestedMode,
       ...(requestedDistribution == null ? {} : { distribution: requestedDistribution }),
     });
+    session.execution = execution;
     const entrypoint = await (this.options.discoverEntrypoint ?? discoverComputeSshEntrypoint)(
-      { ...config, execution: session.execution },
+      { ...config, execution },
       { signal: session.abort.signal },
     );
     if (!canAttach()) return;
     delete session.hello;
     session.journalReconciled = false;
-    const transport = await (this.options.connect ?? openComputeSshSession)(
-      { ...config, entrypoint, execution: session.execution },
-      { signal: session.abort.signal },
-    );
+    const sshConfig: ComputeSshConfig = { ...config, entrypoint, execution };
+    session.sshConfig = sshConfig;
+    const transport = await (this.options.connect ?? openComputeSshSession)(sshConfig, {
+      signal: session.abort.signal,
+    });
     if (!canAttach()) {
       await transport.close();
       return;
@@ -2008,6 +2181,22 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const previousIncompatibility = session.admissionIncompatibility;
     const validatingQuarantine =
       quarantineRevalidation !== undefined && session.quarantineRevalidation === quarantineRevalidation;
+    let readinessFailed = false;
+    if (reconciled && session.admissionQuarantined && (probeQuarantine || validatingQuarantine)) {
+      const verification = await this.verifyQuarantineReadiness(
+        session,
+        channel,
+        session.environment,
+        session.hello,
+        previousQuarantineRevalidation,
+        this.preset,
+      );
+      if (verification === "stale") return;
+      if (verification === "failed") {
+        reconciled = false;
+        readinessFailed = true;
+      }
+    }
     if (reconciled) {
       if (probeQuarantine) {
         delete session.admissionQuarantined;
@@ -2029,7 +2218,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     const ready = reconciled && !session.admissionQuarantined;
     const blockedDiagnostic =
-      validatingQuarantine && !reconciled ? QUARANTINE_REVALIDATION_DIAGNOSTIC : ENVIRONMENT_FAULT_DIAGNOSTIC;
+      (validatingQuarantine || readinessFailed) && !reconciled
+        ? QUARANTINE_REVALIDATION_DIAGNOSTIC
+        : ENVIRONMENT_FAULT_DIAGNOSTIC;
     const published = session.admissionQuarantined
       ? this.observe(session, "blocked", blockedDiagnostic, probeGeneration ?? null)
       : this.observe(
@@ -2664,6 +2855,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     this.retireAttempt(task, "negative_result_recorded");
     if (outcome.kind === "environment_fault") {
       const previous = session.quarantineRevalidation;
+      this.cancelReadinessVerification(session, new Error("Executor reported an environment fault"));
       session.admissionQuarantined = true;
       session.quarantineRevalidation = {
         failures: previous?.failures ?? 0,
@@ -3938,9 +4130,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       probeGeneration = probe?.started && probe.attachment === session.attachment ? probe.generation : null;
     }
     if (channel) this.traceAttachmentDetach(session, reason);
+    this.cancelReadinessVerification(session, new Error("Compute attachment detached"));
     session.pendingOrphanResults.clear();
     delete session.channel;
     delete session.attachmentProbeGeneration;
+    delete session.sshConfig;
     if (session.quarantineRevalidation !== undefined) delete session.quarantineRevalidation.armedAttachment;
     session.ready = false;
     session.journalReconciled = false;

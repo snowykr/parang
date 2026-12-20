@@ -8,6 +8,7 @@ import {
   approveComputeSshHostKey,
   buildComputeSshInvocation,
   COMPUTE_SSH_MAX_PENDING_WRITES,
+  COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES,
   COMPUTE_SSH_MAX_WRITE_BYTES,
   type ComputeSshConfig,
   ComputeSshHostKeyError,
@@ -17,6 +18,7 @@ import {
   discoverComputeSshEntrypoint,
   discoverComputeSshHostKeys,
   openComputeSshSession,
+  probeComputeSshAgentReadiness,
   probeComputeSshLanding,
   resolveComputeSshEndpoint,
 } from "../src/runtime/compute-ssh.js";
@@ -50,6 +52,21 @@ function configuration(patch: Partial<ComputeSshConfig> = {}): ComputeSshConfig 
     hostKey: hostKey(),
     entrypoint: "/opt/parang/bin/parang",
     ...patch,
+  };
+}
+
+function helloMessage() {
+  return {
+    version: 1,
+    type: "hello",
+    environmentId: "test-env",
+    agentId: "00000000-0000-4000-8000-000000000001",
+    agentIncarnation: "00000000-0000-4000-8000-000000000002",
+    runtimeVersion: "0.5.8",
+    sdkVersion: "1",
+    policyDigest: "digest",
+    presets: ["default"],
+    capabilities: ["review-agent-v1"],
   };
 }
 
@@ -115,6 +132,9 @@ test("invalid endpoint data and expansion-bearing paths fail before invoking SSH
       expect(() => buildComputeSshInvocation(configuration({ [field]: value }), "/tmp/pin")).toThrow();
   }
   expect(() => buildComputeSshInvocation(configuration(), "/tmp/%h-pin")).toThrow("expansion");
+  expect(() => buildComputeSshInvocation(configuration(), "/tmp/pin", "shell" as never)).toThrow(
+    "Unknown review agent operation",
+  );
   expect(buildComputeSshInvocation(configuration({ host: "::1" }), "/tmp/pin").args.at(-2)).toBe("::1");
 });
 
@@ -222,6 +242,11 @@ test("SSH prerequisites diagnose only missing command ENOENT across enrollment p
       ["/usr/bin/ssh", (runner) => resolveComputeSshEndpoint(config, { configFile, runner })],
       ["/usr/bin/ssh", (runner) => probeComputeSshLanding(config, { runner })],
       ["/usr/bin/ssh", (runner) => discoverComputeSshEntrypoint(hostOnly, { runner })],
+      [
+        "/usr/bin/ssh",
+        (runner) =>
+          probeComputeSshAgentReadiness(config, { signal: new AbortController().signal, timeoutMs: 5000, runner }),
+      ],
     ];
     for (const [command, operation] of operations) {
       const missing = Object.assign(new Error("private details"), { code: "ENOENT" });
@@ -620,6 +645,170 @@ test("probe never retries changed-key/transport failures with an alternate insec
       runner: async () => ({ exitCode: 0, stdout: linuxProbe("Darwin", "24.0"), stderr: "" }),
     }),
   ).rejects.toThrow("Unsupported SSH operating system");
+});
+
+test("SSH readiness probe runs fixed probe --readiness with attach roots and returns only one hello JSON", async () => {
+  const roots = { runtimePath: "/home/runtime", workspaceRoot: "/home/workspace", cacheRoot: "/home/cache" };
+  const config = configuration(roots);
+  const hello = helloMessage();
+  let knownHostsPath = "";
+  const result = await probeComputeSshAgentReadiness(config, {
+    signal: new AbortController().signal,
+    timeoutMs: 1234,
+    runner: async (request) => {
+      expect(request.command).toBe("/usr/bin/ssh");
+      expect(request.args).toContain("StrictHostKeyChecking=yes");
+      expect(request.args).toContain("HostKeyAlias=parang-compute-test-env");
+      expect(request.timeoutMs).toBe(1234);
+      expect(request.maxStdoutBytes).toBe(COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES);
+      expect(request.maxStderrBytes).toBe(COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES);
+      expect(request.signal).toBeInstanceOf(AbortSignal);
+      const pin = request.args.find((value) => value.startsWith("UserKnownHostsFile="))!;
+      knownHostsPath = pin.slice('UserKnownHostsFile="'.length, -1);
+      expect(await readFile(knownHostsPath, "utf8")).toBe(computeSshKnownHosts(config));
+      expect(request.args.at(-1)).toBe(
+        `/bin/sh -c 'exec "$@"' parang-compute '/opt/parang/bin/parang' 'review-agent' 'probe' '--readiness' '--runtime-root' '/home/runtime' '--workspace-root' '/home/workspace' '--cache-root' '/home/cache'`,
+      );
+      return { exitCode: 0, stdout: `${JSON.stringify(hello)}\n`, stderr: "provider secret diagnostic" };
+    },
+  });
+  expect(result).toEqual(hello);
+  expect(knownHostsPath).not.toBe("");
+  expect(await stat(knownHostsPath).catch(() => null)).toBeNull();
+});
+
+test("SSH WSL readiness probe keeps the fixed probe --readiness command and root arguments", async () => {
+  const execution = { mode: "wsl", distribution: "Ubuntu 작업 공간", shell: "cmd" } as const;
+  const roots = { runtimeRoot: "/home/runtime", workspaceRoot: "/home/workspace", cacheRoot: "/home/cache" };
+  const config = configuration({
+    execution,
+    runtimePath: roots.runtimeRoot,
+    workspaceRoot: roots.workspaceRoot,
+    cacheRoot: roots.cacheRoot,
+  });
+  const hello = helloMessage();
+  const result = await probeComputeSshAgentReadiness(config, {
+    signal: new AbortController().signal,
+    timeoutMs: 5000,
+    runner: async (request) => {
+      const command = request.args.at(-1)!;
+      expect(command).toBe(buildWslAgentCommand(execution, config.entrypoint, roots, "probe-readiness"));
+      const script = Buffer.from(command.split(" ").at(-1)!, "base64").toString("utf16le");
+      expect(script).toContain(
+        "review-agent probe --readiness --runtime-root /home/runtime --workspace-root /home/workspace --cache-root /home/cache",
+      );
+      return { exitCode: 0, stdout: JSON.stringify(hello), stderr: "" };
+    },
+  });
+  expect(result).toEqual(hello);
+});
+
+test("readiness probe sanitizes transport, remote, malformed and oversized failures", async () => {
+  const config = configuration();
+  const secret = "provider secret token sk-live-12345";
+  const run = (result: { exitCode: number; stdout: string; stderr: string }) =>
+    probeComputeSshAgentReadiness(config, {
+      signal: new AbortController().signal,
+      timeoutMs: 5000,
+      runner: async () => result,
+    });
+  for (const stderr of [
+    `Host key verification failed: ${secret}`,
+    `REMOTE HOST IDENTIFICATION HAS CHANGED ${secret}`,
+  ]) {
+    const error = await run({ exitCode: 255, stdout: "", stderr }).catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(ComputeSshHostKeyError);
+    expect((error as Error).message).not.toContain(secret);
+  }
+  for (const result of [
+    { exitCode: 255, stdout: "", stderr: secret },
+    { exitCode: 1, stdout: "", stderr: secret },
+    { exitCode: 0, stdout: secret, stderr: secret },
+    { exitCode: 0, stdout: `${JSON.stringify(helloMessage())}\n${JSON.stringify(helloMessage())}\n`, stderr: secret },
+    { exitCode: 0, stdout: `${JSON.stringify({ ...helloMessage(), type: "other" })}\n`, stderr: "" },
+    { exitCode: 0, stdout: "[]\n", stderr: "" },
+    { exitCode: 0, stdout: `${JSON.stringify(helloMessage())}x\n`, stderr: "" },
+    { exitCode: 0, stdout: "x".repeat(COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES + 1), stderr: "" },
+    {
+      exitCode: 0,
+      stdout: JSON.stringify(helloMessage()),
+      stderr: "x".repeat(COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES + 1),
+    },
+  ]) {
+    const error = await run(result).catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toContain(secret);
+    expect((error as Error).message).not.toContain("xxxxx");
+    expect((error as Error).message).not.toContain("provider");
+  }
+});
+
+test("readiness probe enforces its timeout and external abort without exposing raw diagnostics", async () => {
+  const config = configuration();
+  const secret = "provider secret timeout detail";
+  const timed = await probeComputeSshAgentReadiness(config, {
+    signal: new AbortController().signal,
+    timeoutMs: 25,
+    runner: async (request) =>
+      await new Promise<never>((_, reject) => {
+        request.signal?.addEventListener("abort", () => reject(new Error(secret)), { once: true });
+      }),
+  }).catch((error: unknown) => error);
+  expect((timed as Error).message).toBe("SSH readiness probe timed out");
+  expect((timed as Error).message).not.toContain(secret);
+
+  const controller = new AbortController();
+  const running = probeComputeSshAgentReadiness(config, {
+    signal: controller.signal,
+    timeoutMs: 5000,
+    runner: async (request) =>
+      await new Promise<never>((_, reject) => {
+        request.signal?.addEventListener("abort", () => reject(new Error(secret)), { once: true });
+      }),
+  }).catch((error: unknown) => error);
+  controller.abort();
+  const aborted = await running;
+  expect((aborted as Error).message).toBe("SSH readiness probe aborted");
+  expect((aborted as Error).message).not.toContain(secret);
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let calls = 0;
+  const immediate = await probeComputeSshAgentReadiness(config, {
+    signal: preAborted.signal,
+    timeoutMs: 5000,
+    runner: async () => {
+      calls++;
+      return { exitCode: 0, stdout: JSON.stringify(helloMessage()), stderr: "" };
+    },
+  }).catch((error: unknown) => error);
+  expect((immediate as Error).message).toBe("SSH readiness probe aborted");
+  expect(calls).toBe(0);
+});
+
+test("readiness probe validates timeout and config before invoking SSH", async () => {
+  let calls = 0;
+  const runner = async () => {
+    calls++;
+    return { exitCode: 0, stdout: JSON.stringify(helloMessage()), stderr: "" };
+  };
+  for (const timeoutMs of [0, -1, 1.5, NaN, 300_001]) {
+    await expect(
+      probeComputeSshAgentReadiness(configuration(), {
+        signal: new AbortController().signal,
+        timeoutMs,
+        runner,
+      }),
+    ).rejects.toThrow("Invalid SSH readiness probe timeout");
+  }
+  await expect(
+    probeComputeSshAgentReadiness(configuration({ entrypoint: "relative" }), {
+      signal: new AbortController().signal,
+      timeoutMs: 5000,
+      runner,
+    }),
+  ).rejects.toThrow();
+  expect(calls).toBe(0);
 });
 
 async function localSession(

@@ -1675,11 +1675,13 @@ async function createProductionRoleRuntime(
     repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
     pullRequestNumber: number,
     current: { readonly state: string; readonly headRefOid: string },
+    observedAt?: string,
   ): Promise<void> => {
     if (current.state.toUpperCase() !== "CLOSED" && current.state.toUpperCase() !== "MERGED") return;
     try {
+      const observation = await endedPullRequestObservation(readGateway, repository, pullRequestNumber, current);
       options.repositories.recordCompletedReviewSnapshot(
-        await endedPullRequestObservation(readGateway, repository, pullRequestNumber, current),
+        observedAt === undefined ? observation : { ...observation, observedAt },
       );
     } catch (error) {
       new StructuredLogger().error("unable to record an ended pull request", { error, pullRequestNumber });
@@ -2273,7 +2275,10 @@ async function createProductionRoleRuntime(
             headSha: entry.headSha,
             status: "CANCELLED",
             ciSnapshotCursor,
-            endedPullRequest: await endedPullRequestObservation(gateway, repository, entry.pullRequestNumber, observed),
+            endedPullRequest: {
+              ...(await endedPullRequestObservation(gateway, repository, entry.pullRequestNumber, observed)),
+              observedAt: displayCiObservedAt,
+            },
           });
           continue;
         }
@@ -2403,11 +2408,15 @@ async function createProductionRoleRuntime(
         readGateway.getPullRequestCiRefreshObservation !== undefined;
       // Revoke a conflicting carried head before starting CI. The closing observation
       // gets a separate generation, even when it reuses this authenticated opening view.
+      let prObservedAt: string | undefined;
       const pr = await dashboardHeadRead(
         "ci_refresh",
         repository.id,
         pullRequestNumber,
-        () => readGateway.getPullRequest(ref),
+        () => {
+          prObservedAt = new Date().toISOString();
+          return readGateway.getPullRequest(ref);
+        },
         (initial) =>
           deferHeadEffect && initial.headRefOid.toLowerCase() !== headSha.toLowerCase()
             ? initial.headRefOid
@@ -2456,7 +2465,10 @@ async function createProductionRoleRuntime(
           headSha,
           status: "CANCELLED",
           ciSnapshotCursor,
-          endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, pr),
+          endedPullRequest: {
+            ...(await endedPullRequestObservation(readGateway, repository, pullRequestNumber, pr)),
+            ...(prObservedAt === undefined ? {} : { observedAt: prObservedAt }),
+          },
         };
       }
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) {
@@ -2594,7 +2606,10 @@ async function createProductionRoleRuntime(
           headSha,
           status: "CANCELLED",
           ciSnapshotCursor,
-          endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, observed),
+          endedPullRequest: {
+            ...(await endedPullRequestObservation(readGateway, repository, pullRequestNumber, observed)),
+            observedAt: displayCiObservedAt,
+          },
         };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
       const ci = checksObserved ? evaluateCi(readRepository, headSha, observed.baseRefOid, checks) : undefined;
@@ -3015,6 +3030,7 @@ async function createProductionRoleRuntime(
             headSha: job.headSha,
           });
       let pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
+      let prObservedAt: string | undefined;
       let checkoutPolicyNoticePublisher: CheckoutPolicyNoticePublisher;
       onPreparationStage("github_identity_or_pr");
       try {
@@ -3041,6 +3057,7 @@ async function createProductionRoleRuntime(
           publisherHost: identityHost,
           publisherLogin: authenticated.login,
         };
+        prObservedAt = new Date().toISOString();
         pr = await gateway.getPullRequest(reviewRef);
         reviewAborter.signal.throwIfAborted();
       } catch (error) {
@@ -3051,7 +3068,7 @@ async function createProductionRoleRuntime(
         throw error;
       }
       if (pr.state !== "OPEN") {
-        await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, pr);
+        await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, pr, prObservedAt);
         return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
       }
       if (pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) {
@@ -3101,12 +3118,15 @@ async function createProductionRoleRuntime(
           undefined,
           job.requestAuthority === "manual",
         );
+      let coherentObservedAt = new Date().toISOString();
       try {
         // A description edit landing inside this read is read once more: the
         // review analyses the description it then sees.
         coherent = await observe().catch((error: unknown) => {
-          if (error instanceof CoherentPullRequestObservationError && error.kind === "description_drift")
+          if (error instanceof CoherentPullRequestObservationError && error.kind === "description_drift") {
+            coherentObservedAt = new Date().toISOString();
             return observe();
+          }
           throw error;
         });
         reviewAborter.signal.throwIfAborted();
@@ -3129,7 +3149,13 @@ async function createProductionRoleRuntime(
       if (coherent.pullRequest.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
         return detailFailure("base_changed", "Pull request base changed during admission.", "stale_base");
       if (coherent.pullRequest.state !== "OPEN") {
-        await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, coherent.pullRequest);
+        await recordEndedPullRequest(
+          gateway,
+          repository,
+          job.pullRequestNumber,
+          coherent.pullRequest,
+          coherentObservedAt,
+        );
         return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
       }
       if (job.requestAuthority === "auto_self" && !matchesAutoPrincipal(coherent.pullRequest, viewer))
@@ -3473,6 +3499,7 @@ async function createProductionRoleRuntime(
         const observedClosure = Promise.withResolvers<{
           readonly kind: "closed";
           readonly pullRequest: { readonly state: string; readonly headRefOid: string };
+          readonly observedAt: string;
         }>();
         const startClosureMonitor = (): void => {
           const intervalMs =
@@ -3495,10 +3522,11 @@ async function createProductionRoleRuntime(
               }
               if (pollingSignal.aborted) return;
               monitorGateway ??= boundGateway(pollingSignal, onUndrained, gatewayRunner);
+              const observedAt = new Date().toISOString();
               const current = await monitorGateway.getPullRequest(reviewRef).catch(() => undefined);
               if (pollingSignal.aborted) return;
               if (current !== undefined && current.state !== "OPEN") {
-                observedClosure.resolve({ kind: "closed", pullRequest: current });
+                observedClosure.resolve({ kind: "closed", pullRequest: current, observedAt });
                 return;
               }
             }
@@ -4143,6 +4171,7 @@ async function createProductionRoleRuntime(
                     repository,
                     job.pullRequestNumber,
                     first.pullRequest,
+                    first.observedAt,
                   );
                 return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
@@ -4156,6 +4185,7 @@ async function createProductionRoleRuntime(
               );
               // Closure the poll observed OPEN is caught here rather than by an
               // unbounded post-abort `gh pr view`.
+              const afterTimeoutObservedAt = new Date().toISOString();
               const afterTimeout = await terminalProbe.getPullRequest(reviewRef).catch(() => undefined);
               if (afterTimeout !== undefined && afterTimeout.state !== "OPEN") {
                 if (!jobSignal?.aborted)
@@ -4164,6 +4194,7 @@ async function createProductionRoleRuntime(
                     repository,
                     job.pullRequestNumber,
                     afterTimeout,
+                    afterTimeoutObservedAt,
                   );
                 return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
@@ -4243,7 +4274,9 @@ async function createProductionRoleRuntime(
               // review: the analysis is not sealed yet, so the next run
               // analyses again, but the review is not failed.
               let current: Awaited<ReturnType<GhGateway["getPullRequest"]>> | undefined;
+              let currentObservedAt: string | undefined;
               try {
+                currentObservedAt = new Date().toISOString();
                 current = await gateway.getPullRequest(reviewRef);
               } catch (error) {
                 if (first.kind === "failed") return failedSession(first.error);
@@ -4253,7 +4286,7 @@ async function createProductionRoleRuntime(
               }
               if (current.state !== "OPEN") {
                 diagnosticOutcome = "closed";
-                await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, current);
+                await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, current, currentObservedAt);
                 return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
             }
@@ -4482,11 +4515,12 @@ async function createProductionRoleRuntime(
             // and only to choose the event of a review not requested. The review
             // stays the analysis of the head it claimed: a description edit or a
             // CI change on that head since the claim does not refuse it.
+            const targetObservedAt = new Date().toISOString();
             const target = await gateway.getPullRequest(reviewRef);
             if (target.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
             if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
             if (target.state !== "OPEN") {
-              await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, target);
+              await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, target, targetObservedAt);
               return reject("pull_request_closed");
             }
             if (target.isDraft && job.requestAuthority !== "manual") return reject("pull_request_draft");
