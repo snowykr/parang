@@ -6930,6 +6930,96 @@ for (const scenario of ["missing_session", "incompatible", "invalid_descriptor"]
   });
 }
 
+for (const scenario of ["missing_session", "not_ready", "incarnation_mismatch"] as const) {
+  test(`early session check failure logs bounded session state and stage: ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, descriptorDigest, false);
+    database.sqlite
+      .query(
+        "UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL,configuration_json=? WHERE claim_token='attempt'",
+      )
+      .run(
+        JSON.stringify({
+          connection: environments.connection,
+          pinnedHostKey: environments.pinnedHostKey,
+          effectiveExecutionMode: "native",
+          effectiveWslDistribution: null,
+        }),
+      );
+    const events: { readonly event: string; readonly fields: Readonly<Record<string, unknown>> }[] = [];
+    const controller = fixture({
+      hello: scenario === "incarnation_mismatch" ? { ...hello, agentIncarnation: "restarted" } : hello,
+      options: {
+        ...controllerCallbacks(repositories),
+        logAttemptEvent: (event, fields) => events.push({ event, fields }),
+      },
+      ...(scenario === "not_ready"
+        ? {
+            onMessage: (message: ReviewAgentMessage, transport: TransportFixture) => {
+              if (message.type === "reconcile")
+                transport.emit({
+                  version: 1,
+                  type: "reconcile_ack",
+                  attempts: [{ attemptId: "orphan", descriptorDigest, state: "running", resultDigest: null }],
+                });
+            },
+          }
+        : {}),
+    });
+    const source: RetainedRepositoryEvidence = {
+      attemptId: "attempt",
+      generationId: "generation",
+      gitDir: "/not-used",
+      graph: { headSha: "1".repeat(40), baseSha: "2".repeat(40), mergeBaseSha: "1".repeat(40) },
+    };
+    const observation = () =>
+      database.sqlite
+        .query<{ status: string; diagnostic: string | null }, []>(
+          "SELECT status,diagnostic FROM compute_environment_observations WHERE environment_id='remote'",
+        )
+        .get();
+    try {
+      if (scenario === "not_ready") {
+        await controller.manager.poll();
+        await until(
+          () =>
+            controller.transports[0]?.messages.some((message) => message.type === "cancel") === true &&
+            observation()?.diagnostic === "Waiting for unresolved executions to drain",
+        );
+      } else if (scenario === "incarnation_mismatch") {
+        await controller.manager.poll();
+        await until(() => observation()?.status === "ready");
+      }
+      const input = { ...computeInput(source), readonlyContext: "private session context /tmp/secret-context" };
+      await expect(controller.manager.execute(input)).rejects.toBeInstanceOf(RemoteReviewPreparationError);
+      const failures = events.filter(({ event }) => event === "compute_attempt_first_failure");
+      expect(failures).toHaveLength(1);
+      const fields = failures[0]!.fields;
+      const stage = fields.phase ?? fields.stage;
+      expect(stage).not.toBe("descriptor");
+      expect(["pre_dispatch", "session_readiness"]).toContain(stage as string);
+      expect(fields).toMatchObject({
+        jobId: "job",
+        attemptId: "attempt",
+        environmentId: "remote",
+        reason: "assignment_unavailable",
+        ready: scenario === "incarnation_mismatch",
+        hasChannel: scenario !== "missing_session",
+        hasHello: scenario !== "missing_session",
+        agentIncarnationMatch: scenario === "not_ready",
+      });
+      expect(fields.attachment ?? null).toBe(scenario === "missing_session" ? null : 1);
+      expect(fields).not.toHaveProperty("channel");
+      expect(fields).not.toHaveProperty("hello");
+      expect(JSON.stringify(events)).not.toContain("private session context");
+      expect(JSON.stringify(events)).not.toContain("/tmp/secret-context");
+    } finally {
+      await controller.manager.stop();
+      database.close();
+    }
+  });
+}
+
 test("early execute failure cannot persist against a replaced claim", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = seedControllerAttempt(database, descriptorDigest, false);

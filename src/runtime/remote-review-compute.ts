@@ -102,9 +102,13 @@ export class RemoteReviewEnvironmentError extends Error {
   override readonly name = "RemoteReviewEnvironmentError";
 }
 
+/** Bounded preparation stage carried with a controller-side failure for log attribution. */
+export type RemoteReviewPreparationStage = "pre_dispatch" | "session_readiness" | "descriptor";
+
 /** A controller-only failure before any remote protocol request is authorized. */
 export class RemoteReviewPreparationError extends Error {
   override readonly name = "RemoteReviewPreparationError";
+  readonly stage?: RemoteReviewPreparationStage;
 
   constructor(
     readonly reason:
@@ -115,9 +119,13 @@ export class RemoteReviewPreparationError extends Error {
       | "assignment_incompatible"
       | "descriptor_fence_lost"
       | "descriptor_failed",
-    options?: ErrorOptions & { readonly message?: string },
+    options?: ErrorOptions & {
+      readonly message?: string;
+      readonly stage?: RemoteReviewPreparationStage;
+    },
   ) {
     super(options?.message ?? `Controller remote-review preparation failed: ${reason}`, options);
+    if (options?.stage !== undefined) this.stage = options.stage;
   }
 }
 

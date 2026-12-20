@@ -726,6 +726,123 @@ test.each([
 }, 30_000);
 
 test.each([
+  "early_session_readiness",
+  "descriptor_preparation",
+] as const)("remote preparation failure logs its actual stage without leaking details: %s", async (scenario) => {
+  const database = new ParangDatabase(":memory:");
+  const log = spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    const repositories = new Repositories(database);
+    const environment = readyRemoteReviewEnvironment(repositories);
+    admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken || !job.environmentIncarnation || !job.preparationDeadline)
+      throw new Error("Expected a claimed remote preparation");
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const graph = { headSha, baseSha, mergeBaseSha: baseSha };
+    const secret = "private raw error body /tmp/secret-token";
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      remoteReviewCompute: {
+        execute: async (input) => {
+          if (scenario === "descriptor_preparation") input.onPreparationStage?.("descriptor");
+          const stage = scenario === "early_session_readiness" ? "session_readiness" : "descriptor";
+          throw Object.assign(
+            new RemoteReviewPreparationError(
+              scenario === "early_session_readiness" ? "assignment_unavailable" : "descriptor_failed",
+              { message: secret },
+            ),
+            { stage, phase: stage },
+          );
+        },
+        acknowledge: async () => {
+          throw new Error("no remote result to acknowledge");
+        },
+        reject: async () => {
+          throw new Error("no completed delivery to reject");
+        },
+      },
+      environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => ({ id: "101", login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            description,
+            checks: ciRollupChecks(null, []),
+          }),
+          getPullRequestReviews: async () => [],
+          run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+        } as unknown as GhGateway),
+        prepareRemoteEvidence: async ({ signal }) => {
+          if (!signal.aborted)
+            await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          signal.throwIfAborted();
+          return {
+            attemptId: job.claimToken!,
+            generationId: "test-generation",
+            gitDir: join(fixtureWorkspaceRoot, ".repository-evidence", job.claimToken!),
+            graph,
+          };
+        },
+        createWorktree: async () => {
+          throw new Error("remote assignment must not create a local checkout");
+        },
+        runReviewSession: async () => {
+          throw new Error("remote assignment must not start local GJC");
+        },
+      },
+    });
+    await expect(runtime.executeReview(job)).rejects.toBeInstanceOf(RemoteReviewPreparationError);
+    const parsed = log.mock.calls
+      .flatMap(([line]) => String(line).split("\n"))
+      .filter((line) => line.startsWith("{"))
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line) as { readonly message?: string; readonly fields?: Record<string, unknown> }];
+        } catch {
+          return [];
+        }
+      });
+    const expectedReason = scenario === "early_session_readiness" ? "assignment_unavailable" : "descriptor_failed";
+    const failures = parsed.filter(
+      (entry) => entry.message === "remote review preparation failed" && entry.fields?.reason === expectedReason,
+    );
+    expect(failures).toHaveLength(1);
+    const stage = failures[0]!.fields!.stage;
+    if (scenario === "early_session_readiness") {
+      expect(stage).not.toBe("descriptor");
+      expect(["pre_dispatch", "session_readiness", "github_source_identity"]).toContain(stage as string);
+    } else {
+      expect(stage).toBe("descriptor");
+    }
+    expect(failures[0]!.fields).toEqual({
+      component: "remote-review",
+      jobId: job.id,
+      attemptId: job.claimToken,
+      environmentId: environment.id,
+      stage,
+      reason: expectedReason,
+    });
+    const preparationStages = parsed
+      .filter((entry) => entry.message === "controller review preparation")
+      .map((entry) => entry.fields?.stage);
+    if (scenario === "early_session_readiness") expect(preparationStages).not.toContain("descriptor");
+    else expect(preparationStages).toContain("descriptor");
+    const lines = log.mock.calls.map(([line]) => String(line)).join("\n");
+    expect(lines).not.toContain("publisher-secret");
+    expect(lines).not.toContain("private raw error body");
+    expect(lines).not.toContain("/tmp/secret-token");
+    expect(JSON.stringify(failures)).not.toContain(fixtureWorkspaceRoot);
+  } finally {
+    log.mockRestore();
+    database.close();
+  }
+});
+
+test.each([
   "success",
   "ack_lost",
   "malformed",

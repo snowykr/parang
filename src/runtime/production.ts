@@ -3976,7 +3976,7 @@ async function createProductionRoleRuntime(
               }).catch((error: unknown) => {
                 reviewAborter.signal.throwIfAborted();
                 if (error instanceof RemoteReviewPreparationError) {
-                  logRemotePreparationFailure("descriptor", error.reason);
+                  logRemotePreparationFailure(error.stage ?? "descriptor", error.reason);
                   throw error;
                 }
                 if (error instanceof RemoteReviewEnvironmentError) throw error;
