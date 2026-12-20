@@ -1,8 +1,15 @@
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { ComputeSshSession } from "./compute-ssh.js";
-import { encodeReviewAgentFrame, ReviewAgentFrameDecoder, type ReviewAgentMessage } from "./review-agent-protocol.js";
+import {
+  encodeReviewAgentFrame,
+  REVIEW_AGENT_MAX_AUTHORIZATION_MS,
+  ReviewAgentFrameDecoder,
+  type ReviewAgentMessage,
+} from "./review-agent-protocol.js";
 
 export const COMPUTE_SDK_VERSION = "0.23.0";
+/** A frame write must settle before the resident authorization lease can expire. */
+export const COMPUTE_AGENT_WRITE_TIMEOUT_MS = Math.min(30_000, REVIEW_AGENT_MAX_AUTHORIZATION_MS - 1);
 export const COMPUTE_REQUIRED_CAPABILITIES = [
   "linux-glibc",
   "bwrap",
@@ -21,6 +28,7 @@ export function computeRuntimeDigest(runtimeVersion: string, sdkVersion: string)
 
 interface PendingWrite {
   readonly bytes: Buffer;
+  readonly enqueuedAt: number;
   readonly resolve: () => void;
   readonly reject: (error: Error) => void;
 }
@@ -37,6 +45,7 @@ export class ComputeAgentChannel {
   private readonly listeners = new Set<(message: ReviewAgentMessage, matchedWaiter: boolean) => void>();
   private pendingBytes = 0;
   private writing = false;
+  private active: PendingWrite | undefined;
   private failure: Error | undefined;
   private lastReceived = performance.now();
   readonly closed: Promise<Error>;
@@ -54,6 +63,10 @@ export class ComputeAgentChannel {
   }
   get lastReceivedAt(): number {
     return this.lastReceived;
+  }
+  /** Enqueue time of the earliest incomplete frame write, including the in-flight write. */
+  get oldestPendingWriteAt(): number | undefined {
+    return this.active?.enqueuedAt ?? this.pending[0]?.enqueuedAt;
   }
   subscribe(listener: (message: ReviewAgentMessage, matchedWaiter: boolean) => void): () => void {
     this.listeners.add(listener);
@@ -95,6 +108,7 @@ export class ComputeAgentChannel {
       const cleanup = (): void => signal?.removeEventListener("abort", abort);
       const item: PendingWrite = {
         bytes,
+        enqueuedAt: performance.now(),
         resolve: () => {
           cleanup();
           resolve();
@@ -140,6 +154,7 @@ export class ComputeAgentChannel {
       while (this.failure === undefined) {
         const item = this.pending.shift();
         if (item === undefined) break;
+        this.active = item;
         try {
           await this.transport.write(item.bytes);
           item.resolve();
@@ -148,6 +163,7 @@ export class ComputeAgentChannel {
           item.reject(error);
           this.fail(error);
         } finally {
+          if (this.active === item) this.active = undefined;
           this.pendingBytes -= item.bytes.length;
         }
       }

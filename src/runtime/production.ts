@@ -4174,7 +4174,11 @@ async function createProductionRoleRuntime(
               if (error instanceof RemoteReviewOutcomeError && !reviewAborter.signal.aborted) {
                 const outcome = error.outcome;
                 if (outcome.kind === "environment_fault") throw new RemoteReviewEnvironmentError(outcome.reason);
-                if (outcome.kind === "analysis_process_failed" || outcome.kind === "controller_rejected_analysis")
+                if (
+                  outcome.kind === "analysis_process_failed" ||
+                  outcome.kind === "controller_rejected_analysis" ||
+                  outcome.kind === "authorization_expired"
+                )
                   return deferredAnalysis(error);
                 if (outcome.kind === "pr_checkout_rejected")
                   return detailFailure("pr_checkout_rejected", outcome.reason, "runtime_failure");

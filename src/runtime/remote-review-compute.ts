@@ -85,6 +85,7 @@ export type RemoteReviewNegativeOutcome =
       readonly resultRejection?: ReviewResultRejection;
     }
   | { readonly kind: "controller_rejected_analysis"; readonly reason: string }
+  | { readonly kind: "authorization_expired"; readonly reason: string }
   | { readonly kind: "environment_fault"; readonly reason: string };
 
 export type RemoteReviewOutcome =

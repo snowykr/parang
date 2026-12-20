@@ -42,6 +42,7 @@ import { REVIEW_AGENT_RESULT_RETENTION_MS, ReviewAgentJournal } from "../src/run
 import {
   encodeReviewAgentFrame,
   expiredWithoutAnalysisResult,
+  REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
@@ -133,6 +134,18 @@ class RegistryFixture {
   renewals: string[] = [];
   readAdmissionBlock(): { diagnostic: string; heartbeatAt: string } | null {
     return null;
+  }
+  readQuarantineState() {
+    const observation = this.observations.at(-1);
+    return observation === undefined
+      ? null
+      : {
+          configurationRevision: observation.configurationRevision,
+          agentId: observation.agentId ?? null,
+          agentIncarnation: observation.agentIncarnation,
+          status: observation.status,
+          diagnostic: observation.diagnostic ?? null,
+        };
   }
   renewAdmissionBlock(_id: string, _revision: number, _configuration: unknown, diagnostic: string, _expiresAt: string) {
     this.renewals.push(diagnostic);
@@ -4890,6 +4903,97 @@ test("authorization write failure cannot complete a superseding probe", async ()
   expect(f.registry.probes.map((probe) => probe.generation)).toEqual([2]);
 });
 
+test("a stalled authorization write detaches within the write bound despite healthy receive and reconnects", async () => {
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  const f = await runningAttempt({
+    livenessTimeoutMs: 500,
+    logAttemptEvent: (event, fields) => {
+      if (fields.attemptId === "attempt") events.push({ event, fields });
+    },
+  });
+  const transport = f.transports[0]!;
+  const start = transport.messages.find((message) => message.type === "direct_start");
+  if (start?.type !== "direct_start") throw new Error("Missing started descriptor");
+  const stall = Promise.withResolvers<void>();
+  const originalWrite = transport.write.bind(transport);
+  let stalled = false;
+  transport.write = async (bytes) => {
+    await originalWrite(bytes);
+    if (transport.messages.at(-1)?.type === "authorize") {
+      stalled = true;
+      await stall.promise;
+    }
+  };
+  const realNow = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+  try {
+    transport.emit({
+      version: 1,
+      type: "heartbeat",
+      attemptId: "attempt",
+      descriptorDigest: start.descriptorDigest,
+      agentIncarnation: "incarnation",
+      supervisorSequence: 1,
+      authorizationRemainingMs: 1_000,
+    });
+    await until(() => stalled);
+    expect(f.heartbeats).toEqual(["attempt"]);
+    // The receive path stays healthy while the write path is stalled. Advance past
+    // any bounded write deadline (shorter than the resident authorization lease)
+    // and deliver a normal frame at that instant.
+    offset = REVIEW_AGENT_MAX_AUTHORIZATION_MS - 1;
+    const sessions = (
+      f.manager as unknown as {
+        sessions: Map<string, { channel?: { lastReceivedAt: number } }>;
+      }
+    ).sessions;
+    const channel = [...sessions.values()].find((session) => session.channel !== undefined)!.channel!;
+    const receivedBefore = channel.lastReceivedAt;
+    transport.emit({
+      version: 1,
+      type: "progress",
+      attemptId: "attempt",
+      descriptorDigest: start.descriptorDigest,
+      message: "alive",
+    });
+    await until(() => channel.lastReceivedAt > receivedBefore);
+    await f.manager.poll();
+    await Bun.sleep(5);
+    const detaches = events.filter(({ event }) => event === "compute_attempt_first_detach");
+    expect(detaches).toEqual([
+      {
+        event: "compute_attempt_first_detach",
+        fields: {
+          attemptId: "attempt",
+          environmentId: "remote",
+          attachment: 1,
+          phase: "running",
+          reason: "attachment_write_timeout",
+        },
+      },
+    ]);
+    expect(f.registry.observations.some((observation) => observation.status === "blocked")).toBeFalse();
+    expect(f.registry.negatives.size).toBe(0);
+    // The same attempt reconnects on the same environment without a fault latch.
+    const deadline = performance.now() + 5_000;
+    while (f.registry.environment.status !== "ready" && performance.now() < deadline) {
+      await Bun.sleep(2);
+      await f.manager.poll();
+    }
+    expect(f.transports.length).toBeGreaterThanOrEqual(2);
+    expect(f.registry.environment.status).toBe("ready");
+    expect(f.registry.negatives.size).toBe(0);
+    expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+  } finally {
+    stall.resolve();
+    f.abort.abort();
+    await f.completion.catch(() => {});
+    await f.manager.stop();
+    clock.mockRestore();
+  }
+});
+
 test("a superseding request at atomic completion cannot publish ready or clear the latch", async () => {
   const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
   let calls = 0;
@@ -8441,6 +8545,548 @@ test("only a compatible fresh operator probe recovers fault-quarantined admissio
   expect(f.registry.environment.onlineLanes).toBe(3);
 });
 
+test.each([
+  "success",
+  "failure",
+] as const)("a genuine environment-fault quarantine revalidates automatically after a healthy reconnect: %s", async (outcome) => {
+  let initialTransport: TransportFixture | undefined;
+  let reconnectReconcileSeen = false;
+  let reconnectedReconciles = 0;
+  let revalidationRequests = 0;
+  let revalidationTransport: TransportFixture | undefined;
+  const f = await runningAttempt({ livenessTimeoutMs: 300_000 }, true, (message, transport) => {
+    if (message.type !== "reconcile") return false;
+    if (initialTransport === undefined) initialTransport = transport;
+    if (transport === initialTransport) return false;
+    reconnectedReconciles++;
+    if (outcome === "success" || !reconnectReconcileSeen) {
+      reconnectReconcileSeen = true;
+      return false;
+    }
+    revalidationRequests++;
+    revalidationTransport ??= transport;
+    return true;
+  });
+  const realNow = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+  try {
+    f.emit({
+      category: "environment_fault",
+      analysis: null,
+      diagnostic: "",
+      sourceDigest: null,
+      synthesisDigest: null,
+    });
+    expect((await f.completion).kind).toBe("environment_fault");
+    await until(() => f.registry.environment.status === "blocked");
+    const observationsBeforeReconnect = f.registry.observations.length;
+    expect(f.registry.probes).toHaveLength(0);
+    await f.transports[0]!.close();
+    await until(() => f.registry.observations.length > observationsBeforeReconnect);
+    if (outcome === "success") {
+      const pollUntil = async (condition: () => boolean) => {
+        for (let attempt = 0; attempt < 10 && !condition(); attempt++) {
+          offset += 10_000;
+          await Bun.sleep(2);
+          await f.manager.poll();
+        }
+        expect(condition()).toBeTrue();
+      };
+      await pollUntil(() => f.registry.environment.status === "ready");
+      expect(f.transports.length).toBeGreaterThanOrEqual(2);
+      expect(f.registry.probes).toHaveLength(0);
+      expect(f.registry.environment.onlineLanes).toBe(3);
+      expect(
+        f.registry.observations.slice(observationsBeforeReconnect).some((item) => item.status === "ready"),
+      ).toBeTrue();
+    } else {
+      // Allow the healthy reconnect's journal reconciliation, then wait for the
+      // separate automatic capability revalidation request on that connection.
+      // Keep the clock below the ordinary periodic reconcile cadence.
+      offset = 1_000;
+      const pollUntil = async (condition: () => boolean) => {
+        for (let attempt = 0; attempt < 10 && !condition(); attempt++) {
+          await Bun.sleep(2);
+          await f.manager.poll();
+        }
+        expect(condition()).toBeTrue();
+      };
+      await pollUntil(() => revalidationRequests >= 1);
+      expect(revalidationRequests).toBe(1);
+      expect(reconnectedReconciles).toBe(2);
+      const transport = revalidationTransport!;
+      expect(f.transports.length).toBeGreaterThanOrEqual(2);
+      const transportsAtRevalidation = f.transports.length;
+      // A pending revalidation response must not spawn duplicate requests on
+      // repeated polls of the same connection.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await Bun.sleep(2);
+        await f.manager.poll();
+      }
+      expect(revalidationRequests).toBe(1);
+      expect(reconnectedReconciles).toBe(2);
+      expect(f.transports.length).toBe(transportsAtRevalidation);
+      const observationsBeforeFailure = f.registry.observations.length;
+      transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      await until(() => f.registry.observations.length > observationsBeforeFailure);
+      await until(() =>
+        f.registry.observations
+          .slice(observationsBeforeReconnect)
+          .some((item) => item.status === "blocked" && Boolean(item.diagnostic)),
+      );
+      const afterReconnect = f.registry.observations.slice(observationsBeforeReconnect);
+      expect(f.transports.length).toBeGreaterThanOrEqual(2);
+      expect(f.registry.environment.status).toBe("blocked");
+      expect(f.registry.environment.onlineLanes).toBe(0);
+      expect(afterReconnect.some((item) => item.status === "ready")).toBeFalse();
+      expect(afterReconnect.at(-1)?.diagnostic).toBeTruthy();
+      expect(revalidationRequests).toBe(1);
+      expect(reconnectedReconciles).toBe(2);
+    }
+  } finally {
+    f.abort.abort();
+    await f.manager.stop();
+    clock.mockRestore();
+  }
+});
+
+test("automatic environment-fault revalidation retries with bounded backoff and clears only on a successful response", async () => {
+  const reconciles = new Map<TransportFixture, number>();
+  let initialTransport: TransportFixture | undefined;
+  let validationRequests = 0;
+  let pendingValidation:
+    | {
+        transport: TransportFixture;
+        attempts: Extract<ReviewAgentMessage, { type: "reconcile" }>["attempts"];
+      }
+    | undefined;
+  const f = await runningAttempt({ livenessTimeoutMs: 300_000 }, true, (message, transport) => {
+    if (message.type !== "reconcile") return false;
+    if (initialTransport === undefined) initialTransport = transport;
+    if (transport === initialTransport) return false;
+    const count = (reconciles.get(transport) ?? 0) + 1;
+    reconciles.set(transport, count);
+    if (count === 1) return false;
+    validationRequests++;
+    pendingValidation = { transport, attempts: message.attempts };
+    return true;
+  });
+  const realNow = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+  try {
+    f.emit({
+      category: "environment_fault",
+      analysis: null,
+      diagnostic: "",
+      sourceDigest: null,
+      synthesisDigest: null,
+    });
+    expect((await f.completion).kind).toBe("environment_fault");
+    await until(() => f.registry.environment.status === "blocked");
+    await f.transports[0]!.close();
+    offset = 1_000;
+    const pollUntil = async (condition: () => boolean) => {
+      for (let attempt = 0; attempt < 20 && !condition(); attempt++) {
+        await Bun.sleep(2);
+        await f.manager.poll();
+      }
+      expect(condition()).toBeTrue();
+    };
+    await pollUntil(() => validationRequests === 1);
+    const first = pendingValidation!;
+    expect(first.attempts).toHaveLength(1);
+    // An incomplete validation response keeps the quarantine and starts backoff.
+    first.transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+    await until(
+      () =>
+        f.registry.observations.at(-1)?.status === "blocked" &&
+        f.registry.observations.at(-1)?.diagnostic === "Executor capability revalidation failed",
+    );
+    expect(f.registry.environment.status).toBe("blocked");
+    expect(f.registry.environment.onlineLanes).toBe(0);
+    // A reconnect succeeds ordinarily, but the bounded retry cannot run before backoff.
+    await pollUntil(() => f.transports.length >= 3);
+    const reconnected = f.transports.at(-1)!;
+    await pollUntil(() => (reconciles.get(reconnected) ?? 0) >= 1);
+    expect(validationRequests).toBe(1);
+    await Bun.sleep(2);
+    await f.manager.poll();
+    expect(validationRequests).toBe(1);
+    expect(f.registry.environment.status).toBe("blocked");
+    // Advancing past backoff issues exactly one new validation request.
+    offset = 4_000;
+    await pollUntil(() => validationRequests === 2);
+    const second = pendingValidation!;
+    expect(second.transport).toBe(reconnected);
+    expect(second.attempts).toHaveLength(1);
+    await Bun.sleep(2);
+    await f.manager.poll();
+    expect(validationRequests).toBe(2);
+    // Only a successful validation response clears the quarantine.
+    second.transport.emit({
+      version: 1,
+      type: "reconcile_ack",
+      attempts: second.attempts.map((attempt) => ({ ...attempt, state: "running" as const, resultDigest: null })),
+    });
+    await until(() => f.registry.environment.status === "ready");
+    expect(f.registry.environment.onlineLanes).toBe(3);
+  } finally {
+    f.abort.abort();
+    await f.manager.stop();
+    clock.mockRestore();
+  }
+});
+
+test("a manual probe clears environment-fault quarantine immediately during automatic revalidation backoff", async () => {
+  const reconciles = new Map<TransportFixture, number>();
+  let initialTransport: TransportFixture | undefined;
+  let validationRequests = 0;
+  let pendingTransport: TransportFixture | undefined;
+  const f = await runningAttempt({ livenessTimeoutMs: 300_000 }, true, (message, transport) => {
+    if (message.type !== "reconcile") return false;
+    if (initialTransport === undefined) initialTransport = transport;
+    if (transport === initialTransport) return false;
+    const count = (reconciles.get(transport) ?? 0) + 1;
+    reconciles.set(transport, count);
+    if (count === 1) return false;
+    validationRequests++;
+    pendingTransport = transport;
+    return true;
+  });
+  const realNow = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+  try {
+    f.emit({
+      category: "environment_fault",
+      analysis: null,
+      diagnostic: "",
+      sourceDigest: null,
+      synthesisDigest: null,
+    });
+    expect((await f.completion).kind).toBe("environment_fault");
+    await until(() => f.registry.environment.status === "blocked");
+    await f.transports[0]!.close();
+    offset = 1_000;
+    const pollUntil = async (condition: () => boolean) => {
+      for (let attempt = 0; attempt < 20 && !condition(); attempt++) {
+        await Bun.sleep(2);
+        await f.manager.poll();
+      }
+      expect(condition()).toBeTrue();
+    };
+    await pollUntil(() => validationRequests === 1);
+    pendingTransport!.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+    await until(() => f.registry.observations.at(-1)?.diagnostic === "Executor capability revalidation failed");
+    await pollUntil(() => f.transports.length >= 3);
+    const reconnected = f.transports.at(-1)!;
+    await pollUntil(() => (reconciles.get(reconnected) ?? 0) >= 1);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await Bun.sleep(2);
+      await f.manager.poll();
+    }
+    expect(validationRequests).toBe(1);
+    // The operator probe preempts the pending automatic backoff immediately.
+    f.registry.probes.push({
+      environmentId: "remote",
+      configurationRevision: 2,
+      generation: 1,
+      kind: "retry",
+      requestedAt: new Date().toISOString(),
+    });
+    await f.manager.poll();
+    await until(() => f.registry.probes.length === 0);
+    await until(() => f.registry.environment.status === "ready");
+    expect(f.registry.environment.onlineLanes).toBe(3);
+    expect(f.transports.length).toBeGreaterThanOrEqual(4);
+    expect(validationRequests).toBe(1);
+  } finally {
+    f.abort.abort();
+    await f.manager.stop();
+    clock.mockRestore();
+  }
+});
+
+test("#439 a coordinator restart on the same environment revision and agent keeps environment-fault quarantine through ordinary reconciliation until separate automatic revalidation", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false, "agent", true);
+  const store = repositories.computeEnvironments;
+  const digests = new Map<string, string>();
+  const reconciles = new Map<TransportFixture, number>();
+  let heldValidation:
+    | {
+        transport: TransportFixture;
+        attempts: Extract<ReviewAgentMessage, { type: "reconcile" }>["attempts"];
+      }
+    | undefined;
+  let holdValidation = false;
+  const onMessage = (message: ReviewAgentMessage, transport: TransportFixture) => {
+    if (message.type === "reconcile") {
+      const count = (reconciles.get(transport) ?? 0) + 1;
+      reconciles.set(transport, count);
+      if (holdValidation && count >= 2) {
+        heldValidation = { transport, attempts: message.attempts };
+        return;
+      }
+      transport.emit({
+        version: 1,
+        type: "reconcile_ack",
+        attempts: message.attempts.map((item) => ({
+          ...item,
+          state: "running" as const,
+          resultDigest: null,
+        })),
+      });
+    }
+    if (message.type === "direct_prepare")
+      transport.emit({
+        version: 1,
+        type: "direct_ready",
+        attemptId: message.descriptor.attemptId,
+        descriptorDigest: message.descriptorDigest,
+      });
+    if (message.type === "direct_start") {
+      digests.set(message.descriptor.attemptId, message.descriptorDigest);
+      transport.emit({
+        version: 1,
+        type: "start_ack",
+        attemptId: message.descriptor.attemptId,
+        descriptorDigest: message.descriptorDigest,
+        state: "running",
+      });
+    }
+  };
+  const first = fixture({
+    options: { ...controllerCallbacks(repositories), livenessTimeoutMs: 30_000 },
+    onMessage,
+  });
+  const restarted = fixture({
+    options: { ...controllerCallbacks(repositories), livenessTimeoutMs: 30_000 },
+    onMessage,
+  });
+  try {
+    await first.manager.poll();
+    await until(() => store.get("remote")?.status === "ready");
+    expect(
+      store.reserve({ jobId: "job", claimToken: "attempt", environmentId: "remote", configurationRevision: 2 }),
+    ).toBeTrue();
+    const firstCompletion = first.manager.execute(computeInput(await evidence()));
+    await until(
+      () =>
+        digests.has("attempt") &&
+        store.listReservations("remote").find((row) => row.claimToken === "attempt")?.state === "RUNNING",
+    );
+    const digest = digests.get("attempt")!;
+    const fault = {
+      category: "environment_fault" as const,
+      analysis: null,
+      diagnostic: "",
+      sourceDigest: null,
+      synthesisDigest: null,
+    };
+    first.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      result: fault,
+      resultDigest: reviewAgentResultDigest(fault),
+    });
+    expect(await firstCompletion).toEqual({
+      kind: "environment_fault",
+      reason: "Remote executor reported an environment fault",
+    });
+    await until(() => store.get("remote")?.status === "blocked");
+    expect(store.get("remote")).toMatchObject({ status: "blocked", onlineLanes: 0, availableLanes: 0 });
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(repositories.readNegativeComputeResult("attempt")).toMatchObject({
+      claimToken: "attempt",
+      descriptorDigest: digest,
+      outcome: { kind: "environment_fault", reason: "Remote executor reported an environment fault" },
+    });
+
+    // A new coordinator sees the same environment revision and agent, with no
+    // probe requested. Its first ordinary reconciliation cannot clear the fault.
+    await restarted.manager.poll();
+    await until(
+      () =>
+        restarted.transports[0]?.messages.some((message) => message.type === "reconcile") === true &&
+        store.get("remote")?.status !== "reconciling",
+    );
+    expect(restarted.transports).toHaveLength(1);
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.get("remote")).toMatchObject({ status: "blocked", onlineLanes: 0, availableLanes: 0 });
+    expect(store.listEligible().some((row) => row.id === "remote")).toBeFalse();
+
+    // A healthy reconnect still keeps the quarantine through its ordinary
+    // reconciliation; only the separate automatic revalidation can clear it.
+    holdValidation = true;
+    await restarted.transports[0]!.close();
+    const pollUntil = async (condition: () => boolean) => {
+      for (let attempt = 0; attempt < 100 && !condition(); attempt++) {
+        await Bun.sleep(2);
+        await restarted.manager.poll();
+      }
+      expect(condition()).toBeTrue();
+    };
+    await pollUntil(() => heldValidation !== undefined);
+    const validation = heldValidation;
+    if (validation === undefined) throw new Error("Expected automatic quarantine revalidation");
+    const reconnected = restarted.transports.at(-1)!;
+    expect(reconnected).not.toBe(restarted.transports[0]);
+    expect(validation.transport).toBe(reconnected);
+    expect(reconciles.get(reconnected)).toBe(2);
+    expect(restarted.transports).toHaveLength(2);
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.get("remote")).toMatchObject({ status: "blocked", onlineLanes: 0, availableLanes: 0 });
+    validation.transport.emit({
+      version: 1,
+      type: "reconcile_ack",
+      attempts: validation.attempts.map((item) => ({
+        ...item,
+        state: "running" as const,
+        resultDigest: null,
+      })),
+    });
+    await until(() => store.get("remote")?.status === "ready");
+    expect(store.get("remote")).toMatchObject({ status: "ready", onlineLanes: 3 });
+    expect(store.listEligible().some((row) => row.id === "remote")).toBeTrue();
+  } finally {
+    await restarted.manager.stop();
+    await first.manager.stop();
+    database.close();
+  }
+});
+
+test.each([
+  "probe",
+  "automatic",
+] as const)("#439 a coordinator restart after %s verification does not re-quarantine from a past negative receipt", async (verification) => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false, "agent", true);
+  const store = repositories.computeEnvironments;
+  const digests = new Map<string, string>();
+  const onMessage = (message: ReviewAgentMessage, transport: TransportFixture) => {
+    if (message.type === "reconcile")
+      transport.emit({
+        version: 1,
+        type: "reconcile_ack",
+        attempts: message.attempts.map((item) => ({
+          ...item,
+          state: "running" as const,
+          resultDigest: null,
+        })),
+      });
+    if (message.type === "direct_prepare")
+      transport.emit({
+        version: 1,
+        type: "direct_ready",
+        attemptId: message.descriptor.attemptId,
+        descriptorDigest: message.descriptorDigest,
+      });
+    if (message.type === "direct_start") {
+      digests.set(message.descriptor.attemptId, message.descriptorDigest);
+      transport.emit({
+        version: 1,
+        type: "start_ack",
+        attemptId: message.descriptor.attemptId,
+        descriptorDigest: message.descriptorDigest,
+        state: "running",
+      });
+    }
+  };
+  const first = fixture({
+    options: { ...controllerCallbacks(repositories), livenessTimeoutMs: 30_000 },
+    onMessage,
+  });
+  const restarted = fixture({
+    options: { ...controllerCallbacks(repositories), livenessTimeoutMs: 30_000 },
+    onMessage,
+  });
+  try {
+    await first.manager.poll();
+    await until(() => store.get("remote")?.status === "ready");
+    expect(
+      store.reserve({ jobId: "job", claimToken: "attempt", environmentId: "remote", configurationRevision: 2 }),
+    ).toBeTrue();
+    const firstCompletion = first.manager.execute(computeInput(await evidence()));
+    await until(
+      () =>
+        digests.has("attempt") &&
+        store.listReservations("remote").find((row) => row.claimToken === "attempt")?.state === "RUNNING",
+    );
+    const digest = digests.get("attempt")!;
+    const fault = {
+      category: "environment_fault" as const,
+      analysis: null,
+      diagnostic: "",
+      sourceDigest: null,
+      synthesisDigest: null,
+    };
+    first.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      result: fault,
+      resultDigest: reviewAgentResultDigest(fault),
+    });
+    expect(await firstCompletion).toEqual({
+      kind: "environment_fault",
+      reason: "Remote executor reported an environment fault",
+    });
+    await until(() => store.get("remote")?.status === "blocked");
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.releaseReservation("attempt", "drained")).toBeTrue();
+    expect(
+      store.listReservations("remote").some((row) => row.claimToken === "attempt" && row.state === "RELEASED"),
+    ).toBeTrue();
+    const pollUntil = async (condition: () => boolean) => {
+      for (let attempt = 0; attempt < 100 && !condition(); attempt++) {
+        await Bun.sleep(2);
+        await first.manager.poll();
+      }
+      expect(condition()).toBeTrue();
+    };
+    if (verification === "probe") {
+      expect(store.requestProbe("remote", 2, "test")).toBeGreaterThan(0);
+      await first.manager.poll();
+      await until(() => store.pendingProbes().length === 0);
+    } else {
+      await first.transports[0]!.close();
+      await pollUntil(() => first.transports.length >= 2 && store.get("remote")?.status === "ready");
+    }
+    await until(() => store.get("remote")?.status === "ready");
+    expect(store.get("remote")).toMatchObject({ status: "ready", onlineLanes: 3 });
+    expect(repositories.readNegativeComputeResult("attempt")).toMatchObject({
+      claimToken: "attempt",
+      descriptorDigest: digest,
+      outcome: { kind: "environment_fault" },
+    });
+
+    // Restarting the coordinator while the same resident process keeps its
+    // incarnation must not re-quarantine from the already-verified receipt.
+    await first.manager.stop();
+    await restarted.manager.poll();
+    await until(
+      () =>
+        restarted.transports[0]?.messages.some((message) => message.type === "reconcile") === true &&
+        store.get("remote")?.status !== "reconciling",
+    );
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.get("remote")).toMatchObject({ status: "ready", onlineLanes: 3 });
+    expect(store.listEligible().some((row) => row.id === "remote")).toBeTrue();
+  } finally {
+    await restarted.manager.stop();
+    await first.manager.stop();
+    database.close();
+  }
+});
+
 for (const diagnostic of [
   "not JSON",
   JSON.stringify({}),
@@ -9951,6 +10597,7 @@ async function divergedExecution(
       await f.manager.poll();
       await Bun.sleep(5);
     },
+    retained: () => retainedAttemptCount(f.manager),
     advance: (elapsedMs: number) => {
       clock += elapsedMs;
     },
@@ -9964,6 +10611,28 @@ async function divergedExecution(
         agentIncarnation: "incarnation",
         result: delivered,
         resultDigest: reviewAgentResultDigest(delivered),
+      });
+      await Bun.sleep(5);
+    },
+    drain: async (withReceipt = true) => {
+      transport.emit({
+        version: 1,
+        type: "cancel_ack",
+        attemptId: "attempt",
+        descriptorDigest: digest,
+        state: "drained",
+        ...(withReceipt
+          ? {
+              drainReceipt: {
+                attemptId: "attempt",
+                descriptorDigest: digest,
+                environmentId: hello.environmentId,
+                agentId: hello.agentId,
+                agentIncarnation: hello.agentIncarnation,
+                evidence: "supervisor_drained" as const,
+              },
+            }
+          : {}),
       });
       await Bun.sleep(5);
     },
@@ -10012,8 +10681,12 @@ test.each([
   expect(run.expired()).toBe(0);
 });
 
+// A canonical expiredWithoutAnalysisResult is only an execution-deadline expiry when
+// remaining < authorizationMs. With more execution budget left, the resident lost
+// its authorization lease: retire the attempt without quarantining the environment.
 test.each([
   ["near the deadline", 3_600_000 - 2_000, true],
+  ["with 600 s remaining", 3_600_000 - 50 - 600_000, false],
   ["long before the deadline", 600_000, false],
 ] as const)("a resident expiry %s is classified by the execution clock", async (_name, elapsedMs, stale) => {
   const run = await divergedExecution(0, "start_ack");
@@ -10021,8 +10694,245 @@ test.each([
   expect(run.expired()).toBe(0);
   await run.deliver(true);
   expect(run.expired()).toBe(stale ? 1 : 0);
-  if (stale) expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
-  else expect(await run.completion).toMatchObject({ kind: "environment_fault" });
+  expect(run.registry.observations.some((observation) => observation.status === "blocked")).toBeFalse();
+  if (stale) {
+    expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(run.registry.negatives.size).toBe(0);
+  } else {
+    const completion = await run.completion;
+    expect(completion).toEqual({ kind: "authorization_expired", reason: "Remote execution authorization expired" });
+    expect(completion).not.toBeInstanceOf(RemoteReviewEnvironmentError);
+    const negative = run.registry.negatives.get("attempt");
+    expect(negative).toMatchObject({
+      claimToken: "attempt",
+      jobId: "job",
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      outcome: { kind: "authorization_expired", reason: "Remote execution authorization expired" },
+    });
+    const reservationDigest = run.registry.reservations[0]!.descriptorDigest;
+    if (reservationDigest === null) throw new Error("Expected a reservation descriptor digest");
+    expect(negative?.descriptorDigest).toBe(reservationDigest);
+    expect(negative?.resultDigest).toBe(
+      reviewAgentResultDigest(expiredWithoutAnalysisResult(negative!.descriptorDigest!)),
+    );
+    expect(run.registry.accepted.size).toBe(0);
+    expect(run.registry.environment.status).toBe("ready");
+    expect(run.retained()).toBe(0);
+    // The result receipt is not physical drain proof. The slot stays occupied
+    // until the resident's typed drained receipt arrives; the earlier expectation
+    // of immediate RELEASED here let a retry reuse a still-occupied host lane.
+    expect(run.registry.reservations[0]!.state).toBe("RUNNING");
+    expect(run.registry.drains.size).toBe(0);
+    await run.drain(false);
+    expect(run.registry.reservations[0]!.state).toBe("RUNNING");
+    expect(run.registry.drains.size).toBe(0);
+    await run.drain(true);
+    expect(run.registry.reservations[0]!.state).toBe("RELEASED");
+    expect(run.registry.drains.get("attempt")).toMatchObject({ evidence: "supervisor_drained" });
+  }
+});
+
+test("authorization_expired keeps the retry slot occupied until reconciliation proves an exact drain receipt", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false, "agent", true);
+  database.sqlite.query("UPDATE compute_environments SET lane_limit=1 WHERE id='remote'").run();
+  const store = repositories.computeEnvironments;
+  const digests = new Map<string, string>();
+  let remoteState: "running" | "drained" = "running";
+  let includeDrainReceipt = false;
+  const f = fixture({
+    options: { ...controllerCallbacks(repositories), livenessTimeoutMs: 30_000 },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") {
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) => {
+            const negative = repositories.readNegativeComputeResult(item.attemptId);
+            return {
+              ...item,
+              state: remoteState,
+              resultDigest: remoteState === "drained" ? (negative?.resultDigest ?? null) : null,
+              ...(remoteState === "drained" && includeDrainReceipt
+                ? {
+                    drainReceipt: {
+                      attemptId: item.attemptId,
+                      descriptorDigest: item.descriptorDigest,
+                      environmentId: hello.environmentId,
+                      agentId: hello.agentId,
+                      agentIncarnation: hello.agentIncarnation,
+                      evidence: "supervisor_drained" as const,
+                    },
+                  }
+                : {}),
+            };
+          }),
+        });
+      }
+      if (message.type === "direct_prepare")
+        transport.emit({
+          version: 1,
+          type: "direct_ready",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+        });
+      if (message.type === "direct_start") {
+        digests.set(message.descriptor.attemptId, message.descriptorDigest);
+        transport.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+        });
+      }
+    },
+  });
+  const source = await evidence();
+  const forceReconcile = async () => {
+    const { sessions } = f.manager as unknown as {
+      sessions: Map<string, { lastReconcile: number; connecting: boolean }>;
+    };
+    await until(() => [...sessions.values()].every((session) => !session.connecting));
+    for (const session of sessions.values()) session.lastReconcile = -Infinity;
+    await f.manager.poll();
+  };
+  try {
+    await f.manager.poll();
+    await until(() => store.get("remote")?.status === "ready");
+    expect(store.get("remote")).toMatchObject({ onlineLanes: 1, availableLanes: 1 });
+    expect(
+      store.reserve({ jobId: "job", claimToken: "attempt", environmentId: "remote", configurationRevision: 2 }),
+    ).toBeTrue();
+    const first = f.manager.execute(computeInput(source));
+    await until(
+      () => store.listReservations("remote").find((row) => row.claimToken === "attempt")?.state === "RUNNING",
+    );
+    const firstDigest = digests.get("attempt")!;
+    const expired = expiredWithoutAnalysisResult(firstDigest);
+    f.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: firstDigest,
+      agentIncarnation: "incarnation",
+      result: expired,
+      resultDigest: reviewAgentResultDigest(expired),
+    });
+    expect(await first).toEqual({ kind: "authorization_expired", reason: "Remote execution authorization expired" });
+    const receipt = repositories.readNegativeComputeResult("attempt");
+    expect(receipt).toMatchObject({
+      claimToken: "attempt",
+      jobId: "job",
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      descriptorDigest: firstDigest,
+      resultDigest: reviewAgentResultDigest(expired),
+      outcome: { kind: "authorization_expired", reason: "Remote execution authorization expired" },
+    });
+    await until(() =>
+      f.transports[0]!.messages.some(
+        (frame) => frame.type === "result_ack" && frame.resultDigest === receipt!.resultDigest,
+      ),
+    );
+    expect(repositories.readAcceptedComputeResult("attempt")).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    expect(store.listReservations("remote")).toMatchObject([{ claimToken: "attempt", state: "RUNNING" }]);
+    expect(store.get("remote")).toMatchObject({ status: "ready", onlineLanes: 1, availableLanes: 0 });
+
+    expect(
+      repositories.deferReviewJob(
+        "job",
+        "attempt",
+        {
+          kind: "runtime_failure",
+          code: "review_analysis_failed",
+          detail: { code: "review_analysis_failed" },
+          retry: "defer",
+          phase: "controller",
+        },
+        new Date(0).toISOString(),
+      ),
+    ).toBeTrue();
+    expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "QUEUED",
+      claim_token: null,
+    });
+    expect(store.listReservations("remote")).toMatchObject([{ claimToken: "attempt", state: "RUNNING" }]);
+    // The deferred retry claims a distinct attempt; the occupied physical slot
+    // still protects the host lane before any drain evidence.
+    const claimedAt = new Date().toISOString();
+    database.sqlite
+      .query(
+        `UPDATE review_jobs SET state='RUNNING',claim_token='attempt-2',started_at=?,heartbeat_at=?,lease_expires_at=?,error=NULL,completion_code=NULL,retry_not_before=NULL WHERE id='job'`,
+      )
+      .run(claimedAt, claimedAt, new Date(Date.now() + 60_000).toISOString());
+    database.sqlite
+      .query(
+        `INSERT INTO review_runs (id,job_id,attempt,state,started_at,environment_id) VALUES ('attempt-2','job',2,'RUNNING',?,'remote')`,
+      )
+      .run(claimedAt);
+    expect(
+      store.reserve({ jobId: "job", claimToken: "attempt-2", environmentId: "remote", configurationRevision: 2 }),
+    ).toBeFalse();
+    expect(store.get("remote")?.availableLanes).toBe(0);
+
+    remoteState = "drained";
+    includeDrainReceipt = false;
+    await forceReconcile();
+    await until(() => store.get("remote")?.status === "reconciling");
+    expect(store.listReservations("remote")).toMatchObject([{ claimToken: "attempt", state: "RUNNING" }]);
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    expect(
+      store.reserve({ jobId: "job", claimToken: "attempt-2", environmentId: "remote", configurationRevision: 2 }),
+    ).toBeFalse();
+
+    includeDrainReceipt = true;
+    await forceReconcile();
+    await until(
+      () => store.get("remote")?.status === "ready" && store.listReservations("remote")[0]?.state === "RELEASED",
+    );
+    expect(
+      database.sqlite.query("SELECT evidence FROM compute_reservation_drains WHERE claim_token='attempt'").get(),
+    ).toEqual({ evidence: "supervisor_drained" });
+    expect(store.get("remote")).toMatchObject({ onlineLanes: 1, availableLanes: 1 });
+    expect(repositories.readNegativeComputeResult("attempt")).toEqual(receipt);
+    expect(repositories.readNegativeComputeResult("attempt-2")).toBeNull();
+    expect(
+      store.reserve({ jobId: "job", claimToken: "attempt-2", environmentId: "remote", configurationRevision: 2 }),
+    ).toBeTrue();
+
+    const retry = f.manager.execute({ ...computeInput(source), attemptId: "attempt-2" });
+    await until(
+      () =>
+        digests.has("attempt-2") &&
+        store.listReservations("remote").find((row) => row.claimToken === "attempt-2")?.state === "RUNNING",
+    );
+    const secondDigest = digests.get("attempt-2")!;
+    expect(secondDigest).not.toBe(firstDigest);
+    f.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt-2",
+      descriptorDigest: secondDigest,
+      agentIncarnation: "incarnation",
+      result,
+      resultDigest: reviewAgentResultDigest(result),
+    });
+    expect(await retry).toMatchObject({ kind: "analysis_completed" });
+    expect(repositories.readNegativeComputeResult("attempt")).toEqual(receipt);
+    expect(repositories.readNegativeComputeResult("attempt-2")).toBeNull();
+    expect(store.listReservations("remote")).toMatchObject([
+      { claimToken: "attempt", state: "RELEASED" },
+      { claimToken: "attempt-2", state: "RUNNING" },
+    ]);
+  } finally {
+    await f.manager.stop();
+    database.close();
+  }
 });
 
 test("an execution admitted before the preparation cap survives an answer delayed past it", async () => {
@@ -11375,6 +12285,70 @@ test.each([
     const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
     expect(outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
     expect(settled).toBeTrue();
+  } finally {
+    await run.dispose();
+  }
+});
+
+test("#439 an acknowledged execution extension with more than one lease left classifies canonical authorization loss as authorization_expired", async () => {
+  const ackEvents: Readonly<Record<string, unknown>>[] = [];
+  const run = await softDeadlineExecution({
+    onStatusRequest: () => {},
+    logAttemptEvent: (event, fields) => {
+      if (event === "compute_attempt_extension_ack") ackEvents.push(fields);
+    },
+  });
+  try {
+    const soft = run.softDeadlineAt();
+    await run.advanceTo(soft);
+    expect(await softDeadlineWait(() => run.statusRequests.length === 1)).toBeTrue();
+    expect(run.statusRequests).toHaveLength(1);
+    run.respond("running");
+    expect(await softDeadlineWait(() => run.extensionGrants.length === 1)).toBeTrue();
+    expect(await softDeadlineWait(() => ackEvents.length === 1)).toBeTrue();
+    await run.advance(1_000);
+    // The original clock is exhausted, but the acknowledged extension still has
+    // far more than one authorization lease left. A canonical authorization loss
+    // here is not a controller deadline expiry.
+    expect(soft - run.clock()).toBeLessThanOrEqual(0);
+    expect(soft + 30 * 60_000 - run.clock()).toBeGreaterThan(REVIEW_AGENT_MAX_AUTHORIZATION_MS);
+    const digest = run.deliveryDigest();
+    const expired = expiredWithoutAnalysisResult(digest);
+    run.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      result: expired,
+      resultDigest: reviewAgentResultDigest(expired),
+    });
+    const outcome = await Promise.race([run.completion, Bun.sleep(500).then(() => "pending" as const)]);
+    expect(outcome).not.toBe("pending");
+    expect(outcome).toEqual({
+      kind: "authorization_expired",
+      reason: "Remote execution authorization expired",
+    });
+    expect(run.expired()).toBe(0);
+    expect(run.cancels()).toHaveLength(0);
+    const receipt = run.registry.negatives.get("attempt");
+    expect(receipt).toMatchObject({
+      claimToken: "attempt",
+      jobId: "job",
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      descriptorDigest: digest,
+      resultDigest: reviewAgentResultDigest(expired),
+      outcome: { kind: "authorization_expired", reason: "Remote execution authorization expired" },
+    });
+    expect(run.registry.reservations[0]!.state).toBe("RUNNING");
+    expect(run.registry.observations.some((item) => item.status === "blocked")).toBeFalse();
+    await until(() =>
+      run.transports[0]!.messages.some(
+        (frame) => frame.type === "result_ack" && frame.resultDigest === receipt!.resultDigest,
+      ),
+    );
   } finally {
     await run.dispose();
   }

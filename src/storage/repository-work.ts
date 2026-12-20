@@ -147,7 +147,11 @@ export type NegativeComputeOutcome =
       readonly resultRejection?: ReviewResultRejection;
     }
   | {
-      readonly kind: "pr_checkout_rejected" | "environment_fault" | "controller_rejected_analysis";
+      readonly kind:
+        | "pr_checkout_rejected"
+        | "environment_fault"
+        | "controller_rejected_analysis"
+        | "authorization_expired";
       readonly reason: string;
     };
 
@@ -337,6 +341,7 @@ function canonicalNegativeComputeOutcome(outcome: NegativeComputeOutcome): strin
       pr_checkout_rejected: "Remote pull request checkout was rejected",
       analysis_process_failed: "Remote analysis process failed",
       controller_rejected_analysis: "Controller rejected remote analysis against immutable evidence",
+      authorization_expired: "Remote execution authorization expired",
       environment_fault: "Remote executor reported an environment fault",
     };
     if (!Object.hasOwn(reasons, outcome.kind) || outcome.reason !== reasons[outcome.kind]) return null;

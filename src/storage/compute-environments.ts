@@ -816,6 +816,31 @@ export class ComputeEnvironmentStore {
       ) ?? false
     );
   }
+  /** Raw persisted observation used to recover a coordinator-owned fault quarantine across restart. */
+  readQuarantineState(id: string): {
+    readonly configurationRevision: number;
+    readonly agentId: string | null;
+    readonly agentIncarnation: string;
+    readonly status: ComputeEnvironmentObservation["status"];
+    readonly diagnostic: string | null;
+  } | null {
+    return (
+      this.database.sqlite
+        .query<
+          {
+            configurationRevision: number;
+            agentId: string | null;
+            agentIncarnation: string;
+            status: ComputeEnvironmentObservation["status"];
+            diagnostic: string | null;
+          },
+          [string]
+        >(`SELECT configuration_revision AS configurationRevision,agent_id AS agentId,
+        agent_incarnation AS agentIncarnation,status,diagnostic
+        FROM compute_environment_observations WHERE environment_id=?`)
+        .get(id) ?? null
+    );
+  }
   /** A scheduling edit can carry the block between listing and session creation.
    * Read the current revision and its exact transport in one snapshot. */
   readAdmissionBlock(id: string, configuration: ComputeEnvironmentConfiguration) {
