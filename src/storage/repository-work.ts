@@ -1003,7 +1003,7 @@ const manualReviewWithInactiveCard = (jobs: string): string =>
 const nonManualPullRequestClosedJob = (jobs: string): string =>
   `(${jobs}.state = 'CANCELLED'
     AND COALESCE(${jobs}.request_authority, 'assignment') <> 'manual'
-    AND (${jobs}.completion_code = 'pull_request_closed' OR ${jobs}.error = 'pull_request_closed'))`;
+    AND (${jobs}.completion_code IS 'pull_request_closed' OR ${jobs}.error IS 'pull_request_closed'))`;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
 /**

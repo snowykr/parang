@@ -470,9 +470,27 @@ linuxOnly(
     const roots = await provision();
     await writeManifest(roots);
     await configureReadiness(roots);
-    await listenResident(roots, hello(parangVersion()));
+    const greeting = hello(parangVersion());
+    await listenResident(roots, greeting);
+    const attached = connect(roots.socketPath);
+    let attachedClosed = false;
+    attached.on("close", () => {
+      attachedClosed = true;
+    });
+    attached.on("error", () => {});
+    await new Promise<void>((resolve, reject) => {
+      attached.once("connect", resolve);
+      attached.once("error", reject);
+    });
     // The resident is alive, but the actual prepare probe must still run and fail on git.
-    await writeFile(join(roots.base, "bin", "git"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    // Fail only prepare's `git --version`; parangRevision() still needs git to verify the resident build.
+    const realGit = Bun.which("git");
+    if (realGit === null) throw new Error("git is required for the review-agent probe test");
+    await writeFile(
+      join(roots.base, "bin", "git"),
+      `#!/bin/sh\n[ "$1" = "--version" ] && exit 1\nexec '${realGit}' "$@"\n`,
+      { mode: 0o700 },
+    );
     const result = await readinessProbe(roots);
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
@@ -480,6 +498,10 @@ linuxOnly(
     expect(existsSync(join(roots.runtimeRoot, "agent.probe.lock"))).toBe(true);
     expect((await stat(join(roots.runtimeRoot, "agent.probe.lock"))).mode & 0o777).toBe(0o600);
     expect(result.stderr).not.toContain(GH_MARKER);
+    await Bun.sleep(20);
+    expect(attachedClosed).toBe(false);
+    expect(attached.destroyed).toBe(false);
+    attached.destroy();
     expectNoUntrustedPayload(result.stdout + result.stderr);
   },
   60_000,

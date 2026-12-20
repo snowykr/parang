@@ -7732,6 +7732,8 @@ test("production refresh persists a closed exact head without querying checks", 
     const repositories = new Repositories(database);
     markLocalReady(repositories);
     repositories.upsertRepository(repository);
+    const observedAt = "2026-12-20T11:00:00.000Z";
+    setSystemTime(Date.parse(observedAt));
     let checkQueries = 0;
     const runtime = await createProductionControlRuntime({
       config: { providers: { github: {} } },
@@ -7778,10 +7780,12 @@ test("production refresh persists a closed exact head without querying checks", 
         headSha,
         status: "STALE",
         staleReason: "closed",
+        observedAt,
       },
     });
     expect(checkQueries).toBe(0);
   } finally {
+    setSystemTime();
     database.close();
   }
 });
