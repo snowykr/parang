@@ -215,6 +215,38 @@ test("both Windows DefaultShell variants encode fixed bootstrap tokens while pre
   }
 });
 
+test("WSL agent bootstrap allows only fixed attach and probe-readiness operations with identical root arguments", () => {
+  const roots = {
+    runtimeRoot: "/home/runtime's space",
+    workspaceRoot: "/home/작업 & data",
+    cacheRoot: '/home/cache"quoted',
+  };
+  for (const shell of ["cmd", "powershell"] as const) {
+    const execution = { mode: "wsl", shell, distribution: "Ubuntu 中文 공간" } as const;
+    const attach = bootstrapArguments(buildWslAgentCommand(execution, "/opt/parang", roots));
+    expect(attach.arguments.slice(4, 6)).toEqual(["review-agent", "attach"]);
+    const readiness = bootstrapArguments(buildWslAgentCommand(execution, "/opt/parang", roots, "probe-readiness"));
+    expect(readiness.arguments).toEqual([
+      "--distribution",
+      execution.distribution,
+      "--exec",
+      "/opt/parang",
+      "review-agent",
+      "probe",
+      "--readiness",
+      "--runtime-root",
+      roots.runtimeRoot,
+      "--workspace-root",
+      roots.workspaceRoot,
+      "--cache-root",
+      roots.cacheRoot,
+    ]);
+    expect(() => buildWslAgentCommand(execution, "/opt/parang", roots, "shell" as never)).toThrow(
+      "Unknown review agent operation",
+    );
+  }
+});
+
 test("read-only WSL probe has fixed commands and the same tested Windows argument encoding", () => {
   expect(bootstrapArguments(buildComputeWslProbeCommand("Ubuntu")).script).toContain(
     "$s.Arguments='--distribution Ubuntu --exec /bin/sh -c ",

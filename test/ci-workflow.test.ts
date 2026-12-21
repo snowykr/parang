@@ -75,7 +75,8 @@ describe("CI workflow contracts", () => {
       "fail-fast": false,
       matrix: {
         include: [
-          { name: "Test", runner: "ubuntu-24.04", timeout: 30 },
+          // #431: x64 needs the same 45-minute headroom as arm64 (worst observed 28m10s).
+          { name: "Test", runner: "ubuntu-24.04", timeout: 45 },
           { name: "Test (arm64)", runner: "ubuntu-24.04-arm", timeout: 45 },
         ],
       },

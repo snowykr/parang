@@ -117,8 +117,8 @@ function renderTypedCard(item, openNotices) {
   el.append(head);
 
   const inactive = item.kind === 'INACTIVE';
-  // A queued card names only the server's wait reason (failed required CI or source
-  // preparation); its badge keeps describing CI, so an approval hold adds no line.
+  // A queued card names only the server's source-preparation wait reason; its badge
+  // keeps describing CI, so a CI hold or failure adds no extra line.
   const reason = inactive ? item.reason
     : item.kind === 'OWNER_CONFIRMATION' ? 'No formal verdict was published.'
     : item.kind === 'QUEUED' && typeof item.waitReason === 'string' ? item.waitReason

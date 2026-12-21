@@ -365,21 +365,30 @@ export async function publishReview(
   const beforePost = (target: PublicationTarget): void => {
     if (dependencies.mutationAllowed?.() === false)
       throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
-    if (
-      !store.fencePublicationV2({
-        intentId: action.intentId,
-        actionId: action.actionId,
-        identityDigest: action.identityDigest,
-        actionKey,
-        bodyDigest,
-        claimToken: reservation.claimToken,
-        publisherUserId,
-        publisherHost,
-        target,
-      })
-    )
-      throw new Error("Publication POST fence rejected");
-    fencedTarget = target;
+    const fenced = store.withPublicationFenceLock(() => {
+      if (dependencies.mutationAllowed?.() === false)
+        throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
+      if (
+        !store.fencePublicationV2({
+          intentId: action.intentId,
+          actionId: action.actionId,
+          identityDigest: action.identityDigest,
+          actionKey,
+          bodyDigest,
+          claimToken: reservation.claimToken,
+          publisherUserId,
+          publisherHost,
+          target,
+        })
+      )
+        throw new Error("Publication POST fence rejected");
+      if (dependencies.mutationAllowed?.() === false)
+        throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
+      return target;
+    });
+    // Only a successful outer COMMIT confirms the durable POST fence. A failed
+    // COMMIT leaves no fence and stays on the existing pre-POST retry path.
+    fencedTarget = fenced;
   };
   try {
     const publication = await publishVerdict(

@@ -9,6 +9,7 @@ import { ComputeSessionManager } from "../src/runtime/compute-session-manager.js
 import {
   type ComputeSshSession,
   openComputeSshSession,
+  probeComputeSshAgentReadiness,
   resolveComputeSshEndpoint,
 } from "../src/runtime/compute-ssh.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
@@ -99,7 +100,6 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       custody: new RemoteWorktreeCustody(database),
       policyDigest: gjcReviewPolicyDigest(),
       readPreset: async () => "controlled-provider",
-      runtimeVersion: "integration-1",
       hasLiveClaim: (jobId, token) => repositories.hasLiveReviewClaim(jobId, token),
       hasCurrentClaim: (jobId, token) => repositories.hasCurrentReviewClaim(jobId, token),
       heartbeat: (jobId, token, evidence) => repositories.heartbeatRemoteReviewJob(jobId, token, evidence),
@@ -311,6 +311,23 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
         45_000,
       );
       expect(transports).toHaveLength(1);
+
+      // Readiness probing uses the same pinned SSH endpoint while the real resident
+      // is running. It must report the exact identity/incarnation and leave the
+      // controller's existing attachment usable for subsequent dispatch.
+      const readiness = await probeComputeSshAgentReadiness(fixture.config, {
+        signal: new AbortController().signal,
+        timeoutMs: 60_000,
+      });
+      expect(readiness).toMatchObject({
+        type: "hello",
+        environmentId: remote.id,
+        agentId: "isolated-ssh-agent",
+        agentIncarnation: "isolated-ssh-incarnation",
+      });
+      expect(transports).toHaveLength(1);
+      expect(transportExits).toHaveLength(0);
+
       for (const number of [1, 2, 3]) {
         repositories.insertOrGetReviewDescriptionSnapshot({
           repositoryId: repository.id,
@@ -369,6 +386,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       expect(dispatched.map((job) => job.environmentId)).toEqual([remote.id, "local"]);
       const remoteJob = dispatched[0]!;
       const localJob = dispatched[1]!;
+      expect(remoteJob.environmentIncarnation).toBe((readiness as { agentIncarnation: string }).agentIncarnation);
       expect(
         await runOneReview(repositories, async () => {
           throw new Error("A full environment cannot dispatch a third job");
@@ -381,6 +399,8 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       ).toEqual({ state: "OPEN" });
       expect(sent.filter((message) => message.type === "direct_prepare")).toHaveLength(1);
       expect(sent.filter((message) => message.type === "direct_start")).toHaveLength(1);
+      expect(transports).toHaveLength(1);
+      expect(transportExits).toHaveLength(0);
 
       // Drop only the actual encrypted attachment. No reservation, drain, or
       // receipt is written by this test: the real manager owns reconciliation.

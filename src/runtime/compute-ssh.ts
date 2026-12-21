@@ -14,9 +14,11 @@ import {
   COMPUTE_ENTRYPOINT_PROBE_COMMAND,
   COMPUTE_LINUX_PROBE_COMMAND,
   COMPUTE_WINDOWS_PROBE_MARKER,
+  type ComputeAgentOperation,
   type ComputeExecution,
   type ComputeLanding,
   type ComputeWslDistribution,
+  computeAgentOperationArguments,
   computeAgentRootArguments,
   decodeWslDistributionNames,
   parseComputeEntrypointProbe,
@@ -56,7 +58,9 @@ export const COMPUTE_SSH_MAX_WRITE_BYTES = 1_048_576;
 export const COMPUTE_SSH_MAX_PENDING_BYTES = 4_194_304;
 export const COMPUTE_SSH_MAX_PENDING_WRITES = 64;
 export const COMPUTE_SSH_MAX_STDERR_BYTES = 65_536;
+export const COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES = 16_384;
 const MAX_SESSION_MS = 86_400_000;
+const MAX_READINESS_TIMEOUT_MS = 300_000;
 
 function positive(value: number, max: number, name: string): number {
   if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new TypeError(`Invalid ${name}`);
@@ -205,8 +209,12 @@ function nativeCommand(script: string, args: readonly string[] = []): string {
   return ["/bin/sh", "-c", shellArgument(script), "parang-compute", ...args.map(shellArgument)].join(" ");
 }
 
-/** No shell-command parameter: this adapter can only attach to the Parang agent. */
-export function buildComputeSshInvocation(config: ComputeSshConfig, knownHostsPath: string): ComputeSshInvocation {
+/** No shell-command parameter: this adapter can only invoke fixed Parang agent operations. */
+export function buildComputeSshInvocation(
+  config: ComputeSshConfig,
+  knownHostsPath: string,
+  operation: ComputeAgentOperation = "attach",
+): ComputeSshInvocation {
   endpoint(config);
   assertComputeLinuxPath(config.entrypoint);
   computeSshKnownHosts(config);
@@ -258,10 +266,11 @@ export function buildComputeSshInvocation(config: ComputeSshConfig, knownHostsPa
     ...(config.cacheRoot === undefined ? {} : { cacheRoot: config.cacheRoot }),
   };
   const rootArgs = computeAgentRootArguments(roots);
+  const operationArgs = computeAgentOperationArguments(operation);
   const remote =
     execution.mode === "wsl"
-      ? buildWslAgentCommand(execution, config.entrypoint, roots)
-      : nativeCommand('exec "$@"', [config.entrypoint, "review-agent", "attach", ...rootArgs]);
+      ? buildWslAgentCommand(execution, config.entrypoint, roots, operation)
+      : nativeCommand('exec "$@"', [config.entrypoint, "review-agent", ...operationArgs, ...rootArgs]);
   args.push("--", config.host, remote);
   return { command: "/usr/bin/ssh", args, env: sshEnvironment() };
 }
@@ -616,6 +625,113 @@ export async function discoverComputeSshEntrypoint(
     return parseComputeEntrypointProbe(result.stdout);
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function readinessFailure(error: unknown, timedOut: boolean, aborted: boolean): unknown {
+  if (error instanceof ComputeSshPrerequisiteError) return error;
+  if (timedOut) return new Error("SSH readiness probe timed out");
+  if (aborted) return new Error("SSH readiness probe aborted");
+  if (error instanceof Error && error.message === "SSH enrollment output exceeded limit")
+    return new Error("Executor readiness probe output exceeded its byte limit");
+  if (error instanceof Error && error.message === "SSH enrollment timed out")
+    return new Error("SSH readiness probe timed out");
+  return error;
+}
+
+function parseComputeSshAgentHello(stdout: string): unknown {
+  const text = stdout.endsWith("\r\n") ? stdout.slice(0, -2) : stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+  if (text.length === 0 || text.includes("\n") || text.includes("\r"))
+    throw new Error("Executor readiness probe did not return exactly one hello JSON line");
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error("Executor readiness probe returned malformed hello JSON");
+  }
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    !("type" in value) ||
+    value.type !== "hello"
+  )
+    throw new Error("Executor readiness probe did not return a hello message");
+  return value;
+}
+
+/** Fixed, pinned readiness probe against the existing resident. Returns only the
+ * single hello JSON line; raw stderr and provider diagnostics never cross this boundary. */
+export async function probeComputeSshAgentReadiness(
+  config: ComputeSshConfig,
+  options: {
+    readonly signal: AbortSignal;
+    readonly timeoutMs: number;
+    readonly runner?: CommandRunner;
+  },
+): Promise<unknown> {
+  const timeoutMs = positive(options.timeoutMs, MAX_READINESS_TIMEOUT_MS, "SSH readiness probe timeout");
+  if (options.signal.aborted) throw new Error("SSH readiness probe aborted");
+  buildComputeSshInvocation(config, "/tmp/parang-readiness-validation", "probe-readiness");
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("SSH readiness probe timed out"));
+  }, timeoutMs);
+  const abort = (): void => controller.abort(options.signal.reason);
+  options.signal.addEventListener("abort", abort, { once: true });
+  let directory: string | undefined;
+  try {
+    directory = await mkdtemp(join(tmpdir(), "parang-readiness-probe-"));
+    await chmod(directory, 0o700);
+    const pin = join(directory, "known_hosts");
+    await writeFile(pin, computeSshKnownHosts(config), { mode: 0o600, flag: "wx" });
+    if (controller.signal.aborted)
+      throw new Error(timedOut ? "SSH readiness probe timed out" : "SSH readiness probe aborted");
+    const invocation = buildComputeSshInvocation(config, pin, "probe-readiness");
+    let result: CommandResult;
+    let removeAbortListener: (() => void) | undefined;
+    try {
+      const aborted = new Promise<never>((_, reject) => {
+        const onAbort = (): void => reject(new Error("SSH readiness probe aborted"));
+        if (controller.signal.aborted) onAbort();
+        else {
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+          removeAbortListener = () => controller.signal.removeEventListener("abort", onAbort);
+        }
+      });
+      const run = runComputeSshEnrollment(options.runner ?? runEnrollment, {
+        command: invocation.command,
+        args: invocation.args,
+        env: invocation.env,
+        timeoutMs,
+        maxStdoutBytes: COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES,
+        maxStderrBytes: COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES,
+        signal: controller.signal,
+      });
+      void run.catch(() => undefined);
+      result = await Promise.race([run, aborted]);
+    } catch (error) {
+      throw readinessFailure(error, timedOut, options.signal.aborted);
+    } finally {
+      removeAbortListener?.();
+    }
+    if (timedOut) throw new Error("SSH readiness probe timed out");
+    if (options.signal.aborted) throw new Error("SSH readiness probe aborted");
+    if (isPinnedHostKeyFailure(result)) throw new ComputeSshHostKeyError();
+    if (result.exitCode === 255) throw new Error("Pinned SSH transport failed during readiness probe");
+    if (result.exitCode !== 0) throw new Error("Executor readiness probe failed");
+    if (
+      Buffer.byteLength(result.stdout) > COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES ||
+      Buffer.byteLength(result.stderr) > COMPUTE_SSH_MAX_READINESS_OUTPUT_BYTES
+    )
+      throw new Error("Executor readiness probe output exceeded its byte limit");
+    return parseComputeSshAgentHello(result.stdout);
+  } finally {
+    clearTimeout(timer);
+    options.signal.removeEventListener("abort", abort);
+    if (directory !== undefined) await rm(directory, { recursive: true, force: true });
   }
 }
 

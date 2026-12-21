@@ -422,7 +422,14 @@ export function readPrePostDispositions(
           WHERE other.repository_id = actions.repository_id
             AND other.pull_request_number = actions.pull_request_number
             AND other.id <> actions.owner_job_id
-            AND other.state IN ('QUEUED','RUNNING')
+            AND (other.state = 'QUEUED' OR (
+              other.state = 'RUNNING'
+              AND other.claim_token IS NOT NULL
+              AND other.lease_expires_at > ?
+              AND EXISTS (SELECT 1 FROM review_runs other_run
+                WHERE other_run.id = other.claim_token
+                  AND other_run.job_id = other.id
+                  AND other_run.state = 'RUNNING')))
             AND length(other.head_sha) IN (40,64)
             AND other.head_sha NOT GLOB '*[^0-9a-fA-F]*'
             AND lower(other.head_sha) = lower(actions.head_sha)) AS live_same_head,
@@ -430,7 +437,14 @@ export function readPrePostDispositions(
           WHERE other.repository_id = actions.repository_id
             AND other.pull_request_number = actions.pull_request_number
             AND other.id <> actions.owner_job_id
-            AND other.state IN ('QUEUED','RUNNING')
+            AND (other.state = 'QUEUED' OR (
+              other.state = 'RUNNING'
+              AND other.claim_token IS NOT NULL
+              AND other.lease_expires_at > ?
+              AND EXISTS (SELECT 1 FROM review_runs other_run
+                WHERE other_run.id = other.claim_token
+                  AND other_run.job_id = other.id
+                  AND other_run.state = 'RUNNING')))
             AND length(other.head_sha) IN (40,64)
             AND other.head_sha NOT GLOB '*[^0-9a-fA-F]*'
             AND lower(other.head_sha) <> lower(actions.head_sha)) AS live_other_head
@@ -445,7 +459,7 @@ export function readPrePostDispositions(
         AND active_request.cleared_at IS NULL
       WHERE actions.id IN (${placeholders})
     `)
-    .all(at, ...actionIds);
+    .all(at, at, at, ...actionIds);
   const dispositions = new Map<string, PublicationPrePostDisposition>();
   for (const row of rows) {
     const disposition = classifyPrePostPair(row);

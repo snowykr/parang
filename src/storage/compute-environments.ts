@@ -816,6 +816,31 @@ export class ComputeEnvironmentStore {
       ) ?? false
     );
   }
+  /** Raw persisted observation used to recover a coordinator-owned fault quarantine across restart. */
+  readQuarantineState(id: string): {
+    readonly configurationRevision: number;
+    readonly agentId: string | null;
+    readonly agentIncarnation: string;
+    readonly status: ComputeEnvironmentObservation["status"];
+    readonly diagnostic: string | null;
+  } | null {
+    return (
+      this.database.sqlite
+        .query<
+          {
+            configurationRevision: number;
+            agentId: string | null;
+            agentIncarnation: string;
+            status: ComputeEnvironmentObservation["status"];
+            diagnostic: string | null;
+          },
+          [string]
+        >(`SELECT configuration_revision AS configurationRevision,agent_id AS agentId,
+        agent_incarnation AS agentIncarnation,status,diagnostic
+        FROM compute_environment_observations WHERE environment_id=?`)
+        .get(id) ?? null
+    );
+  }
   /** A scheduling edit can carry the block between listing and session creation.
    * Read the current revision and its exact transport in one snapshot. */
   readAdmissionBlock(id: string, configuration: ComputeEnvironmentConfiguration) {
@@ -982,7 +1007,10 @@ export class ComputeEnvironmentStore {
     const result = this.database.sqlite
       .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_id,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,effective_execution_mode,effective_wsl_distribution,peer_target)
       SELECT id,?,?,?,?,?,?,?,?,?,?,?,?,? FROM compute_environments WHERE id=? AND revision=? AND removed_at IS NULL
-      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution,peer_contact_at=CASE WHEN excluded.peer_target IS NULL OR excluded.peer_target IS compute_environment_observations.peer_target THEN compute_environment_observations.peer_contact_at ELSE NULL END,peer_target=coalesce(excluded.peer_target,compute_environment_observations.peer_target)
+      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,
+      agent_id=CASE WHEN excluded.agent_incarnation='unverified' AND compute_environment_observations.agent_incarnation<>'unverified' THEN compute_environment_observations.agent_id ELSE excluded.agent_id END,
+      agent_incarnation=CASE WHEN excluded.agent_incarnation='unverified' AND compute_environment_observations.agent_incarnation<>'unverified' THEN compute_environment_observations.agent_incarnation ELSE excluded.agent_incarnation END,
+      status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution,peer_contact_at=CASE WHEN excluded.peer_target IS NULL OR excluded.peer_target IS compute_environment_observations.peer_target THEN compute_environment_observations.peer_contact_at ELSE NULL END,peer_target=coalesce(excluded.peer_target,compute_environment_observations.peer_target)
       ,coordinator_block=0
       WHERE julianday(excluded.heartbeat_at)>=julianday(compute_environment_observations.heartbeat_at)`)
       .run(
