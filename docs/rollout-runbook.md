@@ -1815,12 +1815,15 @@ SSH resident, so switch the residents by hand together with the controller:
    state and lanes), set every environment to **0** lanes with
    `parang env update <id> <revision> --lanes 0` (Local alone is insufficient),
    and wait on 0.5.8 until no review is running, reserved or unresolved. Do not
-   use `--now` to bypass remote drain or force-stop running reviews. A
-   completed result on a live claim is retained until an accepted or negative
-   receipt exists; an authorization lease loss keeps its slot occupied until an
-   authenticated drained ACK or reconciliation snapshot supplies the exact typed
-   drain receipt, never a receipt-less ACK or snapshot. A stalled ACK leaves the
-   durable receipt replayable.
+   use `--now` to bypass remote drain or force-stop running reviews. 0.5.8 does
+   not enforce the 0.5.9 exact typed drain receipt rule: for an incarnation that
+   recorded a start, a receipt-less ACK or reconciliation snapshot can be
+   recorded as `authenticated_drain`, so an empty slot does not prove an exact
+   typed drain receipt. If termination evidence is unclear (for example a
+   stalled ACK, a completed result awaiting acknowledgement, or a lost
+   authorization lease), do not switch; confirm actual termination in the
+   resident journal (for example a `supervisor_drained` drain receipt), not just
+   the emptied slot, before switching.
 3. Install 0.5.9 on each SSH worker next to 0.5.8 (for example
    `bun run install:local --prefix <new prefix>` from a checkout of the `v0.5.9`
    tag). Move away the file the SSH connection runs (its `entrypoint`, or in
@@ -1839,12 +1842,13 @@ SSH resident, so switch the residents by hand together with the controller:
    `"sdkVersion":"0.23.0"`. This proves the installed CLI; it proves a resident
    only while a `review-agent serve` process of that account is running (see
    [Checking a resident after an upgrade](#checking-a-resident-after-an-upgrade)).
-   `parang review-agent probe --readiness` exists only in 0.5.9, must immediately
-   follow `probe`, and requires an already running 0.5.9 resident. Without one it
-   fails and prints no hello; it never starts `serve` or prints a synthetic
-   hello. Ordinary `parang review-agent probe` remains the installed-CLI,
-   compatibility and GitHub-login check and does not run the readiness check.
-   It is used only for the second verification in step 6, never to start a
+   Do not use `--readiness` for this first verification: `parang review-agent
+   probe --readiness` exists only in 0.5.9, must immediately follow `probe`, and
+   requires an already running 0.5.9 resident. Without one it fails and prints
+   no hello; it never starts `serve` or prints a synthetic hello. Ordinary
+   `parang review-agent probe` remains the installed-CLI, compatibility and
+   GitHub-login check and does not run the readiness check. The readiness check
+   is used only for the second verification in step 6, never to start a
    resident.
 5. Update the controller and continue only when it runs 0.5.9.
    - User units: `parang update --to v0.5.9 --yes` (not `--now`) only schedules
@@ -1894,9 +1898,12 @@ SSH resident, so switch the residents by hand together with the controller:
 
 Rollback keeps the controller, worker and every resident on one build and SDK:
 
-1. Set every environment to **0** lanes and drain as in step 2. On user units,
-   check `parang update --status` first; cancel an update that has not ended, or
-   wait for its end.
+1. Set every environment to **0** lanes and drain on the build that is running
+   until no review is running, reserved or unresolved; do not use `--now` to
+   bypass remote drain or force-stop running reviews. If termination evidence is
+   unclear, confirm actual termination in the resident journal before
+   continuing. On user units, check `parang update --status` first; cancel an
+   update that has not ended, or wait for its end.
 2. On each SSH worker, move the entrypoint away, end the 0.5.9 resident, move
    its current roots away and restore the 0.5.8 copies and the old entrypoint.
    Do not run 0.5.8 against roots that 0.5.9 used; restore kept runtime-root and
@@ -1913,8 +1920,10 @@ Rollback keeps the controller, worker and every resident on one build and SDK:
    offline recovery plan with both roles stopped. Never delete migration rows,
    extension decisions, grants or receipts to force an older build.
 4. Probe each SSH worker (step 4, expecting 0.5.8 and SDK 0.23.0, using 0.5.8's
-   ordinary `review-agent probe` without `--readiness`), check Local readiness
-   and SSH tests as in step 6, then restore the recorded lanes.
+   ordinary `review-agent probe` without `--readiness`), then check Local
+   readiness and SSH tests as in step 6 of the
+   [0.5.7 to 0.5.8 upgrade](#upgrading-from-057-to-058), and restore the recorded
+   lanes.
 
 Reopen or refresh dashboard tabs after the upgrade.
 
@@ -1953,7 +1962,7 @@ Correlate the run ID with the reservation's claim token and the resident journal
 - A descriptor records what was offered. A supervisor heartbeat can come from Git source preparation. Neither records a review start.
 - `not_started` proves no supervised child launched; `supervisor_drained` proves physical termination. Neither receipt by itself says whether the resident recorded a result or whether logical start admission occurred. Reconciliation checks the resident's terminal record and result digest separately. An absent row (`unknown`) is not a no-result receipt.
 - An `environment_fault` blocks new placement on that worker session and does not cancel healthy siblings. The quarantine survives ordinary reconnects and a coordinator restart on the same environment revision and agent; journal reconciliation or an ACK and a compatible hello never clear it by themselves; a later healthy attachment only arms a separate readiness revalidation, which clears the quarantine only after the pinned `parang review-agent probe --readiness` check succeeds against the same resident (same `agentId` and incarnation, with the full preparation and sandbox/provider probe). Automatic revalidation retries with bounded exponential backoff (1 second doubling to a 60-second cap), and a failed check keeps the session blocked with `Executor capability revalidation failed`. An explicit operator probe preempts that backoff but also keeps the quarantine until readiness succeeds, and a failed explicit probe schedules no automatic retry. The probe never stops, restarts or replaces the resident, and readiness requires the new build; a persistent readiness failure needs manual recovery. Admission requires a compatible agent, successful journal reconciliation and no unresolved quarantine. A quarantine already cleared by a successful readiness verification is not recreated from the old negative receipt on restart.
-- An `authorization_expired` negative result is deferred as `review_analysis_failed`, not as an `environment_fault`; it does not quarantine the session. Its slot stays occupied until an authenticated drained ACK or reconciliation snapshot supplies the exact typed drain receipt; a receipt-less ACK or snapshot does not release it.
+- In 0.5.9, an `authorization_expired` negative result is deferred as `review_analysis_failed`, not as an `environment_fault`; it does not quarantine the session. Its slot stays occupied until an authenticated drained ACK or reconciliation snapshot supplies the exact typed drain receipt; a receipt-less ACK or snapshot does not release it.
 - A stalled agent frame write is detected after a bounded write timeout of up to 30 seconds (capped below the maximum authorization lease), not by the remaining lease, and detaches only that exact attachment as `attachment_write_timeout`, even while a poll is waiting on the write; healthy receives do not prevent it, and it does not quarantine the environment. The timeout is not shortened to the remaining lease: when 1 second remains, the resident authorization lease can expire first (`authorization_expired`), so detach before lease expiry is not guaranteed.
 - `Review result rejected: commit binding (baseSha)` or `(headSha)` means the analysis returned but failed validation against that attempt's commits. `resultRejection` in the controller's attempt detail and log records the rule and, for commit binding, the field. `invalid_result` identifies other validation failures. Neither diagnosis permits publishing the result or rewriting its commits. A generic `Remote analysis process failed` without this metadata does not establish a specific cause, especially on older attempts. A later successful retry does not change that evidence.
 - A matching accepted or negative result has its own receipt. The acknowledgement wait is bounded by the review abort/deadline; a stalled ACK leaves the durable receipt replayable. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
