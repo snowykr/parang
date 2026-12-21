@@ -1879,13 +1879,18 @@ SSH resident, so switch the residents by hand together with the controller:
    manually (fix the reported Git, disk, namespace/provider or build condition,
    or drain and stop the resident as in step 3 to switch it); the probe never
    restarts or replaces it. A disabled environment goes offline again after the
-   test; preserve its disabled state and do not restore lanes. Do not restore
-   lanes while an environment is blocked or quarantined: an `environment_fault`
-   quarantine clears only after the pinned readiness check succeeds against the
-   same resident (`agentId` and incarnation), and a failed explicit probe
-   schedules no automatic retry. Restore the recorded enabled state and lanes
-   with fresh revisions and follow one review on Local and on each enabled SSH
-   worker to its published result.
+   test; preserve its disabled state. After both `env test` and `probe
+   --readiness` succeed, restore a disabled SSH environment's recorded lane
+   limit with the latest revision from `env show` (`parang env update <id>
+   <latest revision> --lanes <recorded>`, without `--enabled`): this restores
+   the stored limit for a later re-enable without resuming work placement, as
+   the environment stays disabled. Do not restore lanes while an environment is
+   blocked or quarantined: an `environment_fault` quarantine clears only after
+   the pinned readiness check succeeds against the same resident (`agentId` and
+   incarnation), and a failed explicit probe schedules no automatic retry.
+   Restore the recorded enabled state and lanes of enabled environments with
+   fresh revisions and follow one review on Local and on each enabled SSH worker
+   to its published result.
 
 Rollback keeps the controller, worker and every resident on one build and SDK:
 
