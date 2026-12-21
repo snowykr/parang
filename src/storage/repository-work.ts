@@ -147,7 +147,11 @@ export type NegativeComputeOutcome =
       readonly resultRejection?: ReviewResultRejection;
     }
   | {
-      readonly kind: "pr_checkout_rejected" | "environment_fault" | "controller_rejected_analysis";
+      readonly kind:
+        | "pr_checkout_rejected"
+        | "environment_fault"
+        | "controller_rejected_analysis"
+        | "authorization_expired";
       readonly reason: string;
     };
 
@@ -337,6 +341,7 @@ function canonicalNegativeComputeOutcome(outcome: NegativeComputeOutcome): strin
       pr_checkout_rejected: "Remote pull request checkout was rejected",
       analysis_process_failed: "Remote analysis process failed",
       controller_rejected_analysis: "Controller rejected remote analysis against immutable evidence",
+      authorization_expired: "Remote execution authorization expired",
       environment_fault: "Remote executor reported an environment fault",
     };
     if (!Object.hasOwn(reasons, outcome.kind) || outcome.reason !== reasons[outcome.kind]) return null;
@@ -987,6 +992,18 @@ const manualReviewWithInactiveCard = (jobs: string): string =>
     AND (${jobs}.state = 'FAILED' OR (${jobs}.state = 'CANCELLED'
       AND COALESCE(${jobs}.completion_code, '') NOT IN (${CANCELLATIONS_WITHOUT_INACTIVE_CARD.join(", ")})))
     AND ${jobs}.rowid = ${newestAttemptRowid(`${jobs}.repository_id`, `${jobs}.pull_request_number`)})`;
+/**
+ * A non-manual review cancelled because GitHub reported its pull request closed
+ * or merged. Its immediate snapshot write is best effort, so it remains a
+ * terminal discovery seed until a verified observation made after it finished
+ * is recorded; any such observation ends the seed so a still-open pull request
+ * cannot be re-read forever. Snapshot rows alone carry no verified GET-start
+ * provenance and never retire this seed.
+ */
+const nonManualPullRequestClosedJob = (jobs: string): string =>
+  `(${jobs}.state = 'CANCELLED'
+    AND COALESCE(${jobs}.request_authority, 'assignment') <> 'manual'
+    AND (${jobs}.completion_code IS 'pull_request_closed' OR ${jobs}.error IS 'pull_request_closed'))`;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
 /**
@@ -1939,8 +1956,9 @@ function ciDisplayEvidenceCurrent(
 /**
  * Queued jobs that would be claim candidates but for the remote source-preparation bound on
  * every eligible environment. Read-only: it shares the claim's candidate predicates and compute
- * projections, and never claims, reserves or releases anything. A fixed number of reads,
- * whatever the number of subjects; any other or unknown obstacle names no reason.
+ * projections, and never claims, reserves or releases anything. Non-candidates are discarded
+ * before any environment projection; a fixed number of reads, whatever the number of subjects;
+ * any other or unknown obstacle names no reason.
  */
 export function queuedSourcePreparationWaits(
   database: ParangDatabase,
@@ -1948,25 +1966,7 @@ export function queuedSourcePreparationWaits(
   at: string = now(),
 ): ReadonlySet<string> {
   if (subjects.length === 0) return new Set();
-  const environments = new ComputeEnvironmentStore(database);
-  if (environments.admissionHold().held) return new Set();
-  // Claim first frees undispatched reservations. Until then the capacity
-  // snapshot may understate available lanes; don't assert an exclusive cause.
-  if (
-    database.sqlite
-      .query(`SELECT 1 FROM compute_environment_reservations ${RECLAIMABLE_UNDISPATCHED_SQL} LIMIT 1`)
-      .get(at)
-  )
-    return new Set();
-  const eligible = environments.listEligible(at);
-  // Nothing has a free lane: the wait is for capacity, not for preparation.
-  if (eligible.length === 0) return new Set();
-  const preparations = environments.remotePreparations();
-  const blocked = subjects.filter((subject) =>
-    eligible.every((environment) => !preparations.hasRoom(environment.id, subject.repositoryId)),
-  );
-  if (blocked.length === 0) return new Set();
-  return new Set(
+  const claimCandidates = new Set(
     database.sqlite
       .query<{ id: string }, [string, string]>(
         `SELECT review_jobs.id FROM review_jobs
@@ -1986,16 +1986,37 @@ export function queuedSourcePreparationWaits(
           AND ${CLAIM_QUEUE_HOLDS_SQL}
           AND ${CLAIM_AUTHORITY_SQL}`,
       )
-      .all(JSON.stringify(blocked.map((subject) => subject.id)), at)
+      .all(JSON.stringify(subjects.map((subject) => subject.id)), at)
       .map((row) => row.id),
   );
+  if (claimCandidates.size === 0) return new Set();
+  const environments = new ComputeEnvironmentStore(database);
+  if (environments.admissionHold().held) return new Set();
+  // Claim first frees undispatched reservations. Until then the capacity
+  // snapshot may understate available lanes; don't assert an exclusive cause.
+  if (
+    database.sqlite
+      .query(`SELECT 1 FROM compute_environment_reservations ${RECLAIMABLE_UNDISPATCHED_SQL} LIMIT 1`)
+      .get(at)
+  )
+    return new Set();
+  const eligible = environments.listEligible(at);
+  // Nothing has a free lane: the wait is for capacity, not for preparation.
+  if (eligible.length === 0) return new Set();
+  const preparations = environments.remotePreparations();
+  const blocked = subjects.filter(
+    (subject) =>
+      claimCandidates.has(subject.id) &&
+      eligible.every((environment) => !preparations.hasRoom(environment.id, subject.repositoryId)),
+  );
+  return new Set(blocked.map((subject) => subject.id));
 }
 
 /**
- * The Overview card's wait reason for each queued job, for CLI rows. A current conflict on
- * the confirmed head is the card's own state and names no wait reason; otherwise settled
- * failed required CI on the confirmed current head comes first, then the source-preparation
- * bound. Three queries plus one compute projection for any number of jobs; never writes.
+ * The source-preparation wait reason for each queued job, for CLI rows. A current conflict on
+ * the confirmed head is the card's own state and names no wait reason; failed required CI is
+ * carried by its badge and gate, not as extra text. Two queries plus one compute projection
+ * for any number of jobs; never writes.
  */
 export function readQueuedJobWaitReasons(
   database: ParangDatabase,
@@ -2131,88 +2152,7 @@ export function readQueuedJobWaitReasons(
   );
   const unconflicted = subjects.filter((subject) => !conflicting.has(subject.id));
   if (unconflicted.length === 0) return reasons;
-  const failed = database.sqlite
-    .query<
-      {
-        id: string;
-        repository_id: string;
-        pull_request_number: number;
-        head_sha: string;
-        current_review_config_id: string | null;
-        current_policy_digest: string | null;
-        ci_head_sha: string;
-        status: CiStatus;
-        running: number;
-        ci_approval_waiting: number;
-        ci_evaluator_version: number | null;
-        rollup_state: CiRollupState;
-        ci_policy_result: CiPolicyResult | null;
-        ci_activity: CiActivity | null;
-        review_config_id: string | null;
-        policy_digest: string | null;
-        display_ci_observed_at: string | null;
-        display_ci_lifetime_ms: number | null;
-        confirmed_head_sha: string;
-        confirmed_at: string;
-        confirmation_id: string;
-        fence_nonce: string;
-      },
-      [string, string]
-    >(
-      `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
-        repositories.review_config_id AS current_review_config_id,
-        repositories.policy_digest AS current_policy_digest,
-        ci.head_sha AS ci_head_sha, ci.status, ci.running, ci.ci_approval_waiting,
-        ci.ci_evaluator_version, ci.rollup_state, ci.ci_policy_result, ci.ci_activity,
-        ci.review_config_id, ci.policy_digest, ci.display_ci_observed_at, ci.display_ci_lifetime_ms,
-        heads.head_sha AS confirmed_head_sha, heads.confirmed_at, heads.confirmation_id, heads.fence_nonce
-      FROM review_jobs AS jobs
-      JOIN repositories ON repositories.id = jobs.repository_id
-      JOIN ci_snapshots AS ci ON ci.rowid = (SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
-        WHERE latest.repository_id = jobs.repository_id AND latest.pull_request_number = jobs.pull_request_number)
-      JOIN dashboard_current_heads AS heads ON heads.repository_id = jobs.repository_id
-        AND heads.pull_request_number = jobs.pull_request_number AND heads.head_sha IS NOT NULL
-        AND heads.confirmed_at IS NOT NULL AND heads.fence_nonce IS NOT NULL
-        AND heads.committed_generation = heads.generation
-      WHERE jobs.id IN (SELECT value FROM json_each(?))
-        AND jobs.state = 'QUEUED' AND jobs.request_authority <> 'manual'
-        -- Mirror the card: a retry deferral keeps its own gate, and publication-owned
-        -- work keeps its publication authority, so neither is a CI wait reason.
-        AND repositories.managed = 1 AND (jobs.retry_not_before IS NULL OR jobs.retry_not_before <= ?)
-        AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned
-          WHERE owned.owner_job_id = jobs.id AND owned.owner_job_epoch IS jobs.evidence_epoch)
-        AND repositories.require_passed_ci = 1 AND ci.status = 'FAILED'
-        AND (ci.running = 0 OR (ci.ci_evaluator_version = 1 AND ci.rollup_state IN ('FAILURE','ERROR')))`,
-    )
-    .all(JSON.stringify(unconflicted.map((subject) => subject.id)), new Date(at).toISOString());
-  for (const row of failed) {
-    if (
-      !sameHead(row.confirmed_head_sha, row.head_sha) ||
-      !sameHead(row.ci_head_sha, row.head_sha) ||
-      !displayEvidenceFresh(row.confirmed_at, at, row.display_ci_lifetime_ms ?? undefined) ||
-      !ciDisplayEvidenceCurrent(row, at) ||
-      readDashboardHeadFence(database, row.repository_id, row.pull_request_number, row.confirmation_id) !==
-        row.fence_nonce
-    )
-      continue;
-    const hold = queuedCiHold({
-      status: row.status,
-      running: row.running === 1,
-      requirePassedCi: true,
-      policyCurrent:
-        row.current_review_config_id !== null &&
-        row.review_config_id === row.current_review_config_id &&
-        row.policy_digest === row.current_policy_digest,
-      ciApprovalWaiting: row.ci_approval_waiting === 1,
-      ...ciProofFromColumns(row),
-    });
-    if (hold === "FAILED") reasons.set(row.id, QUEUED_WAIT_REASONS.CI_FAILED);
-  }
-  for (const id of queuedSourcePreparationWaits(
-    database,
-    unconflicted.filter((subject) => !reasons.has(subject.id)),
-    new Date(at).toISOString(),
-  ))
+  for (const id of queuedSourcePreparationWaits(database, unconflicted, new Date(at).toISOString()))
     reasons.set(id, QUEUED_WAIT_REASONS.SOURCE_PREPARATION);
   return reasons;
 }
@@ -3429,8 +3369,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       const suppliedNowMs = input.now;
       const elapsedSinceEntryMs = (): number =>
         typeof suppliedNowMs === "number" ? Math.max(0, Math.floor(performance.now() - enteredAtMonotonicMs)) : 0;
-      const nowMs =
+      const freshDecisionNowMs = (): number =>
         typeof suppliedNowMs === "number" ? suppliedNowMs + elapsedSinceEntryMs() : (suppliedNowMs ?? Date.now());
+      const nowMs = freshDecisionNowMs();
       const valid =
         reviewExtensionIdentity(input.jobId) &&
         reviewExtensionIdentity(input.claimToken) &&
@@ -3552,7 +3493,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           return null;
         }
       }
-      const decisionNowMs = typeof suppliedNowMs === "number" ? suppliedNowMs + elapsedSinceEntryMs() : nowMs;
+      const decisionNowMs = freshDecisionNowMs();
       if (decisionNowMs < clock.deadline_ms) return null;
       if (decisionNowMs >= clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
         this.recordReviewExtensionDecisionRejection(
@@ -3568,9 +3509,31 @@ export class RepositoryWork extends RepositoryLifecycle {
         );
         return null;
       }
+      const classifyStartedAtMonotonicMs = performance.now();
       const live = this.classifyReviewExtensionLiveIdentity(input, decisionNowMs);
+      // The recorded decision time includes monotonic time spent in live identity
+      // revalidation, while the pre-transaction lock wait stays cutoff-only.
+      const liveDecisionNowMs =
+        typeof suppliedNowMs === "number"
+          ? suppliedNowMs + Math.max(0, Math.floor(performance.now() - classifyStartedAtMonotonicMs))
+          : (suppliedNowMs ?? Date.now());
+      const cutoffDecisionNowMs = freshDecisionNowMs();
+      if (cutoffDecisionNowMs >= clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
+        this.recordReviewExtensionDecisionRejection(
+          input.claimToken,
+          input.jobId,
+          "expired_decision_window",
+          cutoffDecisionNowMs,
+          {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          },
+        );
+        return null;
+      }
       if (!live.ok) {
-        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, live.reason, nowMs, {
+        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, live.reason, liveDecisionNowMs, {
           descriptorDigest: input.descriptorDigest,
           agentIncarnation: input.agentIncarnation,
           nonce: input.nonce,
@@ -3578,11 +3541,17 @@ export class RepositoryWork extends RepositoryLifecycle {
         return null;
       }
       if (live.environmentId !== clock.environment_id) {
-        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "identity_conflict", nowMs, {
-          descriptorDigest: input.descriptorDigest,
-          agentIncarnation: input.agentIncarnation,
-          nonce: input.nonce,
-        });
+        this.recordReviewExtensionDecisionRejection(
+          input.claimToken,
+          input.jobId,
+          "identity_conflict",
+          liveDecisionNowMs,
+          {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          },
+        );
         return null;
       }
       if (
@@ -3590,11 +3559,32 @@ export class RepositoryWork extends RepositoryLifecycle {
           .query("SELECT 1 FROM review_execution_extension_decisions_v1 WHERE grant_id = ? AND outcome = 'granted'")
           .get(input.grantId)
       ) {
-        this.recordReviewExtensionDecisionRejection(input.claimToken, input.jobId, "identity_conflict", nowMs, {
-          descriptorDigest: input.descriptorDigest,
-          agentIncarnation: input.agentIncarnation,
-          nonce: input.nonce,
-        });
+        this.recordReviewExtensionDecisionRejection(
+          input.claimToken,
+          input.jobId,
+          "identity_conflict",
+          liveDecisionNowMs,
+          {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          },
+        );
+        return null;
+      }
+      const finalDecisionNowMs = freshDecisionNowMs();
+      if (finalDecisionNowMs >= clock.deadline_ms + REVIEW_EXECUTION_DECISION_WINDOW_MS) {
+        this.recordReviewExtensionDecisionRejection(
+          input.claimToken,
+          input.jobId,
+          "expired_decision_window",
+          finalDecisionNowMs,
+          {
+            descriptorDigest: input.descriptorDigest,
+            agentIncarnation: input.agentIncarnation,
+            nonce: input.nonce,
+          },
+        );
         return null;
       }
       const extensionDeadlineMs = clock.deadline_ms + input.extensionMs;
@@ -3618,7 +3608,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.producerSeq,
           input.milestoneSeq,
           input.extensionMs,
-          input.now ?? decisionNowMs,
+          liveDecisionNowMs,
           clock.deadline_ms,
           extensionDeadlineMs,
         ).changes;
@@ -7991,7 +7981,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
       : new Set<string>();
     // Confirmed, fresh current-head CI evidence moves a held review to Inactive. Approval
-    // keeps only its badge; a settled required failure is the CI FAILED gate and its reason.
+    // keeps only its badge; a settled required failure is the CI FAILED gate and badge.
     const ciHeldCard = (card: DashboardCard): DashboardCard => {
       const key = keyOf(card.repositoryId, card.pullRequestNumber);
       const confirmedHead = confirmedHeadFor(card.repositoryId, card.pullRequestNumber);
@@ -8049,10 +8039,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       return {
         ...current,
         lane: "Inactive" as const,
-        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: QUEUED_WAIT_REASONS.CI_FAILED },
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: "CI failed." },
         tag: "CI FAILED",
-        copy: QUEUED_WAIT_REASONS.CI_FAILED,
-        waitReason: QUEUED_WAIT_REASONS.CI_FAILED,
+        copy: "CI failed.",
       };
     };
     return [...cards.values()]
@@ -9815,9 +9804,19 @@ export class RepositoryWork extends RepositoryLifecycle {
         current !== undefined &&
         (current.status === "RESOLVED" || current.status === "MERGED") &&
         current.head_sha.toLowerCase() === snapshot.headSha.toLowerCase()
-      )
+      ) {
+        if (snapshot.staleReason?.toLowerCase() === "not_resolved" && snapshot.observedAt !== undefined) {
+          // Preserve the prior verdict row, but keep the observation that the
+          // pull request was still open so terminal recovery can stop re-reading it.
+          // Only the exact head's non-manual closure candidates are ended, and the
+          // key names the job's ended attempt because Retry reuses the job id.
+          // The verified GET time, not the snapshot write time, bounds the attempt.
+          this.insertCompletedReviewObservationAudit(snapshot, snapshot.observedAt, "review.completed_not_resolved");
+        }
         return current.id;
+      }
     }
+    const verifiedObservedAt = snapshot.observedAt;
     const id = randomUUID();
     this.database.sqlite
       .query(
@@ -9832,7 +9831,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         snapshot.reviewState ?? null,
         snapshot.staleReason ?? null,
         snapshot.submittedAt ?? null,
-        snapshot.observedAt ?? now(),
+        verifiedObservedAt ?? now(),
         snapshot.verifiedCommentReview === true ? 1 : 0,
         snapshot.requestEpoch ?? null,
         snapshot.publisherUserId ?? null,
@@ -9853,6 +9852,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       beforeLatest?.observation === inserted.observation
     )
       this.database.sqlite.query("DELETE FROM completed_review_snapshots WHERE rowid = ?").run(latest.row_id);
+    if (verifiedObservedAt !== undefined) {
+      // A verified GET observation carries the time its pull request state
+      // read began. A webhook or local write has no such evidence and keeps
+      // the non-manual pull_request_closed seed until discovery observes it.
+      this.insertCompletedReviewObservationAudit(snapshot, verifiedObservedAt, "review.completed_state_observed");
+    }
     if (
       snapshot.status === "RESOLVED" &&
       (snapshot.reviewState === "APPROVED" ||
@@ -9937,6 +9942,45 @@ export class RepositoryWork extends RepositoryLifecycle {
       });
     }
     return id;
+  }
+
+  private insertCompletedReviewObservationAudit(
+    snapshot: CompletedReviewObservation | CompletedReviewSnapshot,
+    observedAt: string,
+    eventType: "review.completed_not_resolved" | "review.completed_state_observed",
+  ): void {
+    const headSha = snapshot.headSha.toLowerCase();
+    const staleReason = snapshot.staleReason?.toLowerCase();
+    const terminalObservation =
+      snapshot.status === "MERGED" ||
+      (snapshot.status === "STALE" &&
+        (staleReason === "closed" || staleReason === "merged" || staleReason === "merged_with_fix"));
+    const detail = canonicalizeJson({ headSha, pullRequestNumber: snapshot.pullRequestNumber, observedAt });
+    const subject = `${snapshot.pullRequestNumber}:${headSha}`;
+    const candidates = this.database.sqlite
+      .query<{ id: string; ended_at: string }, [string, number, number, string, string]>(
+        `SELECT jobs.id, COALESCE(jobs.finished_at, jobs.requested_at) AS ended_at
+         FROM review_jobs AS jobs
+         WHERE jobs.repository_id = ? AND jobs.pull_request_number = ?
+           AND (? = 1 OR lower(jobs.head_sha) = ?)
+           AND ${nonManualPullRequestClosedJob("jobs")}
+           AND julianday(?) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))`,
+      )
+      .all(snapshot.repositoryId, snapshot.pullRequestNumber, terminalObservation ? 1 : 0, headSha, observedAt);
+    for (const candidate of candidates) {
+      this.database.sqlite
+        .query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+        .run(
+          randomUUID(),
+          snapshot.repositoryId,
+          eventType,
+          subject,
+          detail,
+          observedAt,
+          `${eventType}:${candidate.id}:${candidate.ended_at}`,
+        );
+    }
   }
 
   hasEffectiveFormalReview(
@@ -10295,12 +10339,17 @@ export class RepositoryWork extends RepositoryLifecycle {
        FROM review_jobs AS jobs
        WHERE jobs.repository_id = ?
          AND (jobs.state = 'COMPLETED' OR jobs.state = 'FAILED' OR (jobs.state = 'CANCELLED' AND jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat'))
+           OR ${nonManualPullRequestClosedJob("jobs")}
            OR ${manualReviewWithInactiveCard("jobs")} OR ${publicCheckoutPolicyBlockedJobSql("jobs")})
          AND NOT EXISTS (
            SELECT 1 FROM completed_review_snapshots AS terminal
            WHERE terminal.repository_id = jobs.repository_id
              AND terminal.pull_request_number = jobs.pull_request_number
-             AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed')))
+             AND NOT ${nonManualPullRequestClosedJob("jobs")}
+             AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix'))
+               OR (terminal.status = 'STALE' AND terminal.stale_reason = 'dismissed'
+                 AND (NOT ${nonManualPullRequestClosedJob("jobs")}
+                   OR julianday(terminal.observed_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at)))))
              AND julianday(terminal.observed_at) >= julianday(jobs.requested_at)
              -- A dismissed review does not end the PR: manual inactive work and checkout blocks keep their cards.
              AND NOT (terminal.stale_reason IS 'dismissed' AND (${manualReviewWithInactiveCard("jobs")} OR ${publicCheckoutPolicyBlockedJobSql("jobs")}))
@@ -10309,6 +10358,16 @@ export class RepositoryWork extends RepositoryLifecycle {
                WHERE newer.repository_id = terminal.repository_id
                  AND newer.pull_request_number = terminal.pull_request_number
                  AND newer.rowid > terminal.rowid
+             )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM audit_log AS observed
+           WHERE observed.repository_id = jobs.repository_id
+             AND ${nonManualPullRequestClosedJob("jobs")}
+             AND julianday(observed.created_at) >= julianday(COALESCE(jobs.finished_at, jobs.requested_at))
+             AND (
+               observed.reconciliation_key = 'review.completed_not_resolved:' || jobs.id || ':' || COALESCE(jobs.finished_at, jobs.requested_at)
+               OR observed.reconciliation_key = 'review.completed_state_observed:' || jobs.id || ':' || COALESCE(jobs.finished_at, jobs.requested_at)
              )
          )
        )
@@ -13962,6 +14021,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         },
       );
     });
+  }
+
+  /**
+   * Serializes the final pre-POST authority recheck and POST fence under one
+   * SQLite writer lock. Throwing rolls back only writes made by this callback.
+   */
+  withPublicationFenceLock<T>(operation: () => T): T {
+    return this.database.transaction(operation);
   }
 
   /** Whether the job fenced a review POST for its current evidence epoch. */

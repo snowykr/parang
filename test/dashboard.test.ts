@@ -1200,7 +1200,7 @@ function ciActivityCard(
     ? {
         kind: "CI_FAILED" as const,
         tag: "CI FAILED" as const,
-        copy: "Waiting for required CI to pass; the review starts when it does.",
+        copy: "CI failed.",
         ciActivity: activity,
       }
     : {
@@ -1270,6 +1270,8 @@ test("#402 Overview shows CI failed instead of unfinished activity on both card 
     const card = overviewCard(app.document, "acme/overview", number);
     expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
     expect(card.querySelector(".card-state .badge")?.textContent).toBe("CI failed");
+    expect(card.querySelector(".card-reason, .reason-box")).toBeNull();
+    expect(card.textContent).not.toContain("Waiting for required CI to pass");
   }
 });
 

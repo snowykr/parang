@@ -99,6 +99,7 @@ export class LocalReviewExecutionBudget {
   private decisionAbort: AbortController | undefined;
   private startPerfNow = 0;
   private softDeadlinePerfNow = 0;
+  private decisionDeadlinePerfNow = 0;
   private softDeadlineMs = 0;
   private terminalObserved = false;
   private terminalRejectionRecorded = false;
@@ -212,9 +213,9 @@ export class LocalReviewExecutionBudget {
     this.state = "deciding";
     const decisionAbort = new AbortController();
     this.decisionAbort = decisionAbort;
-    const decisionDeadlinePerfNow = this.softDeadlinePerfNow + this.decisionWindowMs;
+    this.decisionDeadlinePerfNow = this.softDeadlinePerfNow + this.decisionWindowMs;
     const scheduleDecisionTimeout = (): void => {
-      const remaining = Math.max(0, decisionDeadlinePerfNow - this.now());
+      const remaining = Math.max(0, this.decisionDeadlinePerfNow - this.now());
       if (remaining === 0) {
         this.handleDecisionTimeout();
         return;
@@ -374,6 +375,10 @@ export class LocalReviewExecutionBudget {
 
   private grant(progress: ReviewExecutionProgress): void {
     if (this.state !== "deciding") return;
+    if (this.now() >= this.decisionDeadlinePerfNow) {
+      this.reject("expired_decision_window", progress, progress.reason ?? "expired_decision_window");
+      return;
+    }
     if (this.decisionTimer !== undefined) {
       this.clearTimer(this.decisionTimer);
       this.decisionTimer = undefined;

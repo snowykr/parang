@@ -2090,8 +2090,7 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
       kind: "QUEUED",
       lane: "Inactive",
       jobId: queued.id,
-      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_WAIT },
-      waitReason: CI_FAILED_WAIT,
+      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_COPY },
       ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     });
 
@@ -7310,7 +7309,8 @@ test("dashboard renderer consumes the typed card projection", async () => {
   expect(html).not.toContain("const renderCard=card");
 });
 
-const CI_FAILED_WAIT = "Waiting for required CI to pass; the review starts when it does.";
+const CI_FAILED_COPY = "CI failed.";
+const REMOVED_CI_FAILED_WAIT = "Waiting for required CI to pass; the review starts when it does.";
 function confirmDashboardHead(repositories: Repositories, number: number, sha: string): void {
   const read = repositories.captureDashboardHeadRead(repository.id, number);
   expect(repositories.commitDashboardHeadRead(repository.id, number, read, sha)).toBe(true);
@@ -7333,7 +7333,7 @@ function drawOnly(app: Awaited<ReturnType<typeof createDashboardApp>>, repositor
   };
 }
 
-test("#370 a queued job held by settled failed required CI shows the CI FAILED gate and its reason", async () => {
+test("#370 a queued job held by settled failed required CI shows the CI failed badge without extra copy", async () => {
   const app = await createDashboardApp();
   const { database, repositories } = fixture();
   try {
@@ -7357,19 +7357,20 @@ test("#370 a queued job held by settled failed required CI shows the CI FAILED g
         lane: "Inactive",
         jobId: queued.id,
         cancellable: true,
-        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_WAIT },
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_COPY },
         tag: "CI FAILED",
-        copy: CI_FAILED_WAIT,
+        copy: CI_FAILED_COPY,
         ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
       });
       expect(view.card).not.toHaveProperty("retryNotBefore");
+      expect(view.card).not.toHaveProperty("waitReason");
       expect(view.lane).toBe("Inactive");
       expect(view.count("Inactive")).toBe("1");
       expect(view.badge?.textContent).toBe("CI failed");
       expect(view.badge?.classList.contains("tone-danger")).toBeTrue();
-      // The reason is shown exactly once, and never as the generic queue copy.
-      expect(view.reasons).toEqual([CI_FAILED_WAIT]);
-      expect(view.rendered.textContent?.split(CI_FAILED_WAIT)).toHaveLength(2);
+      // The badge is the reason: no extra reason line and never the generic queue copy.
+      expect(view.reasons).toEqual([]);
+      expect(view.rendered.textContent).not.toContain(REMOVED_CI_FAILED_WAIT);
       expect(view.rendered.textContent).not.toContain("Queued for review.");
       expect(view.rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
       expect(view.rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
@@ -7381,7 +7382,7 @@ test("#370 a queued job held by settled failed required CI shows the CI FAILED g
       expect(view.lane).toBe("Queued");
       expect(view.badge?.textContent).toBe(badge);
       expect(view.reasons).toEqual([]);
-      expect(view.rendered.textContent).not.toContain(CI_FAILED_WAIT);
+      expect(view.rendered.textContent).not.toContain(REMOVED_CI_FAILED_WAIT);
     };
 
     record("FAILED");
@@ -7503,7 +7504,7 @@ test.each([
       // The badge is the reason: no extra copy, banner, Retry or dismissal.
       expect(view.reasons).toEqual([]);
       expect(view.rendered.textContent).not.toContain("Waiting for CI checks to finish.");
-      expect(view.rendered.textContent).not.toContain(CI_FAILED_WAIT);
+      expect(view.rendered.textContent).not.toContain(REMOVED_CI_FAILED_WAIT);
       expect(view.rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
       expect(view.rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
       expect(view.rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
@@ -7543,7 +7544,7 @@ test.each([
     record("FAILED", false, false);
     expect(drawOnly(app, repositories, number).card).toMatchObject({
       lane: "Inactive",
-      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_WAIT },
+      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_COPY },
     });
     expect(drawOnly(app, repositories, number).badge?.textContent).toBe("CI failed");
     record("PASSED", false, false);
@@ -7719,7 +7720,7 @@ function expectNoOptionalCiBlocker(
   expect(optionalCiBlockedBadges).not.toContain(view.badge?.textContent);
   expect(view.reasons).toEqual([]);
   expect(view.rendered.textContent).not.toContain("Waiting for CI checks to finish.");
-  expect(view.rendered.textContent).not.toContain(CI_FAILED_WAIT);
+  expect(view.rendered.textContent).not.toContain(REMOVED_CI_FAILED_WAIT);
 }
 
 test("#314 CI Off queued jobs with running, failed+running or missing CI stay Queued without a CI blocker", async () => {

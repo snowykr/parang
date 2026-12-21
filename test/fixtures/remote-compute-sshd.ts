@@ -4,6 +4,7 @@ import { connect, createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ComputeSshConfig, computeSshHostKey } from "../../src/runtime/compute-ssh.js";
+import { parangRevision, parangVersion } from "../../src/version.js";
 import { writeReviewSourceCommands } from "./review-source.js";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -134,6 +135,7 @@ export async function createRemoteComputeSshFixture(
   const agentDir = join(root, "controlled-provider-state");
   const bin = join(root, "bin");
   const sourceLog = join(root, "source-commands.log");
+  const parangConfigPath = join(root, "parang-config.json");
   const privateEnvironment = {
     PATH: `${options.coordinator ? `${bin}:` : ""}/usr/local/bin:/usr/bin:/bin`,
     HOME: home,
@@ -189,6 +191,14 @@ export async function createRemoteComputeSshFixture(
     await mkdir(home, { mode: 0o700 });
     await mkdir(runtimeRoot, { mode: 0o700 });
     await mkdir(agentDir, { mode: 0o700 });
+    await writeFile(parangConfigPath, JSON.stringify({ providers: {}, gjc: { preset: "controlled-provider" } }), {
+      mode: 0o600,
+    });
+    await writeFile(
+      join(agentDir, "models.yml"),
+      "profiles:\n  controlled-provider:\n    required_providers: [openai-codex]\n    model_mapping:\n      default: openai-codex/gpt-6-luna:low\n",
+      { mode: 0o600 },
+    );
     if (options.coordinator)
       await writeReviewSourceCommands({
         bin,
@@ -219,7 +229,7 @@ export async function createRemoteComputeSshFixture(
     // The only remotely callable entrypoint is the real CLI with a fixed private root.
     await writeFile(
       entrypoint,
-      `#!/bin/sh\nexport PARANG_GJC_AGENT_DIR=${shellQuote(agentDir)}\nexec ${shellQuote(process.execPath)} --no-env-file --no-macros ${shellQuote(join(repositoryRoot, "src/cli/bin.ts"))} "$@" --runtime-root ${shellQuote(runtimeRoot)}\n`,
+      `#!/bin/sh\nexport PARANG_REVIEW_ENVIRONMENT_ID=${shellQuote(environmentId)}\nexport PARANG_GJC_AGENT_DIR=${shellQuote(agentDir)}\nexport PARANG_CONFIG_PATH=${shellQuote(parangConfigPath)}\nexec ${shellQuote(process.execPath)} --no-env-file --no-macros ${shellQuote(join(repositoryRoot, "src/cli/bin.ts"))} "$@" --runtime-root ${shellQuote(runtimeRoot)}\n`,
       { mode: 0o700 },
     );
     resident = Bun.spawn(
@@ -388,15 +398,18 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
       })
     : undefined;
   await recordReviewAgentRootManifest({ ...computeRoots, agentDir });
+  const runtimeVersion = parangVersion();
+  const runtimeRevision = parangRevision();
   const resident = new ResidentReviewAgent({
     runtimeRoot,
     environmentId,
     agentId: "isolated-ssh-agent",
     agentIncarnation: "isolated-ssh-incarnation",
-    runtimeVersion: "integration-1",
+    runtimeVersion,
+    ...(runtimeRevision === undefined ? {} : { runtimeRevision }),
     sdkVersion: COMPUTE_SDK_VERSION,
     policyDigest: coordinator ? gjcReviewPolicyDigest() : sha256Hex("controlled-provider-policy"),
-    runtimeDigest: computeRuntimeDigest("integration-1", COMPUTE_SDK_VERSION),
+    runtimeDigest: computeRuntimeDigest(runtimeVersion, COMPUTE_SDK_VERSION),
     presets: ["controlled-provider"],
     capabilities: coordinator
       ? COMPUTE_REQUIRED_CAPABILITIES

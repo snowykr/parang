@@ -287,6 +287,17 @@ export const MAX_REVIEW_DEADLINE_MINUTES = Math.floor((2 ** 31 - 1) / 60_000);
  */
 const TERMINAL_CLOSURE_PROBE_MS = 500;
 
+/**
+ * Hard budget for recording an ended pull request's completed-review snapshot
+ * after its closure was observed. The MERGED path reads the review list, and
+ * when the viewer's latest verdict is CHANGES_REQUESTED also the pull request
+ * and its commit list, as up to three sequential GitHub reads. It is a
+ * separate signal from the closure probe so that probe cannot consume it;
+ * worker shutdown still aborts it, and it remains bounded instead of running
+ * to the 600-second command timeout while worktree custody is held.
+ */
+const TERMINAL_SNAPSHOT_BUDGET_MS = 2_000;
+
 const diagnosticShaPrefix = /^[a-f0-9]{12}$/;
 const diagnosticCorrelationKey = /^[A-Za-z0-9:._-]{1,64}$/;
 const diagnosticReason = /^[a-z0-9_]{1,64}$/;
@@ -1204,6 +1215,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     reviews: readonly PullRequestReview[],
+    observedAt?: string,
   ): Parameters<Repositories["recordCompletedReviewSnapshot"]>[0] | undefined => {
     if (
       viewer.id === undefined ||
@@ -1230,6 +1242,7 @@ async function createProductionRoleRuntime(
       publisherUserId: viewer.id,
       githubHost: identityHost,
       submittedAt: completion.submittedAt,
+      ...(observedAt === undefined ? {} : { observedAt }),
     };
   };
   const retainHeadCommentCompletion = (
@@ -1662,11 +1675,13 @@ async function createProductionRoleRuntime(
     repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
     pullRequestNumber: number,
     current: { readonly state: string; readonly headRefOid: string },
+    observedAt?: string,
   ): Promise<void> => {
     if (current.state.toUpperCase() !== "CLOSED" && current.state.toUpperCase() !== "MERGED") return;
     try {
+      const observation = await endedPullRequestObservation(readGateway, repository, pullRequestNumber, current);
       options.repositories.recordCompletedReviewSnapshot(
-        await endedPullRequestObservation(readGateway, repository, pullRequestNumber, current),
+        observedAt === undefined ? observation : { ...observation, observedAt },
       );
     } catch (error) {
       new StructuredLogger().error("unable to record an ended pull request", { error, pullRequestNumber });
@@ -1798,6 +1813,7 @@ async function createProductionRoleRuntime(
     }
     const viewerLogin = viewer.login.toLowerCase();
     const bounded = [...candidates.entries()];
+    const stateReadStarts = new Map<number, string>();
     const observeCandidate = async ([pullRequestNumber, candidateHeadSha]: readonly [number, string]): Promise<
       CompletedReviewObservation | undefined
     > => {
@@ -1809,7 +1825,10 @@ async function createProductionRoleRuntime(
           "completed_discovery",
           repository.id,
           pullRequestNumber,
-          () => gateway.getPullRequest(pr),
+          () => {
+            stateReadStarts.set(pullRequestNumber, new Date().toISOString());
+            return gateway.getPullRequest(pr);
+          },
           (result) => result.headRefOid,
           undefined,
           managementCurrent,
@@ -1832,7 +1851,13 @@ async function createProductionRoleRuntime(
         // A later review on H2 must not erase verified COMMENT coverage when
         // the current head returns to H1, even without any prior local history.
         const coverage = commentReviewAllowed
-          ? headCommentCompletion(repository, pullRequestNumber, headSha, reviews)
+          ? headCommentCompletion(
+              repository,
+              pullRequestNumber,
+              headSha,
+              reviews,
+              stateReadStarts.get(pullRequestNumber),
+            )
           : undefined;
         const latestRequest = requests
           .filter((request) => request.login.toLowerCase() === viewerLogin)
@@ -1963,7 +1988,13 @@ async function createProductionRoleRuntime(
     };
     await Promise.all(Array.from({ length: Math.min(4, bounded.length) }, () => worker()));
     if (abortError !== undefined) throw abortError;
-    return observations.filter((observation): observation is CompletedReviewObservation => observation !== undefined);
+    // An observation belongs to the moment its pull request state GET began,
+    // not to the later batch write. A termination that happened while review
+    // reads were in flight cannot be settled by an observation that predates it.
+    return observations.map((observation) => {
+      const startedAt = stateReadStarts.get(observation.pullRequestNumber);
+      return startedAt === undefined ? observation : { ...observation, observedAt: startedAt };
+    });
   };
   // `lifetimeMs` is the display lifetime the read was given (`CiReadOptions.waitingMergeabilityLifetimeMs`).
   // Every clear of that read is stamped with it too, so the polling order treats all reads alike.
@@ -2244,7 +2275,10 @@ async function createProductionRoleRuntime(
             headSha: entry.headSha,
             status: "CANCELLED",
             ciSnapshotCursor,
-            endedPullRequest: await endedPullRequestObservation(gateway, repository, entry.pullRequestNumber, observed),
+            endedPullRequest: {
+              ...(await endedPullRequestObservation(gateway, repository, entry.pullRequestNumber, observed)),
+              observedAt: displayCiObservedAt,
+            },
           });
           continue;
         }
@@ -2374,11 +2408,15 @@ async function createProductionRoleRuntime(
         readGateway.getPullRequestCiRefreshObservation !== undefined;
       // Revoke a conflicting carried head before starting CI. The closing observation
       // gets a separate generation, even when it reuses this authenticated opening view.
+      let prObservedAt: string | undefined;
       const pr = await dashboardHeadRead(
         "ci_refresh",
         repository.id,
         pullRequestNumber,
-        () => readGateway.getPullRequest(ref),
+        () => {
+          prObservedAt = new Date().toISOString();
+          return readGateway.getPullRequest(ref);
+        },
         (initial) =>
           deferHeadEffect && initial.headRefOid.toLowerCase() !== headSha.toLowerCase()
             ? initial.headRefOid
@@ -2427,7 +2465,10 @@ async function createProductionRoleRuntime(
           headSha,
           status: "CANCELLED",
           ciSnapshotCursor,
-          endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, pr),
+          endedPullRequest: {
+            ...(await endedPullRequestObservation(readGateway, repository, pullRequestNumber, pr)),
+            ...(prObservedAt === undefined ? {} : { observedAt: prObservedAt }),
+          },
         };
       }
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) {
@@ -2565,7 +2606,10 @@ async function createProductionRoleRuntime(
           headSha,
           status: "CANCELLED",
           ciSnapshotCursor,
-          endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, observed),
+          endedPullRequest: {
+            ...(await endedPullRequestObservation(readGateway, repository, pullRequestNumber, observed)),
+            observedAt: displayCiObservedAt,
+          },
         };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
       const ci = checksObserved ? evaluateCi(readRepository, headSha, observed.baseRefOid, checks) : undefined;
@@ -2986,6 +3030,7 @@ async function createProductionRoleRuntime(
             headSha: job.headSha,
           });
       let pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
+      let prObservedAt: string | undefined;
       let checkoutPolicyNoticePublisher: CheckoutPolicyNoticePublisher;
       onPreparationStage("github_identity_or_pr");
       try {
@@ -3012,6 +3057,7 @@ async function createProductionRoleRuntime(
           publisherHost: identityHost,
           publisherLogin: authenticated.login,
         };
+        prObservedAt = new Date().toISOString();
         pr = await gateway.getPullRequest(reviewRef);
         reviewAborter.signal.throwIfAborted();
       } catch (error) {
@@ -3022,7 +3068,7 @@ async function createProductionRoleRuntime(
         throw error;
       }
       if (pr.state !== "OPEN") {
-        await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, pr);
+        await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, pr, prObservedAt);
         return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
       }
       if (pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) {
@@ -3072,12 +3118,15 @@ async function createProductionRoleRuntime(
           undefined,
           job.requestAuthority === "manual",
         );
+      let coherentObservedAt = new Date().toISOString();
       try {
         // A description edit landing inside this read is read once more: the
         // review analyses the description it then sees.
         coherent = await observe().catch((error: unknown) => {
-          if (error instanceof CoherentPullRequestObservationError && error.kind === "description_drift")
+          if (error instanceof CoherentPullRequestObservationError && error.kind === "description_drift") {
+            coherentObservedAt = new Date().toISOString();
             return observe();
+          }
           throw error;
         });
         reviewAborter.signal.throwIfAborted();
@@ -3100,7 +3149,13 @@ async function createProductionRoleRuntime(
       if (coherent.pullRequest.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
         return detailFailure("base_changed", "Pull request base changed during admission.", "stale_base");
       if (coherent.pullRequest.state !== "OPEN") {
-        await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, coherent.pullRequest);
+        await recordEndedPullRequest(
+          gateway,
+          repository,
+          job.pullRequestNumber,
+          coherent.pullRequest,
+          coherentObservedAt,
+        );
         return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
       }
       if (job.requestAuthority === "auto_self" && !matchesAutoPrincipal(coherent.pullRequest, viewer))
@@ -3179,6 +3234,8 @@ async function createProductionRoleRuntime(
       let localExecutionClockRecorded = false;
       let localExecutionClockWarned = false;
       let localExecutionBudget: LocalReviewExecutionBudget | undefined;
+      let localSoftDeadlinePerfNow: number | undefined;
+      let publicationDeadlinePerfNow: number | undefined;
       let timeoutProgressReason: string | undefined;
       let repositoryNodeId: string | undefined;
       let remoteEvidence: RetainedRepositoryEvidence | undefined;
@@ -3442,6 +3499,7 @@ async function createProductionRoleRuntime(
         const observedClosure = Promise.withResolvers<{
           readonly kind: "closed";
           readonly pullRequest: { readonly state: string; readonly headRefOid: string };
+          readonly observedAt: string;
         }>();
         const startClosureMonitor = (): void => {
           const intervalMs =
@@ -3464,10 +3522,11 @@ async function createProductionRoleRuntime(
               }
               if (pollingSignal.aborted) return;
               monitorGateway ??= boundGateway(pollingSignal, onUndrained, gatewayRunner);
+              const observedAt = new Date().toISOString();
               const current = await monitorGateway.getPullRequest(reviewRef).catch(() => undefined);
               if (pollingSignal.aborted) return;
               if (current !== undefined && current.state !== "OPEN") {
-                observedClosure.resolve({ kind: "closed", pullRequest: current });
+                observedClosure.resolve({ kind: "closed", pullRequest: current, observedAt });
                 return;
               }
             }
@@ -3476,6 +3535,7 @@ async function createProductionRoleRuntime(
         };
         const executionTimeoutMs = options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        let postResultTimer: ReturnType<typeof setTimeout> | undefined;
         let remotePreparationTimer: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
         const timeout = Promise.withResolvers<{ readonly kind: "timeout" }>();
@@ -3483,7 +3543,7 @@ async function createProductionRoleRuntime(
         let executionEndsAt: number | undefined;
         let remoteAdmissionDeadlineAt: number | undefined;
         let remoteExecutionClockRestored = false;
-        const expireExecution = (progressReason?: string): void => {
+        const expireDeadline = (progressReason?: string): void => {
           if (timedOut) return;
           timedOut = true;
           if (progressReason !== undefined && timeoutProgressReason === undefined)
@@ -3492,11 +3552,21 @@ async function createProductionRoleRuntime(
           timeout.resolve({ kind: "timeout" });
           reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError"));
         };
+        const expireExecution = (progressReason?: string): void => {
+          clearTimeout(timeoutTimer);
+          expireDeadline(progressReason);
+        };
+        const expirePostResult = (): void => {
+          clearTimeout(postResultTimer);
+          expireDeadline();
+        };
         const startExecutionClock = (remainingMs: number): void => {
           if (executionClockStarted) return;
           executionClockStarted = true;
           clearTimeout(remotePreparationTimer);
           if (!remote && localExecutionBudget !== undefined) {
+            localSoftDeadlinePerfNow = performance.now() + Math.max(0, remainingMs);
+            publicationDeadlinePerfNow = localSoftDeadlinePerfNow;
             localExecutionBudget.start(remainingMs);
             return;
           }
@@ -3504,6 +3574,7 @@ async function createProductionRoleRuntime(
         };
         const runExecutionClock = (remainingMs: number): void => {
           executionEndsAt = performance.now() + remainingMs;
+          publicationDeadlinePerfNow = executionEndsAt;
           if (remainingMs <= 0) expireExecution();
           else timeoutTimer = setTimeout(expireExecution, remainingMs);
         };
@@ -3516,7 +3587,7 @@ async function createProductionRoleRuntime(
             return undefined;
           }
         };
-        const restoreRemoteExecutionClock = (): void => {
+        const restoreRemoteExecutionClock = (managerDeadlinePerfNow: number | undefined): void => {
           if (!remote || sealed !== null || remoteExecutionClockRestored) return;
           if (reviewAborter.signal.aborted || timedOut) return;
           const softDeadlineAt = remoteAdmissionDeadline();
@@ -3524,27 +3595,28 @@ async function createProductionRoleRuntime(
           remoteExecutionClockRestored = true;
           const restoredAt = performance.now();
           let deadlineAt = softDeadlineAt;
-          try {
-            const grant = options.repositories.getReviewExtensionGrant(job.id, attemptId);
-            if (
-              grant !== null &&
-              grant.claimToken === attemptId &&
-              grant.attemptId === attemptId &&
-              grant.agentIncarnation === job.environmentIncarnation &&
-              Number.isSafeInteger(grant.extensionMs) &&
-              grant.extensionMs > 0
-            ) {
-              // The single durable extension moves only the hard cap; it never chains.
-              deadlineAt = softDeadlineAt + grant.extensionMs;
-            } else if (restoredAt > softDeadlineAt) {
-              // A terminal result accepted inside the manager's bounded
-              // soft-deadline decision window keeps only that original grace.
-              deadlineAt = softDeadlineAt + REVIEW_EXECUTION_DECISION_WINDOW_MS;
-            }
-          } catch {
-            // The admission deadline remains the conservative bound.
+          if (
+            managerDeadlinePerfNow !== undefined &&
+            Number.isFinite(managerDeadlinePerfNow) &&
+            managerDeadlinePerfNow >= 0
+          ) {
+            // The manager owns the execution clock and has already folded the
+            // applied ACK extension, decision window, or soft cap into this bound.
+            deadlineAt = managerDeadlinePerfNow;
+          } else if (restoredAt > softDeadlineAt) {
+            // A terminal result accepted inside the manager's bounded
+            // soft-deadline decision window keeps only that original grace.
+            // A stored grant alone is history, not an applied ACK extension.
+            deadlineAt = softDeadlineAt + REVIEW_EXECUTION_DECISION_WINDOW_MS;
           }
-          runExecutionClock(deadlineAt - performance.now());
+          publicationDeadlinePerfNow = deadlineAt;
+          // The remote execution has settled. Replace its execution timer with
+          // an explicit bounded post-result deadline; expiry still defers as
+          // review_session_stale through the normal deadline path.
+          clearTimeout(timeoutTimer);
+          const remainingMs = deadlineAt - performance.now();
+          if (remainingMs <= 0) expirePostResult();
+          else postResultTimer = setTimeout(expirePostResult, remainingMs);
         };
         const authorizeLocalExtension = async (input: {
           readonly signal: AbortSignal;
@@ -3618,6 +3690,8 @@ async function createProductionRoleRuntime(
             startedAtMs: localExecutionClockStartedAtMs,
             reviewAborted: reviewAborter.signal,
             checkProgress: (signal) => {
+              if (localSoftDeadlinePerfNow !== undefined)
+                publicationDeadlinePerfNow = localSoftDeadlinePerfNow + REVIEW_EXECUTION_DECISION_WINDOW_MS;
               const seam = options.seams?.reviewProgressCheck;
               if (seam !== undefined) {
                 const verdict = seam({ jobId: job.id, attemptId, signal });
@@ -3687,6 +3761,8 @@ async function createProductionRoleRuntime(
               });
             },
             onGrant: (info) => {
+              if (localSoftDeadlinePerfNow !== undefined)
+                publicationDeadlinePerfNow = localSoftDeadlinePerfNow + REVIEW_EXECUTION_EXTENSION_MS;
               new StructuredLogger().info("review execution extension decision", {
                 jobId: job.id,
                 attemptId,
@@ -3950,13 +4026,13 @@ async function createProductionRoleRuntime(
               }).catch((error: unknown) => {
                 reviewAborter.signal.throwIfAborted();
                 if (error instanceof RemoteReviewPreparationError) {
-                  logRemotePreparationFailure("descriptor", error.reason);
+                  logRemotePreparationFailure(error.stage ?? "descriptor", error.reason);
                   throw error;
                 }
                 if (error instanceof RemoteReviewEnvironmentError) throw error;
                 throw new RemoteReviewEnvironmentError("Remote compute transport failed", { cause: error });
               });
-              restoreRemoteExecutionClock();
+              restoreRemoteExecutionClock(result.postResultDeadlinePerfNow);
               if (result.kind === "checkout_policy_blocked") {
                 const source = await verifiedEvidence();
                 let checkoutPolicyBlock: Awaited<ReturnType<typeof verifyRemoteCheckoutPolicyBlock>>;
@@ -4077,6 +4153,28 @@ async function createProductionRoleRuntime(
               // The review is aborted, so the reads allowed past it are bound to
               // the worker shutdown signal and a hard budget: they never start
               // after a shutdown and cannot hold the worktree past that budget.
+              // The closure probe and the ended-pull-request snapshot read get
+              // separate budgets so the probe cannot consume the snapshot's.
+              const terminalSnapshotGateway = (): GhGateway =>
+                boundGateway(
+                  AbortSignal.any([
+                    ...(jobSignal === undefined ? [] : [jobSignal]),
+                    AbortSignal.timeout(TERMINAL_SNAPSHOT_BUDGET_MS),
+                  ]),
+                  onUndrained,
+                  gatewayRunner,
+                );
+              if (first.kind === "closed") {
+                if (!jobSignal?.aborted)
+                  await recordEndedPullRequest(
+                    terminalSnapshotGateway(),
+                    repository,
+                    job.pullRequestNumber,
+                    first.pullRequest,
+                    first.observedAt,
+                  );
+                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
+              }
               const terminalProbe = boundGateway(
                 AbortSignal.any([
                   ...(jobSignal === undefined ? [] : [jobSignal]),
@@ -4085,15 +4183,19 @@ async function createProductionRoleRuntime(
                 onUndrained,
                 gatewayRunner,
               );
-              if (first.kind === "closed") {
-                await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, first.pullRequest);
-                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
-              }
               // Closure the poll observed OPEN is caught here rather than by an
               // unbounded post-abort `gh pr view`.
+              const afterTimeoutObservedAt = new Date().toISOString();
               const afterTimeout = await terminalProbe.getPullRequest(reviewRef).catch(() => undefined);
               if (afterTimeout !== undefined && afterTimeout.state !== "OPEN") {
-                await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, afterTimeout);
+                if (!jobSignal?.aborted)
+                  await recordEndedPullRequest(
+                    terminalSnapshotGateway(),
+                    repository,
+                    job.pullRequestNumber,
+                    afterTimeout,
+                    afterTimeoutObservedAt,
+                  );
                 return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
               const detail = {
@@ -4125,7 +4227,11 @@ async function createProductionRoleRuntime(
               if (error instanceof RemoteReviewOutcomeError && !reviewAborter.signal.aborted) {
                 const outcome = error.outcome;
                 if (outcome.kind === "environment_fault") throw new RemoteReviewEnvironmentError(outcome.reason);
-                if (outcome.kind === "analysis_process_failed" || outcome.kind === "controller_rejected_analysis")
+                if (
+                  outcome.kind === "analysis_process_failed" ||
+                  outcome.kind === "controller_rejected_analysis" ||
+                  outcome.kind === "authorization_expired"
+                )
                   return deferredAnalysis(error);
                 if (outcome.kind === "pr_checkout_rejected")
                   return detailFailure("pr_checkout_rejected", outcome.reason, "runtime_failure");
@@ -4168,7 +4274,9 @@ async function createProductionRoleRuntime(
               // review: the analysis is not sealed yet, so the next run
               // analyses again, but the review is not failed.
               let current: Awaited<ReturnType<GhGateway["getPullRequest"]>> | undefined;
+              let currentObservedAt: string | undefined;
               try {
+                currentObservedAt = new Date().toISOString();
                 current = await gateway.getPullRequest(reviewRef);
               } catch (error) {
                 if (first.kind === "failed") return failedSession(first.error);
@@ -4178,7 +4286,7 @@ async function createProductionRoleRuntime(
               }
               if (current.state !== "OPEN") {
                 diagnosticOutcome = "closed";
-                await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, current);
+                await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, current, currentObservedAt);
                 return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
             }
@@ -4280,8 +4388,11 @@ async function createProductionRoleRuntime(
               // evidence rejects a completed delivery. Read failures and aborts
               // cannot grant nonpublishing retirement authority.
               if (remoteDelivery !== undefined && !evidenceReadFailed && !reviewAborter.signal.aborted) {
+                const rejected = remoteDelivery;
                 try {
-                  await options.remoteReviewCompute!.reject(remoteDelivery);
+                  // Keep the durable negative receipt but let the deadline abort
+                  // the ACK wait, matching the positive acknowledgement path.
+                  await untilAborted(reviewAborter.signal, () => options.remoteReviewCompute!.reject(rejected));
                 } catch {
                   // A lost ACK is replayable from the durable negative receipt.
                   reviewAborter.signal.throwIfAborted();
@@ -4404,11 +4515,12 @@ async function createProductionRoleRuntime(
             // and only to choose the event of a review not requested. The review
             // stays the analysis of the head it claimed: a description edit or a
             // CI change on that head since the claim does not refuse it.
+            const targetObservedAt = new Date().toISOString();
             const target = await gateway.getPullRequest(reviewRef);
             if (target.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
             if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
             if (target.state !== "OPEN") {
-              await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, target);
+              await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, target, targetObservedAt);
               return reject("pull_request_closed");
             }
             if (target.isDraft && job.requestAuthority !== "manual") return reject("pull_request_draft");
@@ -4511,7 +4623,15 @@ async function createProductionRoleRuntime(
               commentReason = current.commentReason;
               return commentReason === undefined ? "formal_review" : "pr_comment";
             },
-            mutationAllowed: () => !reviewAborter.signal.aborted,
+            mutationAllowed: () => {
+              if (reviewAborter.signal.aborted) return false;
+              if (publicationDeadlinePerfNow !== undefined && performance.now() >= publicationDeadlinePerfNow) {
+                // A synchronous lock wait can cross the deadline before its timer runs.
+                expirePostResult();
+                return false;
+              }
+              return true;
+            },
           });
           const outcomeCode = outcome.kind === "stale" ? (disposition ?? outcome.code) : outcome.code;
           if (outcome.kind === "stale" && disposition === "head_changed") await admitLatestHead();
@@ -4567,6 +4687,9 @@ async function createProductionRoleRuntime(
                 detail,
                 "defer",
                 "controller",
+                // The post-result deadline keeps the same bounded defer as
+                // other deadline overruns, even after publication preflight.
+                new Date(Date.now() + 60_000).toISOString(),
               ),
             };
           if (outcome.kind === "deferred") {
@@ -4628,6 +4751,7 @@ async function createProductionRoleRuntime(
           localExecutionBudget?.cancel();
           localProgressCheck = undefined;
           clearTimeout(timeoutTimer);
+          clearTimeout(postResultTimer);
           clearTimeout(remotePreparationTimer);
           pollingAborter.abort();
           jobSignal?.removeEventListener("abort", abortReview);
