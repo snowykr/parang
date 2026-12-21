@@ -1,0 +1,116 @@
+{
+  "schema": 1,
+  "repository": "snowykr/parang",
+  "version": "0.5.9",
+  "date": "2026-12-21",
+  "previous": {
+    "tag": "v0.5.8",
+    "commit": "817b56612d1164f42149c7b5df3f79a1c4f6d32c",
+    "source": "5717cea1e6be6b18fcb02e0e81d6df8fe24ac6d0"
+  },
+  "mainBase": "817b56612d1164f42149c7b5df3f79a1c4f6d32c",
+  "source": "e462ac93d4e9352bc4c252ce3a527812ce1d47f2",
+  "pullRequests": [
+    {
+      "number": 443,
+      "title": "ci: raise x64 Test timeout to 45 minutes",
+      "commit": "c910bd277d6bff91f240e91fe67aecb7719a5459"
+    },
+    {
+      "number": 441,
+      "title": "fix(dashboard): drop redundant CI failed wait copy",
+      "commit": "c94aff4fd45b3eb74e95f3da5a7a3b75d3935599"
+    },
+    {
+      "number": 444,
+      "title": "fix: review session execution deadlines, publication fencing, and remote review recovery",
+      "commit": "8c7b925d3dc8e902320731097ccde61e9337bf6a"
+    },
+    {
+      "number": 445,
+      "title": "docs: correct 0.5.8 drain guarantees and 0.5.9 runbook ordering",
+      "commit": "e462ac93d4e9352bc4c252ce3a527812ce1d47f2"
+    }
+  ],
+  "reviewedCommits": [],
+  "issues": {
+    "resolved": [
+      {
+        "number": 422,
+        "title": "Review runtime: a completed remote result is cancelled as controller_context_lost when post-processing crosses the execution deadline",
+        "kind": "fix",
+        "pullRequests": [
+          444
+        ]
+      },
+      {
+        "number": 423,
+        "title": "Terminal closure probe shares its 500ms timeout with MERGED snapshot recording, so ended-PR snapshots time out",
+        "kind": "fix",
+        "pullRequests": [
+          444
+        ]
+      },
+      {
+        "number": 425,
+        "title": "Review runtime diagnostics: early remote preparation failures are logged as descriptor stage and omit session state",
+        "kind": "fix",
+        "pullRequests": [
+          444
+        ]
+      },
+      {
+        "number": 429,
+        "title": "Review runtime: a delayed Local authorization can grant after the decision window",
+        "kind": "fix",
+        "pullRequests": [
+          444
+        ]
+      },
+      {
+        "number": 432,
+        "title": "Review runtime: a result-first callback can bypass the soft-deadline decision window",
+        "kind": "fix",
+        "pullRequests": [
+          444
+        ]
+      },
+      {
+        "number": 434,
+        "title": "Publication: an expired competing RUNNING job can falsely prove pre-POST supersession",
+        "kind": "fix",
+        "pullRequests": [
+          444
+        ]
+      },
+      {
+        "number": 439,
+        "title": "Remote SSH environment remains admission-quarantined after authorization write stall is misclassified as environment fault",
+        "kind": "fix",
+        "pullRequests": [
+          444,
+          445
+        ]
+      },
+      {
+        "number": 440,
+        "title": "Dashboard: CI failed card reintroduces redundant wait sentence",
+        "kind": "fix",
+        "pullRequests": [
+          441
+        ]
+      }
+    ],
+    "related": [
+      {
+        "number": 431,
+        "reason": "PR #443 raises the x64 Test timeout from 30 to 45 minutes, but acceptance requires ten consecutive x64 runs without hitting the job limit and PR #443 says 10-run tracking is planned and not yet complete."
+      },
+      {
+        "number": 438,
+        "reason": "PR #444 adds regression coverage only for automatic re-registration after startup policy rotation and manual retry history; the operational cause of #438 remains unproven and the issue stays open."
+      }
+    ]
+  },
+  "compatibility": "Database schema stays at 124 and the bundled GJC SDK stays at 0.23.0; there is no migration from 0.5.8. Back up the database with its `-wal`/`-shm` files before upgrading. Set every environment to zero lanes and drain until no review is running, reserved or unresolved; an empty 0.5.8 slot is not termination evidence, so when termination is unclear confirm actual termination in the resident journal before switching. Upgrade the controller and every worker, including SSH residents and WSL-mode residents, to the same 0.5.9 build; there is no mixed-version operation, and `parang update` does not switch SSH residents, so switch them manually, keeping resident runtime-root and workspace copies from before the switch for rollback, following the [parang v0.5.9 upgrade and rollback procedure](https://github.com/snowykr/parang/blob/v0.5.9/docs/rollout-runbook.md#upgrading-from-058-to-059). After switching each SSH worker, verify it with the ordinary `parang review-agent probe` (expecting 0.5.9 and SDK 0.23.0), then update the controller. Verify through the controller: wait for enabled Local to report `ready`; for each SSH environment, enabled or disabled, run `parang env test <id> <revision>` and wait until that revision's probe generation is the current one and reports `succeeded` in `env show` (an enabled environment must also be `ready`), and only after that success, while that same 0.5.9 resident is running, verify `parang review-agent probe --readiness` from the new entrypoint and the same roots. Only after both `env test` and `probe --readiness` succeed, restore lanes. Leave disabled SSH environments disabled: do not change their enabled state, and restore only their recorded lane limit with the latest revision without `--enabled`. Do not restore lanes while an environment is blocked or quarantined. Ordinary `parang review-agent probe` remains the installed-CLI, compatibility and GitHub-login check and does not run the readiness check; `--readiness` exists only in the new build, requires a running resident, reruns executor preparation and the sandbox/provider check, and never starts, restarts or replaces the resident. A failed readiness check keeps the executor blocked or quarantined and is recovered manually. Restore kept runtime-root and workspace copies only with the matching build; do not run an older resident against roots used by the new build. Publication follows the #422 deadline rule: for a handed-off remote result, the manager-confirmed post-result deadline (the soft deadline, the bounded decision window, or the extension hard cap only after the resident acknowledged the grant; an unacknowledged durable grant remains history and does not extend it, and the result keeps only the soft deadline plus the decision window) bounds post-result verification and publication. The last synchronous deadline check runs under the publication POST fence's writer lock after the DB fence write and immediately before the transaction COMMIT; Local publication rechecks its confirmed execution deadline the same way. Expiry during post-result verification or at that check defers publication in pre-POST state as `review_session_stale` with the ordinary 60-second retry rather than `controller_context_lost`, without a POST; when found at the check, the transaction rolls back the fence. A failed COMMIT leaves no durable fence and stays on the pre-POST transient retry path (`publication_prepost_transient`); only a successful COMMIT confirms the durable POST fence, a delay in that COMMIT itself (including fsync) does not make the confirmed fence an unsent pre-POST retry, and one POST is attempted immediately. Once the fence COMMIT succeeds, a later expiry does not turn the attempted POST into a deferral or a second attempt, and failure after the committed fence is ambiguous and reconciliation-only. A completed result on a live claim is retained across a post-result abort until an accepted or negative receipt exists; the abort revokes only active execution authority, and a stalled ACK leaves the durable receipt replayable. Never run 0.5.8 against roots used by 0.5.9. For user units, only the matching `parang update --rollback` snapshot is supported; it restores the matched 0.5.8 runtime and database backup taken by that update, replaces subsequent jobs and settings, and cancels reviews of heads published since. Restore SSH runtimes and roots separately with the matching build. System units have no supported automatic rollback: stop the worker, then the control plane, retain the database and GJC state, and deploy a compatible build of both roles (start the control plane first, then the worker; 0.5.8 supports the retained schema 124 database); do not restore a pre-upgrade database copy as a fallback without a separate offline recovery plan with both roles stopped. Never delete migration rows, extension decisions, grants or receipts to force an older build. Refresh previously open dashboards after the upgrade."
+}
