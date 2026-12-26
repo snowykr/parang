@@ -1655,6 +1655,37 @@ const progressCounts = (result: RealReview) => {
   };
 };
 
+/**
+ * Holds a scripted critic until the observed progress state is reached. The 5 s
+ * safety timer starts only on the first wait, so waiting for a run slot and
+ * process startup cannot consume it; releasing clears the timer and `finally`
+ * always releases.
+ */
+function safetyHold() {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let released = false;
+  const releaseHold = () => {
+    if (released) return;
+    released = true;
+    if (timer !== undefined) clearTimeout(timer);
+    release();
+  };
+  return {
+    get released() {
+      return released;
+    },
+    release: releaseHold,
+    wait(): Promise<void> {
+      if (!released && timer === undefined) timer = setTimeout(releaseHold, 5_000);
+      return held;
+    },
+  };
+}
+
 const RETRY_PROVIDER_SECRET = "retry-provider-secret-DO-NOT-RETAIN";
 
 test(
@@ -1663,12 +1694,7 @@ test(
     const heartbeatAwait: Turn = {
       tools: [{ name: "subagent", arguments: { action: "await", timeout_ms: 30_000, heartbeat_ms: 100 } }],
     };
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const safety = setTimeout(release, 5_000);
-    let released = false;
+    const hold = safetyHold();
     let awaiting:
       | {
           milestoneSeq: number;
@@ -1680,7 +1706,7 @@ test(
       const result = await runRealReview(
         [initialTask, heartbeatAwait, final],
         async (axis, toolResults, call, user) => {
-          await held;
+          await hold.wait();
           return yieldingCritic(axis, toolResults, call, user);
         },
         undefined,
@@ -1688,7 +1714,7 @@ test(
         {
           sampleProgress: (snapshot) => {
             const progress = snapshot.progress;
-            if (!progress || released) return;
+            if (!progress || hold.released) return;
             const updates = snapshot.aggregates[0]!.events[snapshot.eventNames.indexOf("tool_execution_update")] ?? 0;
             if (progress.phase === "awaiting_children" && updates > 0 && progress.milestoneSeq === 0) {
               awaiting = {
@@ -1696,8 +1722,7 @@ test(
                 requiredAxesCompleted: progress.requiredAxesCompleted,
                 phase: progress.phase,
               };
-              released = true;
-              release();
+              hold.release();
             }
           },
         },
@@ -1713,8 +1738,7 @@ test(
       expect(progressCounts(result).synthesis).toBeLessThanOrEqual(1);
       expect(result.snapshot.progress!.phase).toBe("terminal");
     } finally {
-      clearTimeout(safety);
-      release();
+      hold.release();
     }
   },
   RUN_TIMEOUT,
@@ -1896,12 +1920,7 @@ test.concurrent(
 test(
   "required-axis completion advances the milestone once while tool work and an unfinished critic do not",
   async () => {
-    let releaseA5!: () => void;
-    const hold = new Promise<void>((resolve) => {
-      releaseA5 = resolve;
-    });
-    const safety = setTimeout(releaseA5, 5_000);
-    let released = false;
+    const hold = safetyHold();
     let atFour:
       | {
           requiredAxesCompleted: number;
@@ -1913,7 +1932,7 @@ test(
     const critic: Critic = async (axis, toolResults, call, user) => {
       if (axis === "A5") {
         if (toolResults.length === 0) {
-          await hold;
+          await hold.wait();
           return submit({ findings: [], coverage: "Scripted." });
         }
         return submitted;
@@ -1926,7 +1945,7 @@ test(
       const result = await runRealReview([initialTask, awaitCritics, final], critic, undefined, undefined, {
         sampleProgress: (snapshot) => {
           const progress = snapshot.progress;
-          if (!progress || released) return;
+          if (!progress || hold.released) return;
           if (progress.requiredAxesCompleted === 4) {
             const a5 = progress.children.find((child) => child.axis === "A5");
             atFour = {
@@ -1935,8 +1954,7 @@ test(
               a5Status: a5?.status,
               a5TerminalAtMs: a5?.terminalAtMs,
             };
-            released = true;
-            releaseA5();
+            hold.release();
           }
         },
       });
@@ -1954,8 +1972,7 @@ test(
       expect(result.snapshot.progress!.milestoneSeq).toBeGreaterThanOrEqual(5);
       expect(progressCounts(result).synthesis).toBeLessThanOrEqual(1);
     } finally {
-      clearTimeout(safety);
-      releaseA5();
+      hold.release();
     }
   },
   RUN_TIMEOUT,
@@ -2025,11 +2042,7 @@ test(
 test(
   "a critic waiting on a slow provider records model_wait_or_stream without a qualifying milestone",
   async () => {
-    let release!: () => void;
-    const hold = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const safety = setTimeout(release, 5_000);
+    const hold = safetyHold();
     let slow:
       | {
           phase: string;
@@ -2040,7 +2053,7 @@ test(
       | undefined;
     const critic: Critic = async (axis, toolResults, call, user) => {
       if (axis === "A1" && call === 0) {
-        await hold;
+        await hold.wait();
         return submit({ findings: [], coverage: "Scripted." });
       }
       return yieldingCritic(axis, toolResults, call, user);
@@ -2060,7 +2073,7 @@ test(
               requiredAxesCompleted: progress.requiredAxesCompleted,
               milestoneSeq: progress.milestoneSeq,
             };
-            release();
+            hold.release();
           }
         },
       });
@@ -2079,8 +2092,7 @@ test(
       expectAdmitted(result, 0);
       expect(progressCounts(result)).toMatchObject({ axes: 5 });
     } finally {
-      clearTimeout(safety);
-      release();
+      hold.release();
     }
   },
   RUN_TIMEOUT,
@@ -2125,12 +2137,7 @@ test(
   "a child observed running during inspection retains its updated terminal observation after await",
   async () => {
     const inspect: Turn = { tools: [{ name: "subagent", arguments: { action: "inspect" } }] };
-    let release!: () => void;
-    const hold = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const safety = setTimeout(release, 5_000);
-    let released = false;
+    const hold = safetyHold();
     let running:
       | {
           idDigest: string;
@@ -2141,7 +2148,7 @@ test(
       | undefined;
     const critic: Critic = async (axis, toolResults, call, user) => {
       if (axis === "A1" && call === 0) {
-        await hold;
+        await hold.wait();
         return submit({ findings: [], coverage: "Scripted." });
       }
       return yieldingCritic(axis, toolResults, call, user);
@@ -2150,7 +2157,7 @@ test(
       const result = await runRealReview([initialTask, inspect, awaitCritics, final], critic, undefined, undefined, {
         sampleProgress: (snapshot) => {
           const progress = snapshot.progress;
-          if (!progress || released) return;
+          if (!progress || hold.released) return;
           const a1 = progress.children.find((child) => child.axis === "A1");
           if (a1?.status === "running" && a1.terminalAtMs === null) {
             running = {
@@ -2159,8 +2166,7 @@ test(
               terminalAtMs: a1.terminalAtMs,
               observedAtMs: a1.lastObservedAtMs,
             };
-            released = true;
-            release();
+            hold.release();
           }
         },
       });
@@ -2182,8 +2188,7 @@ test(
         expect(child.terminalAtMs).not.toBeNull();
       }
     } finally {
-      clearTimeout(safety);
-      release();
+      hold.release();
     }
   },
   RUN_TIMEOUT,

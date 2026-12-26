@@ -9,6 +9,7 @@ import { Repositories } from "../src/storage/repositories.js";
 import {
   makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
+  publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
@@ -2188,5 +2189,95 @@ test("CI-on strict publication still rejects a newer compatible CI snapshot from
     expect(posts).toBe(0);
   } finally {
     database.close();
+  }
+});
+
+test("CI-off publication fence does not classify a duplicate same-head publication as head_changed", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "Duplicate same-head",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 563,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    const priorMarker = "prior same-head publication free text";
+    const priorIdentity = { ...fixture.identity, verdict: "CHANGES_REQUESTED" as const };
+    const priorBody = `${priorMarker}\n${publicationMarkerV2(priorIdentity)}`;
+    const sourceSnapshotDigest = "e".repeat(64);
+    const acceptedSynthesisDigest = "f".repeat(64);
+    const prior = fixture.repositories.materializePublicationIntentV2({
+      ...priorIdentity,
+      body: priorBody,
+      publisherUserId: "123",
+      publisherHost: "github.com",
+      sourceSnapshotDigest,
+      acceptedSynthesisDigest,
+      nativeAuthority: {
+        jobId: fixture.job.id,
+        jobClaimToken: fixture.job.claimToken!,
+        sourceSnapshotDigest,
+        acceptedSynthesisDigest,
+        bodyDigest: publicationBodyDigestV2(priorBody),
+      },
+    });
+    const reservation = fixture.repositories.reservePublicationIntentV2(prior.intentId, prior.actionId, {
+      jobId: fixture.job.id,
+      jobEpoch: fixture.job.evidenceEpoch!,
+      jobClaimToken: fixture.job.claimToken!,
+    });
+    if (!reservation) throw new Error("expected prior same-head publication reservation");
+    expect(
+      fixture.repositories.fencePublicationV2({
+        intentId: prior.intentId,
+        actionId: prior.actionId,
+        identityDigest: prior.identityDigest,
+        actionKey: publicationActionKeyV2(priorIdentity),
+        bodyDigest: publicationBodyDigestV2(priorBody),
+        claimToken: reservation.claimToken,
+        target: "formal_review",
+        publisherUserId: "123",
+        publisherHost: "github.com",
+      }),
+    ).toBeTrue();
+    const outcome = await fixture.publish();
+    expect(outcome).not.toMatchObject({ code: "head_changed" });
+    expect(JSON.stringify(outcome)).not.toContain("head_changed");
+    expect(JSON.stringify(outcome)).not.toContain(priorMarker);
+    expect(fixture.posts).toBe(0);
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-off publication fence does not expose an external exception message in its bounded error", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "External publication exception",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 564,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    const raw = "raw external diagnostic: /tmp/private-secret";
+    const outcome = await fixture.publish(fixture.job, {
+      mutationAllowed: () => {
+        throw new Error(raw);
+      },
+    });
+    expect(outcome).toMatchObject({ kind: "deferred", code: "publication_prepost_transient" });
+    expect(JSON.stringify(outcome)).not.toContain(raw);
+    expect(JSON.stringify(outcome)).not.toContain("/tmp/private-secret");
+    expect(fixture.posts).toBe(0);
+  } finally {
+    fixture.database.close();
   }
 });
