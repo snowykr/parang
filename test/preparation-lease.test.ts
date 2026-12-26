@@ -266,7 +266,7 @@ test("three stalled controller preparations hold back neither sibling heads nor 
     const blocked = reviews[0]!.job;
     const starts: string[] = [];
     const posts: number[] = [];
-    const others = [2, 3, 4, 5, 6, 7, 8, 9];
+    const others = [9, 2, 3, 4, 5, 6, 7, 8];
     const workspace = join(root, "workspace");
     const busyCache = join(workspace, repositoryCacheDirectoryName, "github.com", "acme", "busy.git");
     const runner: CommandRunner = async (request) => {
@@ -389,10 +389,10 @@ test("three stalled controller preparations hold back neither sibling heads nor 
       expect(claim).toMatchObject({ jobId: blocked.id, state: "RESERVED", descriptorDigest: null, startedAt: null });
       expect(jobState(database, blocked.id)?.lease_expires_at).toBe(iso(clock + preparationMs));
       if (index === 0) {
-        // Higher-priority sibling heads run past the stalled one, then the other repository.
+        // The idle repository goes first, then the higher-priority siblings run past the stalled head.
         for (let review = 2; review <= reviews.length; review++) expect(await work()).toBeTrue();
         expect(posts).toEqual(others);
-        expect(starts).toEqual([...busySource.heads.slice(1), reviews[8]!.job.headSha]);
+        expect(starts).toEqual([reviews[8]!.job.headSha, ...busySource.heads.slice(1)]);
         expect(store.get(remote.environmentId)?.availableLanes).toBe(8);
         expect(observer.claimNextReviewJob()).toBeNull();
       }
@@ -731,7 +731,7 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
     const held = repository(worker, "held");
     const independent = repository(worker, "independent");
     const heldSource = await source(root, held.name, 2);
-    const independentSource = await source(root, independent.name, 1);
+    const independentSource = await source(root, independent.name, 2);
     const owner = queue(worker, held, 1, heldSource.heads[0]!, heldSource.base);
     const later = queue(worker, held, 2, heldSource.heads[1]!, heldSource.base);
     const unrelated = queue(worker, independent, 3, independentSource.heads[0]!, independentSource.base);
@@ -855,6 +855,17 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
       acquireNativeFileLock(heldLock, 0, { create: false }).then((release) => release()),
     ).rejects.toBeInstanceOf(NativeFileLockUnavailableError);
 
+    // The independent repository has no prior assignment on this host and goes first.
+    expect(await runOneReview(worker, runtime.executeReview)).toBeTrue();
+    expect(jobState(database, unrelated.job.id)).toMatchObject({ state: "COMPLETED" });
+    expect(starts).toEqual([unrelated.job.headSha]);
+    expect(jobState(database, later.job.id)).toMatchObject({
+      state: "QUEUED",
+      completion_code: null,
+      retry_not_before: null,
+    });
+    expect(runCodes(database, later.job.id)).toEqual([]);
+
     // More than the bounded pre-intent budget: the later job waits, uncounted.
     for (let attempt = 1; attempt <= 4; attempt += 1) {
       advance(60_000);
@@ -876,10 +887,12 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
       ).toEqual({ count: 0 });
     }
     expect(faultCount(database)).toEqual({ count: 0 });
-    // The quarantine is per cache: an unrelated repository still prepares and dispatches.
+    // The quarantine is per cache: a new independent head still prepares and dispatches.
+    const late = queue(worker, independent, 4, independentSource.heads[1]!, independentSource.base);
+    fixtures.set(late.job.pullRequestNumber, { pullRequest: late.pullRequest, description: late.description });
     expect(await runOneReview(worker, runtime.executeReview)).toBeTrue();
-    expect(jobState(database, unrelated.job.id)).toMatchObject({ state: "COMPLETED" });
-    expect(starts).toEqual([unrelated.job.headSha]);
+    expect(jobState(database, late.job.id)).toMatchObject({ state: "COMPLETED" });
+    expect(starts).toEqual([unrelated.job.headSha, late.job.headSha]);
     expect(failedNotifications(database)).toEqual([{ code: "controller_preparation_drain_unresolved" }]);
     expect(faultCount(database)).toEqual({ count: 0 });
     // No later attempt released the owner's native lock or rewrote its outcome.
