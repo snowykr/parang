@@ -4,7 +4,6 @@ import { dirname, resolve } from "node:path";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import {
   DIRECT_HOST_PREPARATIONS,
-  DIRECT_REPOSITORY_PREPARATIONS,
   parseReviewAgentDrainReceipt,
   parseReviewAgentMessage,
   parseReviewAgentResult,
@@ -891,15 +890,13 @@ export class ReviewAgentJournal {
   }
   // The clock-preparation marker survives cancellation and restart. Only
   // admission consumes it; drain releases custody even for a never-started run.
-  private requireDirectPermit(source: NonNullable<ReviewAttemptDescriptor["sourceIdentity"]>, limit: number): void {
+  private requireDirectPermit(limit: number): void {
     const usage = this.sqlite
-      .query<{ total: number; same_repository: number }, [string, string]>(`SELECT count(*) total,
-      count(*) FILTER(WHERE json_extract(a.descriptor_json,'$.sourceIdentity.host')=? AND
-        json_extract(a.descriptor_json,'$.sourceIdentity.repositoryNodeId')=?) same_repository
+      .query<{ total: number }, []>(`SELECT count(*) total
       FROM agent_attempts a JOIN agent_execution_clock_preparations p USING(attempt_id)
       WHERE a.state!='drained' AND json_type(a.descriptor_json,'$.sourceIdentity')='object'`)
-      .get(source.host, source.repositoryNodeId)!;
-    if (!limit || usage.total >= DIRECT_HOST_PREPARATIONS || usage.same_repository >= DIRECT_REPOSITORY_PREPARATIONS)
+      .get()!;
+    if (!limit || usage.total >= DIRECT_HOST_PREPARATIONS)
       throw new ReviewAgentJournalError("capacity", "Direct preparation capacity exhausted");
   }
   private requireExecutionLane(environmentId: string, limit: number): void {
@@ -1000,7 +997,7 @@ export class ReviewAgentJournal {
           "INSERT INTO agent_environments(environment_id,lane_limit) VALUES (?,?) ON CONFLICT(environment_id) DO UPDATE SET lane_limit=excluded.lane_limit",
         )
         .run(descriptor.environmentId, limit);
-      if (descriptor.sourceIdentity) this.requireDirectPermit(descriptor.sourceIdentity, limit);
+      if (descriptor.sourceIdentity) this.requireDirectPermit(limit);
       else this.requireExecutionLane(descriptor.environmentId, limit);
       this.sqlite
         .query(

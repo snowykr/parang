@@ -1,0 +1,2612 @@
+import { expect, test } from "bun:test";
+import { inspect } from "node:util";
+import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
+import type { NativeReviewAnalysis } from "../src/review/analysis.js";
+import type { AttributionIndependentEvidence } from "../src/review/attribution.js";
+import { checkAdjudicationRestoration } from "../src/review/attribution-gate.js";
+import {
+  REVIEW_ADJUDICATION_ERROR,
+  steerableCounterchecks,
+  stripTaskDuplicatePolicy,
+} from "../src/runtime/gjc-review-adjudication.js";
+import { parseReviewExecutionDiagnostics, ReviewDiagnosticsObserver } from "../src/runtime/gjc-review-diagnostics.js";
+import { ReviewCriticEvidence } from "../src/runtime/gjc-review-evidence.js";
+import {
+  emptySteeringSummary,
+  REVIEW_STEERING_REASONS,
+  REVIEW_STEERING_TURN_LIMIT,
+  steeringMessages,
+} from "../src/runtime/gjc-review-steering.js";
+
+const AXES = ["A1", "A2", "A3", "A4", "A5", "A6"] as const;
+const secret = "PRIVATE_ADJUDICATION_SENTINEL";
+type Status = "completed" | "running" | "queued" | "paused" | "failed" | "cancelled";
+type Finding = NativeReviewAnalysis["findings"][number];
+
+const baseFinding: Finding = {
+  severity: "P1",
+  title: "add subtracts",
+  explanation: "The function named add returns a difference.",
+  action: "Return the sum.",
+  blocking: true,
+  axes: ["A2"],
+  evidence: {
+    revision: "head",
+    path: "src/app.ts",
+    startLine: 2,
+    endLine: 2,
+    quote: "  return a - b;",
+  },
+  attribution: {
+    trigger: "A caller invokes add expecting both arguments combined.",
+    before: "The function returned the sum before this change.",
+    after: "The function returns a subtraction after this change.",
+    causalPath: "The return expression changed from addition to subtraction.",
+    anchors: [{ revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a - b;" }],
+  },
+};
+
+function finding(overrides: Partial<Finding> = {}): Finding {
+  return { ...baseFinding, ...overrides };
+}
+
+function analysis(
+  findings: readonly Finding[] = [],
+  verdict: "APPROVED" | "CHANGES_REQUESTED" = findings.some((item) => item.blocking) ? "CHANGES_REQUESTED" : "APPROVED",
+): NativeReviewAnalysis {
+  const axis = (name: (typeof AXES)[number]) => ({
+    verdict: findings.some((item) => item.blocking && item.axes.includes(name))
+      ? ("CHANGES_REQUESTED" as const)
+      : ("APPROVED" as const),
+    coverage: `${name} checked.`,
+  });
+  return {
+    schemaVersion: 2,
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    verdict,
+    summary: "Scripted adjudication review.",
+    findings,
+    verification: ["Read-only evidence inspected."],
+    limitations: [],
+    axes: {
+      A1: axis("A1"),
+      A2: axis("A2"),
+      A3: axis("A3"),
+      A4: axis("A4"),
+      A5: axis("A5"),
+      A6: axis("A6"),
+    },
+  };
+}
+
+function submission(findings: readonly Finding[] = [], axis = "A2"): unknown {
+  return { findings, coverage: { [axis]: `${axis} scope and evidence inspected.` }, limitations: [] };
+}
+
+function validCountercheck(): unknown {
+  return countercheckSubmission("A2:1", "refuted");
+}
+
+type CountercheckOutcome = "refuted" | "confirmed" | "unresolved";
+
+function countercheckSubmission(
+  candidate: string,
+  outcome: CountercheckOutcome,
+  options: { readonly evidence?: string; readonly residualImpact?: string } = {},
+): unknown {
+  const axis = candidate.split(":")[0] ?? "A6";
+  return {
+    findings: [],
+    coverage: { [axis]: `Checked ${candidate} against the strongest unresolved failure hypothesis.` },
+    limitations: ["Static review only."],
+    countercheck: {
+      candidate,
+      outcome,
+      evidence: options.evidence ?? "Inspected the changed consumer and the strongest reachable counterexample.",
+      residualImpact: options.residualImpact ?? "No remaining reachable failure for this candidate.",
+    },
+  };
+}
+
+function fixture(axisFindings: Partial<Record<(typeof AXES)[number], readonly Finding[]>> = {}) {
+  let statuses: Status[] = [];
+  const gate = new ReviewCriticEvidence(() => statuses);
+  const childId = (axis: string) => `0-Session123.${AXES.indexOf(axis as (typeof AXES)[number]) + 7}-${axis}`;
+  const progress = (
+    axis: string,
+    options: { status?: string; yielded?: unknown; data?: unknown; id?: string } = {},
+  ) => {
+    const yielded = options.yielded ?? [
+      { status: "success", data: options.data ?? submission(axisFindings[axis as (typeof AXES)[number]] ?? [], axis) },
+    ];
+    gate.observeProgress({
+      agent: "critic",
+      assignment: `Review axis ${axis}.`,
+      progress: {
+        id: options.id ?? childId(axis),
+        agent: "critic",
+        status: options.status ?? "completed",
+        extractedToolData: { yield: yielded },
+      },
+    });
+  };
+  const lifecycle = (axis: string, status: string, id = childId(axis), agent = "critic") =>
+    gate.observeLifecycle({
+      id,
+      index: 0,
+      agent,
+      agentSource: "project",
+      status,
+      description: secret,
+    });
+  const complete = () => {
+    gate.observeSession({
+      type: "tool_execution_start",
+      toolName: "task",
+      toolCallId: "initial",
+      args: {
+        agent: "critic",
+        tasks: AXES.map((axis) => ({ id: axis, inheritContext: "none", assignment: `Review axis ${axis}.` })),
+      },
+    } as unknown as AgentSessionEvent);
+    gate.observeSession({
+      type: "tool_execution_end",
+      toolName: "task",
+      toolCallId: "initial",
+      result: {
+        content: [{ type: "text", text: secret }],
+        details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "job", type: "task" } },
+      },
+      isError: false,
+    } as unknown as AgentSessionEvent);
+    for (const axis of AXES) {
+      lifecycle(axis, "started");
+      progress(axis);
+      lifecycle(axis, "completed");
+    }
+    statuses = AXES.map(() => "completed");
+    gate.observeSession({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: secret }],
+      },
+    } as unknown as AgentSessionEvent);
+  };
+  return { gate, complete, progress, lifecycle, statuses: (value: Status[]) => (statuses = value) };
+}
+
+interface CountercheckOptions {
+  readonly callId?: string;
+  readonly id?: string;
+  readonly assignment?: string;
+  readonly inheritContext?: string | null;
+  readonly agent?: string;
+  readonly schedule?: boolean;
+  readonly observe?: boolean;
+  readonly childId?: string;
+  readonly progressStatus?: string;
+  readonly lifecycleStatus?: string;
+  readonly data?: unknown;
+  readonly yielded?: unknown;
+  readonly topAssignment?: string;
+  readonly context?: string;
+}
+
+function countercheck(
+  f: ReturnType<typeof fixture>,
+  options: CountercheckOptions = {},
+): { readonly id: string; readonly assignment: string; readonly childId: string } {
+  const id = options.id ?? "C1";
+  const assignment = options.assignment ?? "countercheck A2:1 strongest unresolved hypothesis.";
+  const callId = options.callId ?? `countercheck-${id}`;
+  const childId = options.childId ?? `0-Session123.30-${id}`;
+  const task: Record<string, unknown> = { id, description: `Task ${id}`, assignment };
+  if (options.inheritContext !== null) task.inheritContext = options.inheritContext ?? "none";
+  f.gate.observeSession({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: callId,
+    args: {
+      agent: options.agent ?? "critic",
+      ...(options.context === undefined ? {} : { context: options.context }),
+      tasks: [task],
+    },
+  } as unknown as AgentSessionEvent);
+  if (options.schedule !== false)
+    f.gate.observeSession({
+      type: "tool_execution_end",
+      toolName: "task",
+      toolCallId: callId,
+      result: {
+        content: [{ type: "text", text: secret }],
+        details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "job", type: "task" } },
+      },
+      isError: false,
+    } as unknown as AgentSessionEvent);
+  if (options.observe === false) return { id, assignment, childId };
+  f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status: "started" });
+  f.gate.observeProgress({
+    index: 0,
+    agent: "critic",
+    agentSource: "project",
+    task: options.topAssignment ?? assignment,
+    assignment: options.topAssignment ?? assignment,
+    progress: {
+      id: childId,
+      agent: "critic",
+      status: options.progressStatus ?? "completed",
+      extractedToolData: {
+        yield: options.yielded ?? [
+          { status: "success", data: options.data ?? countercheckSubmission("A2:1", "refuted") },
+        ],
+      },
+    },
+  });
+  f.gate.observeLifecycle({
+    id: childId,
+    index: 0,
+    agent: "critic",
+    agentSource: "project",
+    status: options.lifecycleStatus ?? "completed",
+  });
+  return { id, assignment, childId };
+}
+
+test("dismissing a consequential candidate without an independent completed countercheck cannot approve", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  countercheck(f);
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("downgrading a consequential candidate requires an independent completed countercheck", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const downgraded = analysis([finding({ severity: "P2", blocking: false })], "APPROVED");
+  expect(() => f.gate.assertAdjudicated(downgraded)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  countercheck(f);
+  expect(() => f.gate.assertAdjudicated(downgraded)).not.toThrow();
+});
+
+test("a retained, unchanged or escalated candidate needs no countercheck", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  expect(() => f.gate.assertAdjudicated(analysis([finding()]))).not.toThrow();
+  expect(() =>
+    f.gate.assertAdjudicated(analysis([finding({ severity: "P0", blocking: true })], "CHANGES_REQUESTED")),
+  ).not.toThrow();
+});
+
+test("a candidate matched by its cited evidence still needs a countercheck when downgraded across title edits", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const downgraded = analysis([finding({ title: "rewritten title", severity: "P2", blocking: false })], "APPROVED");
+  expect(() => f.gate.assertAdjudicated(downgraded)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("non-consequential candidates may be omitted without a countercheck", () => {
+  const f = fixture({
+    A2: [finding({ severity: "P3", blocking: false, title: "minor wording" })],
+  });
+  f.complete();
+  expect(() => f.gate.assertAdjudicated(analysis([]))).not.toThrow();
+});
+
+test.each([
+  ["P1 modified to P2 while blocking", finding(), finding({ severity: "P2", blocking: true })],
+  ["P1 blocking cleared", finding(), finding({ blocking: false })],
+  ["P2 blocking cleared", finding({ severity: "P2" }), finding({ severity: "P2", blocking: false })],
+] as const)("a consequential downgrade (%s) requires a countercheck", (_name, reported, finalFinding) => {
+  const f = fixture({ A2: [reported] });
+  f.complete();
+  const final = analysis([finalFinding], "APPROVED");
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f);
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("a high-severity non-blocking candidate is consequential when dismissed", () => {
+  for (const reported of [finding({ severity: "P1", blocking: false }), finding({ severity: "P2", blocking: true })]) {
+    const f = fixture({ A2: [reported] });
+    f.complete();
+    expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+  }
+});
+
+test.each([
+  ["missing", null, "critic"],
+  ["inherited", "bounded", "critic"],
+  ["full", "full", "critic"],
+  ["non-critic agent", "none", "executor"],
+] as const)("a countercheck request that is %s is not independent", (_name, inheritContext, agent) => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  countercheck(f, { inheritContext, agent });
+  expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("a resumed original critic is a factual followup, not an independent countercheck", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  f.gate.observeSession({
+    type: "tool_execution_start",
+    toolName: "subagent",
+    toolCallId: "resume",
+    args: { action: "resume", id: "0-Session123.8-A2", message: "Check the dismissed candidate." },
+  } as unknown as AgentSessionEvent);
+  expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("an unrelated post-cohort followup cannot satisfy adjudication", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  countercheck(f, {
+    id: "F1",
+    assignment: "Review the dismissed A2 candidate and report back.",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("a countercheck request without an observed actual completion is incomplete", () => {
+  for (const options of [{ observe: false }, { schedule: false, observe: false }] as const) {
+    const f = fixture({ A2: [finding()] });
+    f.complete();
+    countercheck(f, options);
+    expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+  }
+});
+
+test.each([
+  ["no progress", { progressStatus: "running" }],
+  ["failed progress", { progressStatus: "failed" }],
+  ["aborted progress", { progressStatus: "aborted" }],
+  ["failed lifecycle", { lifecycleStatus: "failed" }],
+  ["aborted lifecycle", { lifecycleStatus: "aborted" }],
+] as const)("a countercheck with %s has no valid actual completion", (_name, options) => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  countercheck(f, options);
+  expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test.each([
+  ["empty object", {}],
+  ["missing coverage", { findings: [] }],
+  ["non-array findings", { findings: "none", coverage: { A2: "Checked." } }],
+  ["placeholder string", "See message body."],
+  ["placeholder object", { markdown: "See message body." }],
+  ["empty coverage", { findings: [], coverage: {} }],
+  ["bad limitations", { findings: [], coverage: { A2: "Checked." }, limitations: "none" }],
+] as const)("a countercheck with %s yield is not a valid completion", (_name, data) => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  countercheck(f, { data: data as unknown });
+  expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test.each([
+  ["missing data", { status: "success" }],
+  ["failed", { status: "failed" }],
+  ["aborted", { status: "aborted" }],
+  ["null data", { status: "success", data: null }],
+  ["with error", { status: "success", data: validCountercheck(), error: "failed" }],
+] as const)("a countercheck with %s yield is not a valid completion", (_name, item) => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  countercheck(f, { yielded: [item] });
+  expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("a child completion without a matching independent request cannot satisfy adjudication", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const assignment = "Countercheck the strongest unresolved hypothesis.";
+  const childId = "0-Session123.30-C1";
+  f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status: "started" });
+  f.gate.observeProgress({
+    agent: "critic",
+    assignment,
+    progress: {
+      id: childId,
+      agent: "critic",
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: validCountercheck() }] },
+    },
+  });
+  f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status: "completed" });
+  expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("each consequential disposition needs its own completed independent countercheck", () => {
+  const first = finding({ title: "first", evidence: { ...baseFinding.evidence, quote: "  return a - b;" } });
+  const second = finding({
+    title: "second",
+    evidence: { ...baseFinding.evidence, startLine: 1, endLine: 1, quote: "export function add" },
+  });
+  const f = fixture({ A2: [first], A4: [second] });
+  f.complete();
+  const final = analysis([]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis (first candidate).",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    id: "C2",
+    assignment: "countercheck A4:1 strongest unresolved hypothesis (second candidate).",
+    data: countercheckSubmission("A4:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("a critic whose failed outcome preserves its submission still feeds the adjudication ledger", () => {
+  const f = fixture({ A2: [finding()] });
+  f.gate.observeSession({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: "initial",
+    args: {
+      agent: "critic",
+      tasks: AXES.map((axis) => ({ id: axis, inheritContext: "none", assignment: `Review axis ${axis}.` })),
+    },
+  } as unknown as AgentSessionEvent);
+  for (const axis of AXES) {
+    f.lifecycle(axis, "started");
+    if (axis === "A2") {
+      f.progress(axis, { status: "failed" });
+      f.lifecycle(axis, "failed");
+    } else {
+      f.progress(axis);
+      f.lifecycle(axis, "completed");
+    }
+  }
+  f.statuses(["completed", "completed", "completed", "completed", "completed", "failed"]);
+  expect(() => f.gate.assertAdjudicated(analysis([]))).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("adjudication keeps only hashes and fixed fields and never retains raw witness or assignment text", () => {
+  const raw = finding({
+    title: `Title ${secret}`,
+    explanation: `Explanation ${secret}`,
+    action: `Action ${secret}`,
+    evidence: { ...baseFinding.evidence, quote: `quote ${secret}` },
+  });
+  const f = fixture({ A2: [raw] });
+  f.complete();
+  const final = analysis([]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  expect(inspect(f.gate, { depth: null })).not.toContain(secret);
+  countercheck(f, {
+    assignment: `countercheck A2:1 ${secret}`,
+    data: countercheckSubmission("A2:1", "refuted", {
+      evidence: `Evidence ${secret}`,
+      residualImpact: `Residual ${secret}`,
+    }),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+  expect(inspect(f.gate, { depth: null })).not.toContain(secret);
+});
+
+test("candidate keys use the final accepted axis submission's 1-based finding ordinal", () => {
+  const minor = finding({
+    title: "minor wording",
+    severity: "P3",
+    blocking: false,
+    evidence: { ...baseFinding.evidence, path: "src/minor.ts" },
+  });
+  const material = finding({
+    title: "material candidate",
+    evidence: { ...baseFinding.evidence, path: "src/material.ts" },
+  });
+  const f = fixture({ A2: [minor, material] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis (minor ordinal)",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    id: "C2",
+    assignment: "countercheck A2:2 strongest unresolved hypothesis (material ordinal)",
+    data: countercheckSubmission("A2:2", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#442-countercheck: consequential candidates need per-candidate refuted counterchecks and stale replacement evidence cannot substitute", () => {
+  const oldA6 = finding({
+    title: "stale old A6 candidate",
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, path: "src/old-a6.ts", quote: "  return a - b;" },
+  });
+  const replacementA6 = finding({
+    title: "replacement A6 candidate",
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, path: "src/a6.ts", quote: "  return a - b;" },
+  });
+  const a2 = finding({
+    title: "reported A2 candidate",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/a2.ts", quote: "  return a - b;" },
+  });
+  const f = fixture();
+  const scheduledResult = {
+    content: [{ type: "text", text: secret }],
+    details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "job", type: "task" } },
+  };
+  f.gate.observeSession({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: "initial",
+    args: {
+      agent: "critic",
+      tasks: AXES.map((axis) => ({ id: axis, inheritContext: "none", assignment: `Review axis ${axis}.` })),
+    },
+  } as unknown as AgentSessionEvent);
+  f.gate.observeSession({
+    type: "tool_execution_end",
+    toolName: "task",
+    toolCallId: "initial",
+    result: scheduledResult,
+    isError: false,
+  } as unknown as AgentSessionEvent);
+  for (const axis of AXES) f.lifecycle(axis, "started");
+  for (const axis of ["A1", "A3", "A4", "A5"] as const) {
+    f.progress(axis);
+    f.lifecycle(axis, "completed");
+  }
+  f.progress("A2", { data: submission([a2], "A2") });
+  f.lifecycle("A2", "completed");
+
+  // A6's first critic submits evidence and fails; it is replaced before its submission is accepted.
+  const oldA6Submission = submission([oldA6], "A6");
+  const oldA6Id = "0-Session123.12-A6";
+  f.progress("A6", { status: "failed", data: oldA6Submission });
+  f.gate.observeSession({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: "replace-a6",
+    args: {
+      agent: "critic",
+      tasks: [{ id: "A6", inheritContext: "none", assignment: "Review axis A6 replacement." }],
+    },
+  } as unknown as AgentSessionEvent);
+  f.gate.observeSession({
+    type: "tool_execution_end",
+    toolName: "task",
+    toolCallId: "replace-a6",
+    result: scheduledResult,
+    isError: false,
+  } as unknown as AgentSessionEvent);
+  const replacementA6Id = "0-Session123.20-A6";
+  f.lifecycle("A6", "started", replacementA6Id);
+  f.progress("A6", { id: replacementA6Id, data: submission([replacementA6], "A6") });
+  f.lifecycle("A6", "completed", replacementA6Id);
+
+  const final = analysis([], "APPROVED");
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  // The retired first critic's submission cannot be replayed as the countercheck for replacement candidate A6:1.
+  countercheck(f, {
+    id: "C1-stale",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis (stale replacement)",
+    observe: false,
+  });
+  f.gate.observeProgress({
+    agent: "critic",
+    progress: {
+      id: oldA6Id,
+      agent: "critic",
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: oldA6Submission }] },
+    },
+  });
+  f.gate.observeLifecycle({
+    id: oldA6Id,
+    index: 0,
+    agent: "critic",
+    agentSource: "project",
+    status: "completed",
+    description: secret,
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  f.gate.observeProgress({
+    agent: "critic",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis (stale replacement)",
+    progress: {
+      id: oldA6Id,
+      agent: "critic",
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: countercheckSubmission("A6:1", "refuted") }] },
+    },
+  });
+  f.gate.observeLifecycle({
+    id: oldA6Id,
+    index: 0,
+    agent: "critic",
+    agentSource: "project",
+    status: "completed",
+    description: secret,
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  countercheck(f, {
+    id: "C2-A2",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis (A2 candidate)",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  countercheck(f, {
+    id: "C3-raw",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis (raw submission)",
+    data: submission([replacementA6], "A6"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  const badCounterchecks = [
+    ["empty yield", {}],
+    ["empty findings without countercheck", submission([], "A6")],
+    ["confirmed outcome", countercheckSubmission("A6:1", "confirmed")],
+    ["unresolved outcome", countercheckSubmission("A6:1", "unresolved")],
+    ["wrong candidate", countercheckSubmission("A2:1", "refuted")],
+    ["blank evidence", countercheckSubmission("A6:1", "refuted", { evidence: "   " })],
+    ["blank residual impact", countercheckSubmission("A6:1", "refuted", { residualImpact: "" })],
+    [
+      "missing residual impact",
+      {
+        findings: [],
+        coverage: { A6: "Checked." },
+        countercheck: { candidate: "A6:1", outcome: "refuted", evidence: "Inspected the changed path." },
+      },
+    ],
+  ] as const;
+  badCounterchecks.forEach(([name, data], index) => {
+    countercheck(f, {
+      id: `C4-bad-${index}`,
+      assignment: `countercheck A6:1 strongest unresolved hypothesis (${name})`,
+      data,
+    });
+    expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  });
+
+  countercheck(f, {
+    id: "C5-A6",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis (proper)",
+    data: countercheckSubmission("A6:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#442-strict: a final finding sharing only the candidate title does not retain the candidate", () => {
+  const candidate = finding({
+    title: "shared title",
+    explanation: "The candidate reports a subtraction in add.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/candidate.ts", quote: "return a - b;" },
+  });
+  const unrelated = finding({
+    title: "shared title",
+    explanation: "An unrelated finding reports a different defect.",
+    action: "Fix the unrelated defect.",
+    axes: ["A4"],
+    evidence: { ...baseFinding.evidence, path: "src/unrelated.ts", quote: "return a + b;" },
+  });
+  const f = fixture({ A2: [candidate] });
+  f.complete();
+  const final = analysis([unrelated]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#442-strict: a final finding sharing only the candidate citation does not retain the candidate", () => {
+  const candidate = finding({
+    title: "candidate title",
+    explanation: "The candidate reports a subtraction in add.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", quote: "return a - b;" },
+  });
+  const unrelated = finding({
+    title: "unrelated title",
+    explanation: "An unrelated axis finding cites the same changed line.",
+    action: "Review the auxiliary behavior instead.",
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", quote: "return a - b;" },
+  });
+  const f = fixture({ A2: [candidate] });
+  f.complete();
+  const final = analysis([unrelated]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#442-strict: a matching full candidate identity retains the candidate without a countercheck", () => {
+  const candidate = finding({
+    title: "retained candidate",
+    explanation: "The candidate reports a subtraction in add.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", quote: "return a - b;" },
+  });
+  const f = fixture({ A2: [candidate] });
+  f.complete();
+  const retained = finding({
+    title: "retained candidate",
+    explanation: "The candidate reports a subtraction in add.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", quote: "return a - b;" },
+  });
+  expect(() => f.gate.assertAdjudicated(analysis([retained]))).not.toThrow();
+});
+
+test("#442-strict: two candidates sharing a key fail closed instead of lending the key to each other", () => {
+  const first = finding({
+    title: "shared title",
+    explanation: "The first candidate reports a subtraction.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/first.ts", quote: "return a - b;" },
+  });
+  const second = finding({
+    title: "shared title",
+    explanation: "The second candidate reports a different subtraction.",
+    action: "Restore the original operand.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/second.ts", quote: "return b - a;" },
+  });
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([first]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    id: "C2",
+    assignment: "countercheck A2:2 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:2", "refuted"),
+  });
+  // The same-title sibling's own completed refuted countercheck resolves its
+  // dismissal without lending the retained candidate's title key.
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#1066: a retained candidate and a same-title refuted sibling are satisfied without a conflict", () => {
+  const retained = finding({
+    title: "shared title",
+    explanation: "The first candidate reports a subtraction.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/first.ts" },
+  });
+  const refuted = finding({
+    title: "shared title",
+    explanation: "The second candidate reports a different subtraction.",
+    action: "Restore the original operand.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/second.ts" },
+  });
+  const f = fixture({ A2: [retained, refuted] });
+  f.complete();
+  const final = analysis([retained]);
+  expect(f.gate.adjudicationStatus(final)).toMatchObject({
+    satisfied: false,
+    conflicted: true,
+    missingCounterchecks: ["A2:2"],
+  });
+  countercheck(f, {
+    id: "C2",
+    assignment: "countercheck A2:2 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:2", "refuted"),
+  });
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#442-strict: one candidate partially matching multiple unrelated findings fails closed", () => {
+  const candidate = finding({
+    title: "candidate title",
+    explanation: "The candidate reports a subtraction in add.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", quote: "return a - b;" },
+  });
+  const byTitle = finding({
+    title: "candidate title",
+    explanation: "Unrelated title collision.",
+    action: "Fix the unrelated title collision.",
+    axes: ["A3"],
+    evidence: { ...baseFinding.evidence, path: "src/title.ts", quote: "return a + b;" },
+  });
+  const byCitation = finding({
+    title: "unrelated citation collision",
+    explanation: "Unrelated citation collision.",
+    action: "Fix the unrelated citation collision.",
+    axes: ["A5"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", quote: "return a - b;" },
+  });
+  const f = fixture({ A2: [candidate] });
+  f.complete();
+  const final = analysis([byTitle, byCitation]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442-adjudication: countercheck steering names only unmet candidate keys", () => {
+  const second = finding({
+    title: `second ${secret}`,
+    explanation: "A second candidate reports another defect.",
+    action: "Fix the second defect.",
+    axes: ["A4"],
+    evidence: { ...baseFinding.evidence, path: "src/second.ts" },
+  });
+  const f = fixture({ A2: [finding()], A4: [second] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  const initial = f.gate.adjudicationStatus(final);
+  expect(initial).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:1", "A4:1"],
+  });
+  expect(steerableCounterchecks(initial)).toEqual(["A2:1", "A4:1"]);
+
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  const remaining = f.gate.adjudicationStatus(final);
+  expect(remaining).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A4:1"],
+  });
+  expect(steerableCounterchecks(remaining)).toEqual(["A4:1"]);
+
+  const message = steeringMessages.adjudication(steerableCounterchecks(remaining));
+  expect(message).toStartWith("[Parang review host]");
+  expect(message).toContain("countercheck");
+  expect(message).toContain("inheritContext none");
+  expect(message).toContain("fresh");
+  expect(message).toContain("A4:1");
+  expect(message).not.toContain("A2:1");
+  expect(message).not.toContain(secret);
+});
+
+test("#442-adjudication: an unfinished post-cohort child never satisfies a missing countercheck", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  const assignment = "countercheck A2:1 strongest unresolved hypothesis.";
+  const childId = "0-Session123.30-C1";
+  f.gate.observeSession({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: "countercheck-live",
+    args: { agent: "critic", tasks: [{ id: "C1", inheritContext: "none", assignment }] },
+  } as unknown as AgentSessionEvent);
+  f.gate.observeSession({
+    type: "tool_execution_end",
+    toolName: "task",
+    toolCallId: "countercheck-live",
+    result: {
+      content: [{ type: "text", text: secret }],
+      details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "job", type: "task" } },
+    },
+    isError: false,
+  } as unknown as AgentSessionEvent);
+  f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status: "started" });
+  f.gate.observeProgress({
+    agent: "critic",
+    assignment,
+    progress: {
+      id: childId,
+      agent: "critic",
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: countercheckSubmission("A2:1", "refuted") }] },
+    },
+  });
+  expect(f.gate.adjudicationStatus(final)).toMatchObject({
+    satisfied: false,
+    missingCounterchecks: ["A2:1"],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status: "completed" });
+  expect(f.gate.adjudicationStatus(final)).toMatchObject({ satisfied: true, missingCounterchecks: [] });
+});
+
+test("#442-adjudication: ledger overflow remains a non-steerable failure", () => {
+  const bulk = Array.from({ length: 513 }, (_, index) =>
+    finding({
+      title: `candidate ${index + 1}`,
+      explanation: `Candidate ${index + 1} fails.`,
+      evidence: { ...baseFinding.evidence, path: `src/candidate-${index + 1}.ts` },
+    }),
+  );
+  const f = fixture({ A2: bulk });
+  f.complete();
+  const retained = analysis(bulk.slice(0, 512));
+  const status = f.gate.adjudicationStatus(retained);
+  expect(status).toMatchObject({ satisfied: false, reason: "ledger_overflow", conflicted: false });
+  expect(steerableCounterchecks(status)).toEqual([]);
+  expect(() => f.gate.assertAdjudicated(retained)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442-adjudication: ambiguous candidate keys are never steered", () => {
+  const first = finding({
+    title: "shared title",
+    explanation: "The first candidate reports a subtraction.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/first.ts" },
+  });
+  const second = finding({
+    title: "shared title",
+    explanation: "The second candidate reports a different subtraction.",
+    action: "Restore the original operand.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/second.ts" },
+  });
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([first]);
+  const status = f.gate.adjudicationStatus(final);
+  expect(status).toMatchObject({ satisfied: false, reason: "countercheck_incomplete", conflicted: true });
+  expect(steerableCounterchecks(status)).toEqual([]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442-adjudication: a countercheck repair keeps candidate identity and disposition meaning", () => {
+  const candidate = finding({
+    title: "stable candidate",
+    explanation: "The stable candidate reports a subtraction.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/stable.ts" },
+  });
+  const f = fixture({ A2: [candidate] });
+  f.complete();
+  const dismissed = analysis([], "APPROVED");
+  expect(f.gate.adjudicationStatus(dismissed)).toMatchObject({
+    satisfied: false,
+    missingCounterchecks: ["A2:1"],
+  });
+
+  const colliding = finding({
+    title: "stable candidate",
+    explanation: "Changed meaning.",
+    action: "Different action.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/collision.ts" },
+  });
+  expect(f.gate.adjudicationStatus(analysis([colliding]))).toMatchObject({
+    satisfied: false,
+    missingCounterchecks: ["A2:1"],
+  });
+  expect(f.gate.adjudicationStatus(analysis([finding({ ...candidate })]))).toMatchObject({
+    satisfied: true,
+    missingCounterchecks: [],
+  });
+  expect(
+    f.gate.adjudicationStatus(analysis([finding({ ...candidate, severity: "P0" })], "CHANGES_REQUESTED")),
+  ).toMatchObject({ satisfied: true, missingCounterchecks: [] });
+  const downgraded = analysis([finding({ ...candidate, severity: "P2", blocking: false })], "APPROVED");
+  expect(f.gate.adjudicationStatus(downgraded)).toMatchObject({
+    satisfied: false,
+    missingCounterchecks: ["A2:1"],
+  });
+
+  countercheck(f, { data: countercheckSubmission("A2:1", "refuted") });
+  expect(f.gate.adjudicationStatus(dismissed)).toMatchObject({ satisfied: true, missingCounterchecks: [] });
+  expect(f.gate.adjudicationStatus(downgraded)).toMatchObject({ satisfied: true, missingCounterchecks: [] });
+});
+
+test("#442-adjudication: adjudication steering has a fixed diagnostic reason and keeps the turn limit", () => {
+  expect(REVIEW_STEERING_TURN_LIMIT).toBe(3);
+  expect(REVIEW_STEERING_REASONS).toContain("adjudication");
+  const summary = emptySteeringSummary();
+  expect(summary.byReason.adjudication).toBe(0);
+  summary.turns = 1;
+  summary.byReason.adjudication = 1;
+  const observer = new ReviewDiagnosticsObserver(() => {});
+  observer.setSteering(summary);
+  expect(parseReviewExecutionDiagnostics(observer.snapshot()).steering).toEqual(summary);
+});
+
+test("#75-review: identical same-cause candidates from A2 and A6 merge into one retained finding", () => {
+  const duplicate = finding({
+    title: "add subtracts",
+    explanation: "The function named add returns a difference.",
+    action: "Return the sum.",
+    axes: ["A2", "A6"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", quote: "  return a - b;" },
+  });
+  const f = fixture({ A2: [duplicate], A6: [duplicate] });
+  f.complete();
+  const final = analysis([duplicate]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#75-review: distinct causes sharing one citation remain two candidates and both retained findings publish", () => {
+  const citation = { ...baseFinding.evidence, path: "src/app.ts", quote: "  return a - b;" };
+  const a2 = finding({
+    title: "add subtracts",
+    explanation: "The function named add returns a difference.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: citation,
+  });
+  const a6 = finding({
+    title: "negative result is not reported",
+    explanation: "Callers receive a negative result without an error or signal.",
+    action: "Report the invalid operation to callers.",
+    axes: ["A6"],
+    evidence: citation,
+  });
+  const f = fixture({ A2: [a2], A6: [a6] });
+  f.complete();
+  const final = analysis([a2, a6]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#75-review: a distinct-cause citation collision resolves an omitted candidate with its own countercheck", () => {
+  const citation = { ...baseFinding.evidence, path: "src/app.ts", quote: "  return a - b;" };
+  const a2 = finding({
+    title: "add subtracts",
+    explanation: "The function named add returns a difference.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: citation,
+  });
+  const a6 = finding({
+    title: "negative result is not reported",
+    explanation: "Callers receive a negative result without an error or signal.",
+    action: "Report the invalid operation to callers.",
+    axes: ["A6"],
+    evidence: citation,
+  });
+  const f = fixture({ A2: [a2], A6: [a6] });
+  f.complete();
+  const final = analysis([a2]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A6:1"],
+  });
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A6:1", "refuted"),
+  });
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+function promptExampleCountercheck(candidate: string, outcome: CountercheckOutcome): unknown {
+  return {
+    findings: [],
+    coverage: { [candidate]: `Counterchecked ${candidate}` },
+    limitations: [],
+    countercheck: {
+      candidate,
+      outcome,
+      evidence: "Concrete counterexample and guard-path evidence",
+      residualImpact: outcome === "refuted" ? "None; candidate defeated" : "The reported failure remains reachable.",
+    },
+  };
+}
+
+test("#97-red: the prompt example candidate coverage completes a refuted countercheck", () => {
+  const candidate = finding({ axes: ["A6"] });
+  const f = fixture({ A6: [candidate] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A6:1"],
+  });
+
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis.",
+    data: promptExampleCountercheck("A6:1", "refuted"),
+  });
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#97-red: the prompt example candidate coverage completes a confirmed countercheck", () => {
+  const candidate = finding({ axes: ["A6"] });
+  const f = fixture({ A6: [candidate] });
+  f.complete();
+  const dismissed = analysis([], "APPROVED");
+  const restored = analysis([candidate]);
+  expect(f.gate.adjudicationStatus(dismissed)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A6:1"],
+  });
+
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis.",
+    data: promptExampleCountercheck("A6:1", "confirmed"),
+  });
+  expect(f.gate.completedCounterchecks(dismissed)).toEqual([{ candidate: "A6:1", outcome: "confirmed" }]);
+  expect(f.gate.confirmedRestorations(restored)).toEqual([{ candidate: "A6:1", findingIndex: 0 }]);
+});
+
+test("confirmed restoration site transfer: a confirmed candidate cannot restore to another valid site", () => {
+  const candidate = finding({ axes: ["A6"] });
+  const transferred = finding({
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, path: "src/other.ts", startLine: 8, endLine: 8 },
+  });
+  const f = fixture({ A6: [candidate] });
+  f.complete();
+  const dismissed = analysis([], "APPROVED");
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A6:1", "confirmed"),
+  });
+
+  const restored = analysis([candidate]);
+  expect(f.gate.confirmedRestorations(restored)).toEqual([{ candidate: "A6:1", findingIndex: 0 }]);
+  expect(
+    checkAdjudicationRestoration(
+      dismissed,
+      restored,
+      ["A6:1"],
+      f.gate.confirmedRestorations(restored),
+      f.gate.candidateMatches(dismissed),
+    ),
+  ).toBe(true);
+
+  const next = analysis([transferred]);
+  expect(f.gate.confirmedRestorations(next)).toEqual([]);
+  expect(f.gate.candidateMatches(next)).toEqual([]);
+  expect(
+    checkAdjudicationRestoration(
+      dismissed,
+      next,
+      ["A6:1"],
+      f.gate.confirmedRestorations(next),
+      f.gate.candidateMatches(dismissed),
+    ),
+  ).toBe(false);
+  expect(f.gate.adjudicationStatus(next)).toMatchObject({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    missingCounterchecks: ["A6:1"],
+  });
+  expect(() => f.gate.assertAdjudicated(next)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("confirmed restoration site transfer: a revision-only change is a different site", () => {
+  const candidate = finding({ axes: ["A6"] });
+  const otherRevision = finding({
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, revision: "base" },
+  });
+  const f = fixture({ A6: [candidate] });
+  f.complete();
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A6:1", "confirmed"),
+  });
+
+  const next = analysis([otherRevision]);
+  expect(f.gate.confirmedRestorations(next)).toEqual([]);
+  expect(f.gate.candidateMatches(next)).toEqual([]);
+  expect(f.gate.adjudicationStatus(next)).toMatchObject({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    missingCounterchecks: ["A6:1"],
+  });
+  expect(() => f.gate.assertAdjudicated(next)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("confirmed restoration site transfer: later correction evaluate keeps a confirmed candidate at its original site", () => {
+  const candidate = finding({ axes: ["A6"] });
+  const transferred = finding({
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, path: "src/other.ts", startLine: 8, endLine: 8 },
+  });
+  const f = fixture({ A6: [candidate] });
+  f.complete();
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A6:1", "confirmed"),
+  });
+
+  const restored = analysis([candidate]);
+  expect(f.gate.confirmedRestorations(restored)).toEqual([{ candidate: "A6:1", findingIndex: 0 }]);
+  expect(f.gate.adjudicationStatus(restored)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+
+  // A later attribution correction may repair the same location's attribution
+  // and anchors, but cannot move the confirmed root cause to another site.
+  const sameLocation = finding({
+    ...candidate,
+    attribution: {
+      ...candidate.attribution,
+      causalPath: "The added trim dereferences the nullable input.",
+      anchors: [{ revision: "mergeBase", path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a - b;" }],
+    },
+  });
+  expect(f.gate.candidateMatches(analysis([sameLocation]))).toEqual([{ candidate: "A6:1", findingIndex: 0 }]);
+  expect(f.gate.adjudicationStatus(analysis([sameLocation]))).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+
+  const moved = analysis([transferred]);
+  expect(f.gate.candidateMatches(moved)).toEqual([]);
+  expect(f.gate.adjudicationStatus(moved)).toMatchObject({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    missingCounterchecks: ["A6:1"],
+  });
+  expect(() => f.gate.assertAdjudicated(moved)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("merged revision confirmation", () => {
+  const headReport = finding({
+    axes: ["A2"],
+    evidence: {
+      ...baseFinding.evidence,
+      revision: "head",
+      path: "src/app.ts",
+      startLine: 2,
+      endLine: 2,
+      quote: "  return a - b;",
+    },
+  });
+  const baseReport = finding({
+    ...headReport,
+    axes: ["A6"],
+    evidence: { ...headReport.evidence, revision: "base" },
+  });
+  const mergedHead = finding({ ...headReport, axes: ["A2", "A6"] });
+  const mergedBase = finding({ ...headReport, axes: ["A2", "A6"], evidence: baseReport.evidence });
+  const f = fixture({ A2: [headReport], A6: [baseReport] });
+  f.complete();
+
+  const dismissed = analysis([], "APPROVED");
+  expect(f.gate.adjudicationStatus(dismissed)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:1"],
+  });
+
+  // The canonical request sent to the check child is the actual payload contract.
+  const task: Record<string, unknown> = {
+    id: "C1",
+    description: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    inheritContext: "none",
+  };
+  const args = { agent: "critic", tasks: [task] };
+  expect(f.gate.canonicalizeTaskArgs("merged-revision-confirm", args)).toBeUndefined();
+  const assignment = task.assignment as string;
+  const candidateLine = assignment.split("\n").find((line) => line.startsWith("Candidate: "));
+  if (candidateLine === undefined) throw new Error("canonical countercheck payload has no candidate line");
+  const candidatePayload = JSON.parse(candidateLine.slice("Candidate: ".length)) as {
+    readonly evidence?: { readonly revision?: string };
+  };
+  expect(candidatePayload.evidence?.revision).toBe("head");
+  expect(JSON.stringify(candidatePayload)).not.toContain('"revision":"base"');
+
+  f.gate.completeTaskCall("merged-revision-confirm", {
+    content: [{ type: "text", text: secret }],
+    details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "job", type: "task" } },
+  });
+  const childId = "0-Session123.30-C1";
+  const lifecycle = (status: string) =>
+    f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status });
+  lifecycle("started");
+  f.gate.observeProgress({
+    agent: "critic",
+    assignment,
+    progress: {
+      id: childId,
+      agent: "critic",
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: countercheckSubmission("A2:1", "confirmed") }] },
+    },
+  });
+  lifecycle("completed");
+  expect(f.gate.completedCounterchecks(dismissed)).toEqual([{ candidate: "A2:1", outcome: "confirmed" }]);
+
+  // The revision actually sent in the confirmation request may restore.
+  const restored = analysis([mergedHead]);
+  expect(f.gate.confirmedRestorations(restored)).toEqual([{ candidate: "A2:1", findingIndex: 0 }]);
+  expect(
+    checkAdjudicationRestoration(
+      dismissed,
+      restored,
+      ["A2:1"],
+      f.gate.confirmedRestorations(restored),
+      f.gate.candidateMatches(dismissed),
+    ),
+  ).toBe(true);
+  expect(f.gate.adjudicationStatus(restored)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(restored)).not.toThrow();
+
+  // Merging A6's base report into the same candidate never authorizes restoring
+  // a revision the confirmation request did not send.
+  const replacement = analysis([mergedBase]);
+  expect(f.gate.confirmedRestorations(replacement)).toEqual([]);
+  expect(f.gate.candidateMatches(replacement)).toEqual([]);
+  expect(
+    checkAdjudicationRestoration(
+      dismissed,
+      replacement,
+      ["A2:1"],
+      f.gate.confirmedRestorations(replacement),
+      f.gate.candidateMatches(dismissed),
+    ),
+  ).toBe(false);
+  expect(f.gate.adjudicationStatus(replacement)).toMatchObject({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    missingCounterchecks: ["A2:1"],
+  });
+  expect(() => f.gate.assertAdjudicated(replacement)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("unconfirmed unique citation correction still retains the candidate without refutation", () => {
+  const initial = finding({
+    title: "relocated citation",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/wrong.ts", startLine: 1, endLine: 1, quote: "  return a + b;" },
+  });
+  const corrected = finding({
+    ...initial,
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", startLine: 2, endLine: 2 },
+  });
+  const f = fixture({ A2: [initial] });
+  f.complete();
+  const final = analysis([corrected]);
+  expect(f.gate.candidateMatches(final)).toEqual([{ candidate: "A2:1", findingIndex: 0 }]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#97-red: own-axis A2 and A6 submissions for the same root finding merge and pass adjudication", () => {
+  const citation = { ...baseFinding.evidence, path: "src/app.ts", quote: "  return a - b;" };
+  const a2 = finding({ axes: ["A2"], evidence: citation });
+  const a6 = finding({ axes: ["A6"], evidence: citation });
+  const merged = finding({ axes: ["A2", "A6"], evidence: citation });
+  const f = fixture({ A2: [a2], A6: [a6] });
+  f.complete();
+  const final = analysis([merged]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#97-red: own-axis A2 and A6 submissions for the same root finding can be refuted without a title conflict", () => {
+  const citation = { ...baseFinding.evidence, path: "src/app.ts", quote: "  return a - b;" };
+  const a2 = finding({ axes: ["A2"], evidence: citation });
+  const a6 = finding({ axes: ["A6"], evidence: citation });
+  const f = fixture({ A2: [a2], A6: [a6] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  const status = f.gate.adjudicationStatus(final);
+  expect(status).toMatchObject({ satisfied: false, reason: "countercheck_incomplete", conflicted: false });
+  const missing = steerableCounterchecks(status);
+  expect(missing).toHaveLength(1);
+  const key = missing[0]!;
+  countercheck(f, {
+    id: "C1",
+    assignment: `countercheck ${key} strongest unresolved hypothesis.`,
+    data: countercheckSubmission(key, "refuted"),
+  });
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+const ATTRIBUTION_DIGEST = "0123456789abcdef".repeat(4);
+
+type AttributionCheckRegistration = string | { readonly digest: string; readonly assignment: string };
+
+function registerAttributionChecks(gate: ReviewCriticEvidence, entries: readonly AttributionCheckRegistration[]): void {
+  (gate.requireAttributionChecks as unknown as (values: readonly AttributionCheckRegistration[]) => void)(entries);
+}
+
+type CompletedAttributionCheck = {
+  readonly outcome: "confirmed" | "refuted";
+  readonly evidence: readonly AttributionIndependentEvidence[];
+};
+
+function independentCitation(overrides: Partial<AttributionIndependentEvidence> = {}): AttributionIndependentEvidence {
+  return { revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a - b;", ...overrides };
+}
+
+function malformedCitation(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { ...independentCitation(), ...overrides };
+}
+
+interface AttributionCheckDataOptions {
+  readonly witnessDigest?: string;
+  readonly evidence?: unknown;
+  readonly rationale?: string;
+  readonly findings?: unknown;
+  readonly coverage?: unknown;
+  readonly limitations?: unknown;
+  readonly checkExtra?: Record<string, unknown>;
+  readonly dataExtra?: Record<string, unknown>;
+}
+
+function attributionCheckData(
+  digest: string,
+  outcome: "confirmed" | "refuted" | "unresolved" = "confirmed",
+  options: AttributionCheckDataOptions = {},
+): Record<string, unknown> {
+  return {
+    findings: options.findings ?? [],
+    coverage: options.coverage ?? { "attribution-check": `Checked ${digest}.` },
+    ...(options.limitations === undefined ? {} : { limitations: options.limitations }),
+    attributionCheck: {
+      witnessDigest: options.witnessDigest ?? digest,
+      outcome,
+      evidence: options.evidence ?? [independentCitation()],
+      rationale: options.rationale ?? "Pinned source lines support the causal attribution.",
+      ...(options.checkExtra ?? {}),
+    },
+    ...(options.dataExtra ?? {}),
+  };
+}
+
+function withoutFields(value: object, ...fields: string[]): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const [field, entry] of Object.entries(value)) copy[field] = entry;
+  for (const field of fields) delete copy[field];
+  return copy;
+}
+
+interface AttributionTaskOptions {
+  readonly digest?: string;
+  readonly id?: string;
+  readonly assignment?: string;
+  readonly inheritContext?: string | null;
+  readonly agent?: string;
+  readonly register?: readonly AttributionCheckRegistration[] | false;
+  readonly schedule?: boolean;
+  readonly observe?: boolean;
+  readonly childId?: string;
+  readonly progressStatus?: string;
+  readonly lifecycleStatus?: string;
+  readonly data?: unknown;
+  readonly yielded?: unknown;
+  readonly topAssignment?: string;
+  readonly context?: string;
+}
+
+function attributionTask(f: ReturnType<typeof fixture>, options: AttributionTaskOptions = {}) {
+  const digest = options.digest ?? ATTRIBUTION_DIGEST;
+  const id = options.id ?? "AT1";
+  const assignment = options.assignment ?? `attribution-check ${digest}`;
+  const callId = `attribution-${id}`;
+  const childId = options.childId ?? `0-Session123.40-${id}`;
+  if (options.register !== false) registerAttributionChecks(f.gate, options.register ?? [digest]);
+  const task: Record<string, unknown> = { id, description: `Task ${id}`, assignment };
+  if (options.inheritContext !== null) task.inheritContext = options.inheritContext ?? "none";
+  f.gate.observeSession({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: callId,
+    args: {
+      agent: options.agent ?? "critic",
+      ...(options.context === undefined ? {} : { context: options.context }),
+      tasks: [task],
+    },
+  } as unknown as AgentSessionEvent);
+  if (options.schedule !== false)
+    f.gate.observeSession({
+      type: "tool_execution_end",
+      toolName: "task",
+      toolCallId: callId,
+      result: {
+        content: [{ type: "text", text: secret }],
+        details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "job", type: "task" } },
+      },
+      isError: false,
+    } as unknown as AgentSessionEvent);
+  if (options.observe === false) return { digest, id, assignment, childId };
+  f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status: "started" });
+  f.gate.observeProgress({
+    index: 0,
+    agent: "critic",
+    agentSource: "project",
+    task: options.topAssignment ?? assignment,
+    assignment: options.topAssignment ?? assignment,
+    progress: {
+      id: childId,
+      agent: "critic",
+      status: options.progressStatus ?? "completed",
+      extractedToolData: {
+        yield: options.yielded ?? [{ status: "success", data: options.data ?? attributionCheckData(digest) }],
+      },
+    },
+  });
+  f.gate.observeLifecycle({
+    id: childId,
+    index: 0,
+    agent: "critic",
+    agentSource: "project",
+    status: options.lifecycleStatus ?? "completed",
+  });
+  return { digest, id, assignment, childId };
+}
+
+test("#272-attribution: a pre-registered fresh attribution check returns confirmed evidence after actual completion", () => {
+  const f = fixture();
+  f.complete();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+  const citation = independentCitation({ path: "./src/app.ts" });
+  attributionTask(f, {
+    register: false,
+    data: attributionCheckData(ATTRIBUTION_DIGEST, "confirmed", { evidence: [citation] }),
+  });
+  const expected: CompletedAttributionCheck = {
+    outcome: "confirmed",
+    evidence: [{ ...citation, path: "src/app.ts" }],
+  };
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toEqual(expected);
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST.toUpperCase())).toEqual(expected);
+});
+
+test("#272-attribution: unresolved returns no attribution and a later decisive check can resolve it", () => {
+  const f = fixture();
+  f.complete();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  attributionTask(f, { id: "AT1", register: false, data: attributionCheckData(ATTRIBUTION_DIGEST, "unresolved") });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+  attributionTask(f, { id: "AT2", register: false, data: attributionCheckData(ATTRIBUTION_DIGEST, "refuted") });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toEqual({
+    outcome: "refuted",
+    evidence: [independentCitation()],
+  });
+});
+
+test("#272-attribution: conflicting completed outcomes for one digest fail closed", () => {
+  const f = fixture();
+  f.complete();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  attributionTask(f, { id: "AT1", register: false, data: attributionCheckData(ATTRIBUTION_DIGEST, "confirmed") });
+  attributionTask(f, { id: "AT2", register: false, data: attributionCheckData(ATTRIBUTION_DIGEST, "refuted") });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+});
+
+test("#272-attribution: a check without actual success returns no attribution", () => {
+  for (const options of [
+    { lifecycleStatus: "failed" },
+    { lifecycleStatus: "aborted" },
+    { lifecycleStatus: "started" },
+    { progressStatus: "failed" },
+    { progressStatus: "aborted" },
+    { progressStatus: "running" },
+    { observe: false },
+  ] as const) {
+    const f = fixture();
+    f.complete();
+    f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+    attributionTask(f, { register: false, ...options });
+    expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+  }
+});
+
+test("#272-attribution: non-successful, empty, errored or placeholder yields return no attribution", () => {
+  const data = attributionCheckData(ATTRIBUTION_DIGEST);
+  const invalidYields = [
+    [{ status: "failed", data }],
+    [{ status: "aborted", data }],
+    [{ status: "success" }],
+    [{ status: "success", data: null }],
+    [{ status: "success", data, error: "failed" }],
+    [{ status: "success", data: "See message body." }],
+    [{ status: "success", data: { markdown: "See message body." } }],
+    [],
+  ] as const;
+  for (const yielded of invalidYields) {
+    const f = fixture();
+    f.complete();
+    f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+    attributionTask(f, { register: false, yielded });
+    expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+  }
+});
+
+test("#272-attribution: unregistered or malformed digests cannot bind and registration is idempotent", () => {
+  const unregistered = fixture();
+  unregistered.complete();
+  attributionTask(unregistered, { register: false });
+  expect(unregistered.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+  unregistered.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  expect(unregistered.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+
+  const malformed = fixture();
+  malformed.complete();
+  malformed.gate.requireAttributionChecks(["not-a-digest", "a".repeat(63)]);
+  attributionTask(malformed, { digest: "a".repeat(63), register: false, data: attributionCheckData("a".repeat(63)) });
+  expect(malformed.gate.attributionCheck("a".repeat(63))).toBeUndefined();
+
+  const repeated = fixture();
+  repeated.complete();
+  repeated.gate.requireAttributionChecks([ATTRIBUTION_DIGEST.toUpperCase(), ATTRIBUTION_DIGEST]);
+  attributionTask(repeated, { register: false });
+  expect(repeated.gate.attributionCheck(ATTRIBUTION_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: [independentCitation()],
+  });
+});
+
+test.each([
+  ["unrelated followup", "Review the attribution witness."],
+  ["digest on a later line", `Review first.\nattribution-check ${ATTRIBUTION_DIGEST}`],
+  ["prefixed token", `refutation attribution-check ${ATTRIBUTION_DIGEST}`],
+] as const)("#272-attribution: a %s assignment cannot bind an attribution check", (_name, assignment) => {
+  const f = fixture();
+  f.complete();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  attributionTask(f, { register: false, assignment, data: attributionCheckData(ATTRIBUTION_DIGEST) });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+});
+
+test("#272-attribution: the trimmed first line binds the digest with optional trailing instructions", () => {
+  const f = fixture();
+  f.complete();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  attributionTask(f, {
+    register: false,
+    assignment: `  attribution-check ${ATTRIBUTION_DIGEST} investigate the witness\nExtra context ignored.`,
+  });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: [independentCitation()],
+  });
+});
+
+test.each([
+  ["missing inheritContext", { inheritContext: null }],
+  ["bounded context", { inheritContext: "bounded" }],
+  ["full context", { inheritContext: "full" }],
+  ["non-critic agent", { agent: "executor" }],
+] as const)("#272-attribution: a %s task is not a fresh independent attribution check", (_name, options) => {
+  const f = fixture();
+  f.complete();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  attributionTask(f, { register: false, ...options });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+});
+
+test("#272-attribution: a child completion without a matching request cannot satisfy an attribution check", () => {
+  const f = fixture();
+  f.complete();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  const childId = "0-Session123.50-AX";
+  f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status: "started" });
+  f.gate.observeProgress({
+    agent: "critic",
+    assignment: `attribution-check ${ATTRIBUTION_DIGEST}`,
+    progress: {
+      id: childId,
+      agent: "critic",
+      status: "completed",
+      extractedToolData: { yield: [{ status: "success", data: attributionCheckData(ATTRIBUTION_DIGEST) }] },
+    },
+  });
+  f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status: "completed" });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+});
+
+test("#272-attribution: counterchecks and attribution checks never substitute for each other", () => {
+  const final = analysis([], "APPROVED");
+  const attributionOnly = fixture({ A2: [finding()] });
+  attributionOnly.complete();
+  attributionOnly.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  attributionTask(attributionOnly, { register: false });
+  expect(attributionOnly.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeDefined();
+  expect(() => attributionOnly.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  const disguisedCountercheck = fixture({ A2: [finding()] });
+  disguisedCountercheck.complete();
+  disguisedCountercheck.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  attributionTask(disguisedCountercheck, {
+    register: false,
+    data: {
+      ...attributionCheckData(ATTRIBUTION_DIGEST),
+      countercheck: { candidate: "A2:1", outcome: "refuted", evidence: "checked", residualImpact: "none" },
+    },
+  });
+  expect(disguisedCountercheck.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+  expect(() => disguisedCountercheck.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  const countercheckOnly = fixture({ A2: [finding()] });
+  countercheckOnly.complete();
+  countercheckOnly.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  countercheck(countercheckOnly);
+  expect(() => countercheckOnly.gate.assertAdjudicated(final)).not.toThrow();
+  expect(countercheckOnly.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+});
+
+test("#272-attribution: the child witnessDigest must match the bound request digest", () => {
+  const other = "f".repeat(64);
+  const f = fixture();
+  f.complete();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST, other]);
+  attributionTask(f, { register: false, digest: ATTRIBUTION_DIGEST, data: attributionCheckData(other) });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+  expect(f.gate.attributionCheck(other)).toBeUndefined();
+});
+
+test("#272-attribution: a minimal attributionCheck data object without coverage is accepted", () => {
+  const f = fixture();
+  f.complete();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  attributionTask(f, {
+    register: false,
+    data: { attributionCheck: attributionCheckData(ATTRIBUTION_DIGEST).attributionCheck },
+  });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: [independentCitation()],
+  });
+});
+
+test("#272-attribution: malformed attributionCheck objects, evidence entries and top-level keys are rejected", () => {
+  const base = attributionCheckData(ATTRIBUTION_DIGEST);
+  const check = base.attributionCheck as Record<string, unknown>;
+  const cases: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+    ["missing attributionCheck", withoutFields(base, "attributionCheck")],
+    ["extra top-level key", { ...base, extra: true }],
+    ["missing rationale", { ...base, attributionCheck: withoutFields(check, "rationale") }],
+    ["extra attributionCheck key", { ...base, attributionCheck: { ...check, extra: true } }],
+    ["wrong witnessDigest", { ...base, attributionCheck: { ...check, witnessDigest: "f".repeat(64) } }],
+    [
+      "malformed witnessDigest",
+      { ...base, attributionCheck: { ...check, witnessDigest: ATTRIBUTION_DIGEST.slice(1) } },
+    ],
+    ["invalid outcome", { ...base, attributionCheck: { ...check, outcome: "maybe" } }],
+    ["empty evidence", { ...base, attributionCheck: { ...check, evidence: [] } }],
+    ["non-array evidence", { ...base, attributionCheck: { ...check, evidence: "none" } }],
+    [
+      "evidence missing endLine",
+      { ...base, attributionCheck: { ...check, evidence: [withoutFields(independentCitation(), "endLine")] } },
+    ],
+    ["evidence extra key", { ...base, attributionCheck: { ...check, evidence: [malformedCitation({ extra: true })] } }],
+    [
+      "unsupported evidence revision",
+      { ...base, attributionCheck: { ...check, evidence: [malformedCitation({ revision: "worktree" })] } },
+    ],
+    [
+      "absolute evidence path",
+      { ...base, attributionCheck: { ...check, evidence: [independentCitation({ path: "/src/app.ts" })] } },
+    ],
+    [
+      "traversal evidence path",
+      { ...base, attributionCheck: { ...check, evidence: [independentCitation({ path: "../app.ts" })] } },
+    ],
+    [
+      "colon evidence path",
+      { ...base, attributionCheck: { ...check, evidence: [independentCitation({ path: "src:app.ts" })] } },
+    ],
+    [
+      "backslash evidence path",
+      { ...base, attributionCheck: { ...check, evidence: [independentCitation({ path: "src\\app.ts" })] } },
+    ],
+    ["zero startLine", { ...base, attributionCheck: { ...check, evidence: [independentCitation({ startLine: 0 })] } }],
+    [
+      "reversed range",
+      { ...base, attributionCheck: { ...check, evidence: [independentCitation({ startLine: 3, endLine: 2 })] } },
+    ],
+    [
+      "range over 101 lines",
+      { ...base, attributionCheck: { ...check, evidence: [independentCitation({ startLine: 1, endLine: 102 })] } },
+    ],
+    ["blank quote", { ...base, attributionCheck: { ...check, evidence: [independentCitation({ quote: "  " })] } }],
+    ["empty rationale", { ...base, attributionCheck: { ...check, rationale: "  " } }],
+    ["findings not array", { ...base, findings: "none" }],
+    ["empty coverage", { ...base, coverage: {} }],
+    ["string coverage", { ...base, coverage: "Checked." }],
+    ["invalid limitations", { ...base, limitations: "none" }],
+  ];
+  for (const [_name, data] of cases) {
+    const f = fixture();
+    f.complete();
+    f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+    attributionTask(f, { register: false, data });
+    expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+  }
+});
+
+test("#272-attribution: attribution evidence keys, ranges, quotes and rationale honor their caps", () => {
+  const boundary = fixture();
+  boundary.complete();
+  boundary.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  const boundaryEvidence = [
+    independentCitation({
+      path: "a".repeat(512),
+      startLine: 1,
+      endLine: 101,
+      quote: "q".repeat(2048),
+    }),
+    independentCitation(),
+    independentCitation(),
+    independentCitation(),
+  ];
+  attributionTask(boundary, {
+    register: false,
+    data: attributionCheckData(ATTRIBUTION_DIGEST, "confirmed", {
+      evidence: boundaryEvidence,
+      rationale: "r".repeat(512),
+      witnessDigest: ATTRIBUTION_DIGEST.toUpperCase(),
+    }),
+  });
+  expect(boundary.gate.attributionCheck(ATTRIBUTION_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: boundaryEvidence.map((item) => ({ ...item })),
+  });
+
+  const base = attributionCheckData(ATTRIBUTION_DIGEST);
+  const check = base.attributionCheck as Record<string, unknown>;
+  const overCap = [
+    { ...base, attributionCheck: { ...check, evidence: [...boundaryEvidence, independentCitation()] } },
+    { ...base, attributionCheck: { ...check, evidence: [independentCitation({ startLine: 1, endLine: 102 })] } },
+    { ...base, attributionCheck: { ...check, evidence: [independentCitation({ path: "a".repeat(513) })] } },
+    { ...base, attributionCheck: { ...check, evidence: [independentCitation({ quote: "q".repeat(2049) })] } },
+    { ...base, attributionCheck: { ...check, rationale: "r".repeat(513) } },
+  ];
+  for (const data of overCap) {
+    const f = fixture();
+    f.complete();
+    f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+    attributionTask(f, { register: false, data });
+    expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toBeUndefined();
+  }
+});
+
+test("#272-attribution: attribution-check request and registration caps fail closed", () => {
+  const overflowing = fixture();
+  overflowing.complete();
+  overflowing.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  overflowing.gate.observeSession({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: "bulk-attribution",
+    args: {
+      agent: "critic",
+      tasks: Array.from({ length: 513 }, (_, index) => ({
+        id: `AW${index + 1}`,
+        inheritContext: "none",
+        assignment: `attribution-check ${ATTRIBUTION_DIGEST}`,
+      })),
+    },
+  } as unknown as AgentSessionEvent);
+  expect(overflowing.gate.adjudicationStatus(analysis([])).reason).toBe("ledger_overflow");
+
+  const capped = fixture();
+  capped.complete();
+  const digests = Array.from({ length: 513 }, (_, index) => (index + 1).toString(16).padStart(64, "0"));
+  capped.gate.requireAttributionChecks(digests);
+  const last = digests[512]!;
+  attributionTask(capped, { digest: last, register: false, data: attributionCheckData(last) });
+  expect(capped.gate.attributionCheck(last)).toBeUndefined();
+});
+
+test("#272-attribution: detected LLM attribution results stay out of critic diagnostics", () => {
+  const f = fixture();
+  f.complete();
+  const expected = f.gate.summary();
+  f.gate.requireAttributionChecks([ATTRIBUTION_DIGEST]);
+  attributionTask(f, {
+    register: false,
+    data: attributionCheckData(ATTRIBUTION_DIGEST, "confirmed", {
+      evidence: [independentCitation({ quote: `quote ${secret}` })],
+      rationale: `rationale ${secret}`,
+    }),
+  });
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: [independentCitation({ quote: `quote ${secret}` })],
+  });
+  expect(f.gate.summary()).toEqual(expected);
+  const observer = new ReviewDiagnosticsObserver(() => {});
+  observer.setCriticEvidence(f.gate.summary());
+  expect(JSON.stringify(parseReviewExecutionDiagnostics(observer.snapshot()))).not.toContain(secret);
+});
+
+const REFUSED_SDK_TASK_RESULT = {
+  content: [{ type: "text", text: "Task spawn gate rejected this batch: a spawn plan is required." }],
+  details: { projectAgentsDir: null, results: [], totalDurationMs: 0 },
+} as const;
+
+function refusedTaskCall(f: ReturnType<typeof fixture>, toolCallId: string, assignment: string, taskId: string): void {
+  f.gate.observeSession({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId,
+    args: {
+      agent: "critic",
+      tasks: [{ id: taskId, description: `Task ${taskId}`, inheritContext: "none", assignment }],
+    },
+  } as unknown as AgentSessionEvent);
+  f.gate.observeSession({
+    type: "tool_execution_end",
+    toolName: "task",
+    toolCallId,
+    result: REFUSED_SDK_TASK_RESULT,
+    isError: false,
+  } as unknown as AgentSessionEvent);
+}
+
+test("#404-red: same-title distinct findings retained together are judged separately without a title conflict", () => {
+  const first = finding({
+    title: "shared title",
+    explanation: "The function named add returns a subtraction.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/first.ts", quote: "  return a - b;" },
+  });
+  const second = finding({
+    title: "shared title",
+    explanation: "The function named add reports no error for invalid input.",
+    action: "Report the invalid operation.",
+    axes: ["A4"],
+    evidence: { ...baseFinding.evidence, path: "src/second.ts", quote: "  throw new Error('invalid');" },
+  });
+  const f = fixture({ A2: [first], A4: [second] });
+  f.complete();
+  const final = analysis([first, second], "CHANGES_REQUESTED");
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#404-red: a host-requested quote correction retains the candidate without requiring refutation", () => {
+  const initial = finding({ evidence: { ...baseFinding.evidence, quote: "return a - b;" } });
+  const f = fixture({ A2: [initial] });
+  f.complete();
+  // The coordinator only replaces the citation quote the host rejected; the defect itself is unchanged.
+  const corrected = finding({ evidence: { ...baseFinding.evidence, quote: "  return a - b;" } });
+  const final = analysis([corrected]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#1066: a host-requested evidence path and range correction retains the candidate without refutation", () => {
+  const initial = finding({
+    evidence: { ...baseFinding.evidence, path: "src/wrong.ts", startLine: 1, endLine: 1, quote: "return a - b;" },
+  });
+  const f = fixture({ A2: [initial] });
+  f.complete();
+  // The defect is unchanged; only its mutable citation path and range were corrected.
+  const corrected = finding({
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a - b;" },
+  });
+  const final = analysis([corrected]);
+  expect(f.gate.candidateMatches(final)).toEqual([{ candidate: "A2:1", findingIndex: 0 }]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#1076: identical claims in different files stay separate and require their own countercheck", () => {
+  const first = finding({ evidence: { ...baseFinding.evidence, path: "src/a.ts" } });
+  const second = finding({ evidence: { ...baseFinding.evidence, path: "src/b.ts" } });
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([first]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: ["A2:2"],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    id: "C2",
+    assignment: "countercheck A2:2 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:2", "refuted"),
+  });
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#1076: identical claims in different files retained together stay satisfied without a title conflict", () => {
+  const first = finding({ evidence: { ...baseFinding.evidence, path: "src/a.ts" } });
+  const second = finding({ evidence: { ...baseFinding.evidence, path: "src/b.ts" } });
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([first, second]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#1076: ambiguous logical matches with two candidates and one finding fail closed", () => {
+  const first = finding({ evidence: { ...baseFinding.evidence, path: "src/a.ts" } });
+  const second = finding({ evidence: { ...baseFinding.evidence, path: "src/b.ts" } });
+  const corrected = finding({ evidence: { ...baseFinding.evidence, path: "src/c.ts" } });
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([corrected]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  countercheck(f, {
+    id: "C2",
+    assignment: "countercheck A2:2 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:2", "refuted"),
+  });
+  expect(f.gate.adjudicationStatus(final)).toMatchObject({ satisfied: false, conflicted: true });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("independent same-file sites with identical claims remain separate A6 candidates", () => {
+  const first = finding({
+    severity: "P2",
+    blocking: true,
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", startLine: 10, endLine: 10, quote: "  return a - b;" },
+  });
+  const second = finding({
+    severity: "P2",
+    blocking: true,
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", startLine: 80, endLine: 80, quote: "  return b - a;" },
+  });
+  const sites = fixture({ A6: [first, second] });
+  sites.complete();
+
+  const retained = analysis([first, second]);
+  expect(sites.gate.candidateMatches(retained)).toEqual([
+    { candidate: "A6:1", findingIndex: 0 },
+    { candidate: "A6:2", findingIndex: 1 },
+  ]);
+  expect(sites.gate.adjudicationStatus(retained)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => sites.gate.assertAdjudicated(retained)).not.toThrow();
+
+  const dismissed = analysis([], "APPROVED");
+  expect(sites.gate.adjudicationStatus(dismissed)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A6:1", "A6:2"],
+  });
+  expect(() => sites.gate.assertAdjudicated(dismissed)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  countercheck(sites, {
+    id: "C1",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A6:1", "refuted"),
+  });
+  expect(sites.gate.completedCounterchecks(dismissed)).toEqual([{ candidate: "A6:1", outcome: "refuted" }]);
+  expect(sites.gate.adjudicationStatus(dismissed)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A6:2"],
+  });
+  expect(() => sites.gate.assertAdjudicated(dismissed)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  countercheck(sites, {
+    id: "C2",
+    assignment: "countercheck A6:2 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A6:2", "refuted"),
+  });
+  expect(sites.gate.adjudicationStatus(dismissed)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => sites.gate.assertAdjudicated(dismissed)).not.toThrow();
+
+  // A host-requested quote correction on one citation still retains the candidate without refutation.
+  const quoteInitial = finding({
+    title: "quote correction",
+    explanation: "The host corrects only whitespace in the cited quote.",
+    action: "Use the host-confirmed quote.",
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", startLine: 10, endLine: 10, quote: "return a - b;" },
+  });
+  const quoteCorrected = finding({
+    ...quoteInitial,
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", startLine: 10, endLine: 10, quote: "  return a - b;" },
+  });
+  const quoted = fixture({ A6: [quoteInitial] });
+  quoted.complete();
+  const quoteFinal = analysis([quoteCorrected]);
+  expect(quoted.gate.candidateMatches(quoteFinal)).toEqual([{ candidate: "A6:1", findingIndex: 0 }]);
+  expect(quoted.gate.adjudicationStatus(quoteFinal)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => quoted.gate.assertAdjudicated(quoteFinal)).not.toThrow();
+
+  // A host-requested path and range correction still retains the candidate without refutation.
+  const rangeInitial = finding({
+    title: "range correction",
+    explanation: "The host corrects only the cited path and range.",
+    action: "Use the host-confirmed citation.",
+    axes: ["A6"],
+    evidence: { ...baseFinding.evidence, path: "src/wrong.ts", startLine: 1, endLine: 1, quote: "return a - b;" },
+  });
+  const rangeCorrected = finding({
+    ...rangeInitial,
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", startLine: 10, endLine: 10, quote: "return a - b;" },
+  });
+  const ranged = fixture({ A6: [rangeInitial] });
+  ranged.complete();
+  const rangeFinal = analysis([rangeCorrected]);
+  expect(ranged.gate.candidateMatches(rangeFinal)).toEqual([{ candidate: "A6:1", findingIndex: 0 }]);
+  expect(ranged.gate.adjudicationStatus(rangeFinal)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => ranged.gate.assertAdjudicated(rangeFinal)).not.toThrow();
+
+  // The same single root cause reported by A2 and A6 still merges into one retained finding.
+  const causeEvidence = {
+    ...baseFinding.evidence,
+    path: "src/app.ts",
+    startLine: 10,
+    endLine: 10,
+    quote: "  return a - b;",
+  };
+  const a2 = finding({
+    severity: "P2",
+    blocking: true,
+    title: "single cause",
+    explanation: "The same defect is reported from both axes.",
+    action: "Fix the single defect.",
+    axes: ["A2"],
+    evidence: causeEvidence,
+  });
+  const a6 = finding({ ...a2, axes: ["A6"] });
+  const merged = finding({ ...a2, axes: ["A2", "A6"] });
+  const crossAxis = fixture({ A2: [a2], A6: [a6] });
+  crossAxis.complete();
+  const crossFinal = analysis([merged]);
+  expect(crossAxis.gate.adjudicationStatus(crossFinal)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => crossAxis.gate.assertAdjudicated(crossFinal)).not.toThrow();
+});
+
+const SWAP_DIGEST = "a1".repeat(32);
+const SWAP_CANDIDATE_A_ASSIGNMENT = `attribution-check ${SWAP_DIGEST}\nCandidate A: add returns a subtraction at src/app.ts:2; verify candidate A only.`;
+const SWAP_CANDIDATE_B_ASSIGNMENT = `attribution-check ${SWAP_DIGEST}\nCandidate B: add drops the negative sign at src/other.ts:9; verify candidate B only.`;
+
+test("#404-red: matching only the witness digest cannot bind another candidate's body to the attribution check", () => {
+  const f = fixture();
+  f.complete();
+  registerAttributionChecks(f.gate, [{ digest: SWAP_DIGEST, assignment: SWAP_CANDIDATE_A_ASSIGNMENT }]);
+  attributionTask(f, {
+    id: "AT-wrong-body",
+    digest: SWAP_DIGEST,
+    register: false,
+    assignment: SWAP_CANDIDATE_B_ASSIGNMENT,
+    data: attributionCheckData(SWAP_DIGEST, "confirmed", {
+      rationale: "Candidate B witness verified against the shared changed call site.",
+    }),
+  });
+  expect(f.gate.attributionCheck(SWAP_DIGEST)).toBeUndefined();
+  attributionTask(f, {
+    id: "AT-right-body",
+    digest: SWAP_DIGEST,
+    register: false,
+    assignment: SWAP_CANDIDATE_A_ASSIGNMENT,
+    data: attributionCheckData(SWAP_DIGEST),
+  });
+  expect(f.gate.attributionCheck(SWAP_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: [independentCitation()],
+  });
+});
+
+const SHARED_CONTEXT_DIGEST = "4".repeat(64);
+const SHARED_CONTEXT_ASSIGNMENT = `attribution-check ${SHARED_CONTEXT_DIGEST}\nCandidate A: add returns a subtraction at src/app.ts:2.`;
+
+test("#404-red: SDK shared context cannot satisfy an independent attribution check", () => {
+  const f = fixture();
+  f.complete();
+  registerAttributionChecks(f.gate, [{ digest: SHARED_CONTEXT_DIGEST, assignment: SHARED_CONTEXT_ASSIGNMENT }]);
+  attributionTask(f, {
+    id: "AT-shared-context",
+    digest: SHARED_CONTEXT_DIGEST,
+    register: false,
+    assignment: SHARED_CONTEXT_ASSIGNMENT,
+    context: "Coordinator prior analysis and steering text shared with every child.",
+    data: attributionCheckData(SHARED_CONTEXT_DIGEST),
+  });
+  expect(f.gate.attributionCheck(SHARED_CONTEXT_DIGEST)).toBeUndefined();
+  attributionTask(f, {
+    id: "AT-fresh",
+    digest: SHARED_CONTEXT_DIGEST,
+    register: false,
+    assignment: SHARED_CONTEXT_ASSIGNMENT,
+    data: attributionCheckData(SHARED_CONTEXT_DIGEST),
+  });
+  expect(f.gate.attributionCheck(SHARED_CONTEXT_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: [independentCitation()],
+  });
+});
+
+test("#404-red: SDK shared context cannot satisfy a post-cohort independent countercheck", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  countercheck(f, {
+    id: "C-shared-context",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    context: "Coordinator prior analysis and steering text shared with every child.",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+const REFUSED_DIGEST = "9".repeat(64);
+const REFUSED_ASSIGNMENT = `attribution-check ${REFUSED_DIGEST}\nInspect candidate A witness at src/app.ts:2.`;
+
+test("#404-red: a refused SDK attribution request cannot be reused by another child with the same assignment", () => {
+  const f = fixture();
+  f.complete();
+  registerAttributionChecks(f.gate, [{ digest: REFUSED_DIGEST, assignment: REFUSED_ASSIGNMENT }]);
+  refusedTaskCall(f, "refused-attribution", REFUSED_ASSIGNMENT, "AT1");
+  attributionTask(f, {
+    id: "AT-other-work",
+    digest: REFUSED_DIGEST,
+    register: false,
+    inheritContext: "full",
+    assignment: REFUSED_ASSIGNMENT,
+    data: attributionCheckData(REFUSED_DIGEST),
+  });
+  expect(f.gate.attributionCheck(REFUSED_DIGEST)).toBeUndefined();
+  attributionTask(f, {
+    id: "AT-independent",
+    digest: REFUSED_DIGEST,
+    register: false,
+    assignment: REFUSED_ASSIGNMENT,
+    data: attributionCheckData(REFUSED_DIGEST),
+  });
+  expect(f.gate.attributionCheck(REFUSED_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: [independentCitation()],
+  });
+});
+
+test("#404-red: a refused SDK countercheck request cannot be reused by another child with the same assignment", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  const assignment = "countercheck A2:1 strongest unresolved hypothesis.";
+  refusedTaskCall(f, "refused-countercheck", assignment, "C1");
+  countercheck(f, {
+    id: "C-other-work",
+    assignment,
+    inheritContext: "full",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(f, {
+    id: "C-independent",
+    assignment,
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+function canonicalCountercheck(
+  f: ReturnType<typeof fixture>,
+  data: unknown = countercheckSubmission("A2:1", "refuted"),
+) {
+  const task: Record<string, unknown> = {
+    id: "C1",
+    description: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    inheritContext: "none",
+  };
+  const args = { agent: "critic", tasks: [task] };
+  expect(f.gate.canonicalizeTaskArgs("check-call", args)).toBeUndefined();
+  expect(task.assignment).toContain("Review axis A2.");
+  f.gate.completeTaskCall("check-call", {
+    content: [{ type: "text", text: secret }],
+    details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "job", type: "task" } },
+  });
+  const assignment = task.assignment as string;
+  const childId = "0-Session123.30-C1";
+  const lifecycle = (status: string) =>
+    f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status });
+  const progress = (status: string, payload: unknown = data) =>
+    f.gate.observeProgress({
+      agent: "critic",
+      assignment,
+      progress: {
+        id: childId,
+        agent: "critic",
+        status,
+        ...(status === "completed" ? { extractedToolData: { yield: [{ status: "success", data: payload }] } } : {}),
+      },
+    });
+  return { assignment, childId, lifecycle, progress };
+}
+
+test("#1057: canonical beforeToolCall check child latches its first terminal result across duplicate terminals", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  const check = canonicalCountercheck(f);
+  check.lifecycle("started");
+  check.progress("completed");
+  check.lifecycle("completed");
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+  // A duplicate progress terminal with another outcome and a duplicate lifecycle
+  // terminal must neither overwrite the latched refutation nor clear it.
+  check.progress("completed", countercheckSubmission("A2:1", "confirmed"));
+  check.lifecycle("completed");
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+  expect(f.gate.completedCounterchecks(final)).toEqual([{ candidate: "A2:1", outcome: "refuted" }]);
+});
+
+test("#1057: the first terminal result of a bound check child cannot be upgraded later", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  const check = canonicalCountercheck(f, countercheckSubmission("A2:1", "unresolved"));
+  check.lifecycle("started");
+  check.progress("completed");
+  check.lifecycle("completed");
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  check.progress("completed", countercheckSubmission("A2:1", "refuted"));
+  check.lifecycle("completed");
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test.each([
+  ["new started", (check: ReturnType<typeof canonicalCountercheck>) => check.lifecycle("started")],
+  ["second progress terminal", (check: ReturnType<typeof canonicalCountercheck>) => check.progress("failed")],
+  ["second lifecycle terminal", (check: ReturnType<typeof canonicalCountercheck>) => check.lifecycle("failed")],
+  ["pending regression", (check: ReturnType<typeof canonicalCountercheck>) => check.progress("pending")],
+  ["running regression", (check: ReturnType<typeof canonicalCountercheck>) => check.progress("running")],
+  ["lifecycle running regression", (check: ReturnType<typeof canonicalCountercheck>) => check.lifecycle("running")],
+] as const)("#1057: a reused check child with %s retires the request and cannot restore satisfaction", (_name, regress) => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  const check = canonicalCountercheck(f);
+  check.lifecycle("started");
+  check.progress("completed");
+  check.lifecycle("completed");
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+  regress(check);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  // The retired request cannot be restored by replaying a valid completion.
+  check.progress("completed", countercheckSubmission("A2:1", "refuted"));
+  check.lifecycle("completed");
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#1066: a rotated check task has its duplicate_policy stripped so the SDK cannot cancel a running check child", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const task: Record<string, unknown> = {
+    id: "C1",
+    description: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    inheritContext: "none",
+    duplicate_policy: "supersede",
+  };
+  const args = { agent: "critic", duplicate_policy: "supersede", tasks: [task] };
+  expect(f.gate.canonicalizeTaskArgs("check-call", args)).toBeUndefined();
+  expect(task).not.toHaveProperty("duplicate_policy");
+  expect(args).not.toHaveProperty("duplicate_policy");
+});
+
+test("#1066: initial and replacement task items never carry duplicate_policy to the SDK", () => {
+  const args = {
+    agent: "critic",
+    duplicate_policy: "supersede",
+    tasks: [
+      { id: "A1", inheritContext: "none", assignment: "Review axis A1.", duplicate_policy: "supersede" },
+      { id: "A2", inheritContext: "none", assignment: "Review axis A2.", duplicate_policy: "supersede" },
+    ],
+  };
+  stripTaskDuplicatePolicy(args);
+  expect(args).not.toHaveProperty("duplicate_policy");
+  for (const task of args.tasks) expect(task).not.toHaveProperty("duplicate_policy");
+});
+
+test("#1057: a bound attribution check child cannot overwrite its first terminal result", () => {
+  // A canonical attribution task is staged by its first-line digest and bound to its child.
+  const f = fixture();
+  f.complete();
+  const assignment = `attribution-check ${ATTRIBUTION_DIGEST}\nReview axis A2.\nVerify witness.`;
+  f.gate.requireAttributionChecks([{ digest: ATTRIBUTION_DIGEST, assignment }]);
+  const task: Record<string, unknown> = {
+    id: "AT1",
+    description: "AT1",
+    assignment: `attribution-check ${ATTRIBUTION_DIGEST}`,
+    inheritContext: "none",
+  };
+  const args = { agent: "critic", tasks: [task] };
+  expect(f.gate.canonicalizeTaskArgs("attribution-call", args)).toBeUndefined();
+  expect(task.assignment).toContain("Review axis A2.");
+  expect(task.assignment).toContain("attribution-check");
+  f.gate.completeTaskCall("attribution-call", {
+    content: [{ type: "text", text: secret }],
+    details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "job", type: "task" } },
+  });
+  const canonical = task.assignment as string;
+  const childId = "0-Session123.40-AT1";
+  const lifecycle = (status: string) =>
+    f.gate.observeLifecycle({ id: childId, index: 0, agent: "critic", agentSource: "project", status });
+  const observed = (data: unknown) =>
+    f.gate.observeProgress({
+      agent: "critic",
+      assignment: canonical,
+      progress: {
+        id: childId,
+        agent: "critic",
+        status: "completed",
+        extractedToolData: { yield: [{ status: "success", data }] },
+      },
+    });
+  lifecycle("started");
+  observed(attributionCheckData(ATTRIBUTION_DIGEST, "confirmed"));
+  lifecycle("completed");
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: [independentCitation()],
+  });
+  observed(attributionCheckData(ATTRIBUTION_DIGEST, "refuted"));
+  lifecycle("completed");
+  expect(f.gate.attributionCheck(ATTRIBUTION_DIGEST)).toEqual({
+    outcome: "confirmed",
+    evidence: [independentCitation()],
+  });
+});

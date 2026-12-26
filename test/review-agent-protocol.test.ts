@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
-import { REVIEW_RESULT_ERROR_CODES, ReviewResultError } from "../src/review/analysis.js";
+import {
+  nativeAnalysisDigest,
+  parseNativeReviewAnalysis,
+  REVIEW_RESULT_ERROR_CODES,
+  ReviewResultError,
+} from "../src/review/analysis.js";
 import {
   encodeReviewAgentFrame,
   parseReviewAgentMessage,
@@ -636,6 +641,236 @@ test("result digests bind the rejection token so a replay cannot swap the reject
   expect(parseReviewAgentMessage(message)).toEqual(message);
   expect(new ReviewAgentFrameDecoder().push(encodeReviewAgentFrame(message))).toEqual([message]);
   expect(() => parseReviewAgentMessage({ ...message, result: rejected(HEAD_REJECTED) })).toThrow("digest mismatch");
+});
+
+// #409: the v2 result envelope binds both admitted commits. Every mismatch variant keeps
+// its exact worker-visible diagnostic and field through the closed wire token and replay.
+const BINDING_HEAD = "1".repeat(40);
+const BINDING_BASE = "2".repeat(40);
+const BINDING_MERGE_BASE = "3".repeat(40);
+const BINDING_STALE_HEAD = "4".repeat(40);
+const BINDING_OTHER_SHA = "5".repeat(40);
+
+function boundAnalysis(overrides: Readonly<Record<string, unknown>> = {}): Record<string, unknown> {
+  return {
+    schemaVersion: 2,
+    headSha: BINDING_HEAD,
+    baseSha: BINDING_BASE,
+    verdict: "APPROVED",
+    summary: "No verified blocking defects.",
+    findings: [
+      {
+        severity: "P3",
+        title: "Admitted base attribution",
+        explanation: "The comparison cites the admitted base and its merge base.",
+        action: "Keep both revisions bound to the admitted commits.",
+        blocking: false,
+        axes: ["A2"],
+        evidence: {
+          revision: "base",
+          path: "src/binding.ts",
+          startLine: 1,
+          endLine: 1,
+          quote: "export const admitted = true;",
+        },
+        attribution: {
+          trigger: "The review compares a change against its admitted base.",
+          before: "The prior revision used the merge base for attribution.",
+          after: "The review attributes the change against the admitted base.",
+          causalPath: "Keep merge-base context separate from the admitted base commit.",
+          anchors: [
+            {
+              revision: "mergeBase",
+              path: "src/binding.ts",
+              startLine: 1,
+              endLine: 1,
+              quote: "export const admitted = false;",
+            },
+          ],
+        },
+      },
+    ],
+    verification: ["Inspected the admitted commit binding."],
+    limitations: [],
+    axes: {
+      A1: { verdict: "APPROVED", coverage: "A1: intent inspected." },
+      A2: { verdict: "APPROVED", coverage: "A2: binding inspected." },
+      A3: { verdict: "APPROVED", coverage: "A3: trust inspected." },
+      A4: { verdict: "APPROVED", coverage: "A4: tests inspected." },
+      A5: { verdict: "APPROVED", coverage: "A5: platform inspected." },
+      A6: { verdict: "APPROVED", coverage: "A6: product experience inspected." },
+    },
+    ...overrides,
+  };
+}
+
+function withoutBindingField(value: Record<string, unknown>, key: string): Record<string, unknown> {
+  const { [key]: _omitted, ...rest } = value;
+  return rest;
+}
+
+function bindingParseError(value: unknown): ReviewResultError {
+  try {
+    parseNativeReviewAnalysis(JSON.stringify(value), BINDING_HEAD, BINDING_BASE);
+  } catch (error) {
+    if (error instanceof ReviewResultError) return error;
+    throw error;
+  }
+  throw new Error("Expected a commit binding rejection");
+}
+
+const BINDING_REJECTIONS = [
+  { name: "missing headSha", value: withoutBindingField(boundAnalysis(), "headSha"), field: "headSha" as const },
+  { name: "missing baseSha", value: withoutBindingField(boundAnalysis(), "baseSha"), field: "baseSha" as const },
+  { name: "empty result object", value: {}, field: "headSha" as const },
+  { name: "malformed headSha string", value: { ...boundAnalysis(), headSha: "HeadSha" }, field: "headSha" as const },
+  { name: "malformed headSha type", value: { ...boundAnalysis(), headSha: 42 }, field: "headSha" as const },
+  {
+    name: "swapped admitted commits",
+    value: { ...boundAnalysis(), headSha: BINDING_BASE, baseSha: BINDING_HEAD },
+    field: "headSha" as const,
+  },
+  {
+    name: "admitted head returned as base",
+    value: { ...boundAnalysis(), baseSha: BINDING_HEAD },
+    field: "baseSha" as const,
+  },
+  {
+    name: "merge-base returned as admitted base",
+    value: { ...boundAnalysis(), baseSha: BINDING_MERGE_BASE },
+    field: "baseSha" as const,
+  },
+  {
+    name: "stale head after head change",
+    value: { ...boundAnalysis(), headSha: BINDING_STALE_HEAD },
+    field: "headSha" as const,
+  },
+  {
+    name: "unrelated valid head SHA",
+    value: { ...boundAnalysis(), headSha: BINDING_OTHER_SHA },
+    field: "headSha" as const,
+  },
+  {
+    name: "unrelated valid base SHA",
+    value: { ...boundAnalysis(), baseSha: BINDING_OTHER_SHA },
+    field: "baseSha" as const,
+  },
+  {
+    name: "stale head with malformed rest of envelope",
+    value: { schemaVersion: 2, headSha: BINDING_STALE_HEAD, baseSha: BINDING_BASE, findings: "malformed" },
+    field: "headSha" as const,
+  },
+  {
+    name: "merge-base with legacy schema",
+    value: { schemaVersion: 1, headSha: BINDING_HEAD, baseSha: BINDING_MERGE_BASE },
+    field: "baseSha" as const,
+  },
+];
+
+for (const { name, value, field } of BINDING_REJECTIONS) {
+  test(`commit binding rejection preserves ${field} for ${name} through protocol replay`, () => {
+    const error = bindingParseError(value);
+    expect(error.code).toBe("commit_binding");
+    expect(error.path).toBe(field);
+    expect(error.repairable).toBeFalse();
+    expect(error.message).toBe("Review result is not bound to the admitted commits");
+    const diagnostic = reviewResultRejectionDiagnostic(error);
+    const expectedToken = field === "baseSha" ? BASE_REJECTED : HEAD_REJECTED;
+    expect(diagnostic).toBe(expectedToken);
+    expect(parseReviewResultRejection(diagnostic)).toEqual({ rule: "commit_binding", field });
+    const negative = rejected(diagnostic);
+    expect(parseReviewAgentResult(negative)).toEqual(negative);
+    const digest = reviewAgentResultDigest(negative);
+    const message = {
+      version: 1 as const,
+      type: "result" as const,
+      attemptId: "claim-1",
+      descriptorDigest: "d".repeat(64),
+      agentIncarnation: "boot-1",
+      result: negative,
+      resultDigest: digest,
+    };
+    expect(parseReviewAgentMessage(message)).toEqual(message);
+    const frame = encodeReviewAgentFrame(message);
+    const decoded = new ReviewAgentFrameDecoder().push(frame);
+    expect(decoded).toEqual([message]);
+    // Negative replay: the same frame replays to the same closed cause and digest.
+    const replay = new ReviewAgentFrameDecoder().push(frame)[0]!;
+    if (replay.type !== "result") throw new Error("Expected a replayed result frame");
+    expect(parseReviewResultRejection(replay.result.diagnostic)).toEqual({ rule: "commit_binding", field });
+    expect(reviewAgentResultDigest(replay.result)).toBe(digest);
+    // A mismatched result token cannot reuse the original envelope digest to invent another cause.
+    const swapped = rejected(field === "baseSha" ? HEAD_REJECTED : BASE_REJECTED);
+    expect(() => parseReviewAgentMessage({ ...message, result: swapped })).toThrow("digest mismatch");
+    for (const invented of [INVALID_RESULT, "Review execution analysis_process_failed"]) {
+      expect(() => parseReviewAgentMessage({ ...message, result: rejected(invented) })).toThrow("digest mismatch");
+    }
+  });
+}
+
+test("malformed final result text cannot invent a commit binding field", () => {
+  for (const stdout of ["", "{", '{"headSha":', "[]", "null"]) {
+    let error: unknown;
+    try {
+      parseNativeReviewAnalysis(stdout, BINDING_HEAD, BINDING_BASE);
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(ReviewResultError);
+    if (!(error instanceof ReviewResultError)) throw new Error("Expected ReviewResultError");
+    expect(["not_json", "not_object"]).toContain(error.code);
+    expect(error.path).toBeUndefined();
+    expect(error.repairable).toBeTrue();
+    expect(reviewResultRejectionDiagnostic(error)).toBe(INVALID_RESULT);
+    expect(parseReviewResultRejection(reviewResultRejectionDiagnostic(error))).toEqual({ rule: "invalid_result" });
+  }
+});
+
+test("malformed commit binding paths cannot be promoted to a field cause", () => {
+  for (const path of [
+    undefined,
+    "",
+    "headSha.baseSha",
+    "headSha ",
+    "headSha\n",
+    "summary",
+    "findings[0].title",
+    "schemaVersion",
+  ] as const)
+    expect(reviewResultRejectionDiagnostic(new ReviewResultError("commit_binding", path))).toBe(INVALID_RESULT);
+  expect(reviewResultRejectionDiagnostic(new ReviewResultError("schema_version", "headSha"))).toBe(INVALID_RESULT);
+  expect(reviewResultRejectionDiagnostic(new ReviewResultError("missing_field", "baseSha"))).toBe(INVALID_RESULT);
+  expect(reviewResultRejectionDiagnostic(new ReviewResultError("commit_binding", "headSha"))).toBe(HEAD_REJECTED);
+  expect(reviewResultRejectionDiagnostic(new ReviewResultError("commit_binding", "baseSha"))).toBe(BASE_REJECTED);
+});
+
+test("a valid v2 result with six axes and a merge-base attribution anchor parses after rejection", () => {
+  const value = boundAnalysis();
+  const parsed = parseNativeReviewAnalysis(JSON.stringify(value), BINDING_HEAD, BINDING_BASE);
+  expect(parsed.schemaVersion).toBe(2);
+  expect(parsed.headSha).toBe(BINDING_HEAD);
+  expect(parsed.baseSha).toBe(BINDING_BASE);
+  expect(Object.keys(parsed.axes).sort()).toEqual(["A1", "A2", "A3", "A4", "A5", "A6"]);
+  expect(parsed.axes.A6.coverage).toBe("A6: product experience inspected.");
+  expect(parsed.findings[0]).toMatchObject({
+    blocking: false,
+    evidence: { revision: "base", path: "src/binding.ts", startLine: 1, endLine: 1 },
+    attribution: { anchors: [{ revision: "mergeBase", path: "src/binding.ts", startLine: 1, endLine: 1 }] },
+  });
+  expect(nativeAnalysisDigest(parsed)).toBe(
+    nativeAnalysisDigest(parseNativeReviewAnalysis(JSON.stringify(value), BINDING_HEAD, BINDING_BASE)),
+  );
+  let legacyError: unknown;
+  try {
+    parseNativeReviewAnalysis(JSON.stringify({ ...value, schemaVersion: 1 }), BINDING_HEAD, BINDING_BASE);
+  } catch (caught) {
+    legacyError = caught;
+  }
+  expect(legacyError).toBeInstanceOf(ReviewResultError);
+  if (!(legacyError instanceof ReviewResultError)) throw new Error("Expected ReviewResultError");
+  expect(legacyError.code).toBe("schema_version");
+  expect(legacyError.path).toBe("schemaVersion");
+  expect(reviewResultRejectionDiagnostic(legacyError)).toBe(INVALID_RESULT);
 });
 
 const MALFORMED_REJECTIONS = [

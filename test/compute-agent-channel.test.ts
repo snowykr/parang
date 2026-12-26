@@ -110,8 +110,9 @@ test("aborted writes release callers without releasing in-flight capacity or det
   await channel.close();
 });
 
-test("required capabilities include the review progress extension protocol", () => {
+test("required capabilities include the review progress extension and host preparation pool protocols", () => {
   expect(COMPUTE_REQUIRED_CAPABILITIES).toContain("review_progress_extension_v1");
+  expect(COMPUTE_REQUIRED_CAPABILITIES).toContain("host-preparation-pool-v1");
   expect(new Set(COMPUTE_REQUIRED_CAPABILITIES).size).toBe(COMPUTE_REQUIRED_CAPABILITIES.length);
 });
 

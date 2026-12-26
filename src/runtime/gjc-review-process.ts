@@ -7,7 +7,35 @@ import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "@gajae
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { setProjectDir } from "@gajae-code/utils/dirs";
-import { checkNativeReviewAnalysis } from "../review/analysis.js";
+import { checkNativeReviewAnalysis, type NativeReviewAnalysis, REVIEW_AXES } from "../review/analysis.js";
+import type { AttributionContext } from "../review/attribution.js";
+import {
+  type AttributionConfirmationTarget,
+  AttributionGateError,
+  AttributionMetadataError,
+  attributionConfirmationKeys,
+  attributionConfirmations,
+  attributionWitnesses,
+  checkAdjudicationRestoration,
+  classifyAttributionCandidates,
+  confirmedHostConfirmations,
+  eligibleAttributionSteering,
+  finalizeAttributionAnalysis,
+  independentConfirmationTargets,
+  matchAttributionCorrection,
+  parseReviewAttributionMetadataArgument,
+  type ReviewAttributionMetadata,
+  rebuildAttributionNarratives,
+  sameAttributionAnalysis,
+  validateReviewAttributionMetadata,
+} from "../review/attribution-gate.js";
+import { REVIEW_ATTRIBUTION_BUDGET } from "../review/change-inventory.js";
+import {
+  ReviewAdjudicationError,
+  type ReviewCandidateFindingMatch,
+  steerableCounterchecks,
+  stripTaskDuplicatePolicy,
+} from "./gjc-review-adjudication.js";
 import { ReviewDiagnosticsObserver } from "./gjc-review-diagnostics.js";
 import { REVIEW_CRITIC_EVIDENCE_ERROR, ReviewCriticEvidence } from "./gjc-review-evidence.js";
 import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
@@ -140,6 +168,60 @@ export function enterReviewCheckout(checkout: string): void {
 export interface ReviewProcessOptions {
   /** Critic watchdog limits; production uses `REVIEW_CRITIC_WATCHDOG_LIMITS`. */
   readonly watchdog?: Partial<ReviewCriticWatchdogLimits>;
+  /**
+   * Host-supplied PR attribution metadata only. The review process builds the
+   * checkout cwd and cancellation signal itself; preview tests may omit it.
+   */
+  readonly attributionContext?: ReviewAttributionMetadata;
+}
+
+function consequentialFinding(finding: NativeReviewAnalysis["findings"][number]): boolean {
+  return finding.blocking || finding.severity === "P0" || finding.severity === "P1";
+}
+
+function findingReviewAxis(finding: NativeReviewAnalysis["findings"][number] | undefined): string {
+  return finding?.axes.find((axis) => REVIEW_AXES.includes(axis)) ?? REVIEW_AXES[0];
+}
+
+const HOST = "[Parang review host]";
+const RETURN = "then return the final JSON object as your final message.";
+
+function attributionCheckAssignment(
+  digest: string,
+  index: number,
+  finding: NativeReviewAnalysis["findings"][number] | undefined,
+  witness: unknown,
+): string {
+  let details = "{}";
+  try {
+    details =
+      JSON.stringify({
+        index,
+        finding:
+          finding === undefined
+            ? undefined
+            : {
+                title: finding.title,
+                explanation: finding.explanation,
+                action: finding.action,
+                severity: finding.severity,
+                blocking: finding.blocking,
+                axes: finding.axes,
+                evidence: finding.evidence,
+                attribution: finding.attribution,
+              },
+        witness,
+      }) ?? "{}";
+  } catch {}
+  return `attribution-check ${digest}\nReview axis ${findingReviewAxis(finding)}.\nIndependently verify this single attribution witness against the admitted commits.\nCandidate: ${details.slice(0, 32_768)}`;
+}
+
+function attributionCheckSteeringMessage(targets: readonly AttributionConfirmationTarget[]): string {
+  return `${HOST} PR attribution validation needs independent semantic confirmation for ${targets
+    .map((target) => `findings[${target.index}] with assignment first line \`attribution-check ${target.digest}\``)
+    .join(
+      ", ",
+    )}. In ONE task call, launch a fresh independent critic attribution check for each listed witness digest only: agent critic, a distinct task id per digest, explicit inheritContext none, and an assignment whose first line is exactly one of those \`attribution-check <64-character hex witnessDigest>\` lines. After that first line, include only that candidate's current evidence and attribution witness as inspection instructions so the fresh critic can investigate it independently. Do not resume or steer an earlier critic. Keep the current analysis completely unchanged: do not add, remove, or edit any finding, evidence, attribution, narrative or verdict, and do not submit hostConfirmation. Await every check, ${RETURN}`;
 }
 
 export async function runReviewProcess(
@@ -154,6 +236,22 @@ export async function runReviewProcess(
   // this cached call keeps the guarantee if that import order is ever changed.
   const hardened = disableProcessDumpable();
   if (credentials !== undefined) detachReviewStdin();
+  let attributionMetadata: ReviewAttributionMetadata | undefined;
+  if (options.attributionContext !== undefined) {
+    try {
+      attributionMetadata = validateReviewAttributionMetadata(options.attributionContext);
+    } catch (error) {
+      if (error instanceof AttributionMetadataError) throw new ReviewConfigurationError(error.message);
+      throw error;
+    }
+    const admitted = admittedCommits(prompt);
+    if (
+      admitted === undefined ||
+      admitted.headSha.toLowerCase() !== attributionMetadata.headSha.toLowerCase() ||
+      admitted.baseSha.toLowerCase() !== attributionMetadata.baseSha.toLowerCase()
+    )
+      throw new ReviewConfigurationError("Review attribution metadata does not match the admitted commits");
+  }
   const diagnosticPath = process.env.PARANG_REVIEW_DIAGNOSTIC_PATH;
   const terminalSocket = process.env.PARANG_REVIEW_TERMINAL_SOCKET;
   // Host custody metadata is not model context, including the environment of model-invoked tools.
@@ -216,25 +314,40 @@ export async function runReviewProcess(
     () => session.getSubagentLifecycleStatuses(),
     (axes) => diagnostics?.observeAcceptedAxes(axes),
   );
-  // Before the initial five-axis cohort qualifies, steer/resume/pause/cancel are
-  // forbidden. A coordinator-only veto blocks them before the subagent tool executes,
-  // so the SDK emits pairing-only non-dispatched events and the gate can record
-  // recovery instead of latching a rejection for a side effect that never happened.
+  // Across the whole review, steer/resume/pause/cancel are forbidden for the coordinator:
+  // before the initial required-axis cohort qualifies they would interfere with initial
+  // critics, and afterwards they could manipulate an independent check child. A
+  // coordinator-only veto blocks them before the subagent tool executes, so the SDK emits
+  // pairing-only non-dispatched events and the gate can record recovery instead of
+  // latching a rejection for a side effect that never happened.
   const priorBeforeToolCall = session.agent.beforeToolCall;
-  const vetoPreCohortControl: NonNullable<typeof session.agent.beforeToolCall> = async (context, signal) => {
+  const priorAfterToolCall = session.agent.afterToolCall;
+  const vetoSubagentControl: NonNullable<typeof session.agent.beforeToolCall> = async (context, signal) => {
     // Compose the SDK's existing guard (lineage binding and TTSR) instead of replacing it.
     const guarded = priorBeforeToolCall ? await priorBeforeToolCall(context, signal) : undefined;
     if (guarded?.block) return guarded;
-    if (context.toolCall.name !== "subagent" || !criticEvidence.initialCohortPending()) return guarded;
+    if (context.toolCall.name === "task") {
+      stripTaskDuplicatePolicy(context.args);
+      const denied = criticEvidence.canonicalizeTaskArgs(context.toolCall.id, context.args);
+      if (denied?.block) return denied;
+      return guarded;
+    }
+    if (context.toolCall.name !== "subagent") return guarded;
     const action = context.args.action;
     if (action !== "steer" && action !== "resume" && action !== "pause" && action !== "cancel") return guarded;
+    if (criticEvidence.initialCohortPending())
+      return {
+        block: true,
+        reason:
+          "Subagent steer, resume, pause and cancel are blocked before dispatch until all six initial review axes have completed. Use list, inspect or await, or relaunch a failed axis with a fresh critic task.",
+      };
     return {
       block: true,
       reason:
-        "Subagent steer, resume, pause and cancel are blocked before dispatch until all five initial review axes have completed. Use list, inspect or await, or relaunch a failed axis with a fresh critic task.",
+        "Subagent steer, resume, pause and cancel are blocked before dispatch for the entire review, including independent countercheck and attribution-check children. Use list, inspect or await, or launch a fresh independent critic task.",
     };
   };
-  session.agent.beforeToolCall = vetoPreCohortControl;
+  session.agent.beforeToolCall = vetoSubagentControl;
   let aborted = false;
   let abortTask: Promise<void> | undefined;
   let abortRejected = false;
@@ -263,6 +376,15 @@ export async function runReviewProcess(
       abortSession();
     }
   };
+  const cleanupAfterToolCall: NonNullable<typeof session.agent.afterToolCall> = async (context, signal) => {
+    try {
+      return priorAfterToolCall ? await priorAfterToolCall(context, signal) : undefined;
+    } finally {
+      if (context.toolCall.name === "task")
+        observe(() => criticEvidence.completeTaskCall(context.toolCall.id, context.result));
+    }
+  };
+  session.agent.afterToolCall = cleanupAfterToolCall;
   // The gate's rule code reaches the diagnostics before the abort checkpoint.
   const gate = (action: () => void) =>
     observe(() => {
@@ -358,11 +480,54 @@ export async function runReviewProcess(
     diagnostics?.stage("prompt");
     const commits = admittedCommits(prompt);
     const readEvidence = reviewEvidenceReader(process.cwd(), evidenceAborter.signal);
+    const attributionContext: AttributionContext | undefined =
+      attributionMetadata === undefined
+        ? undefined
+        : {
+            cwd: process.cwd(),
+            repositoryId: attributionMetadata.repositoryId,
+            headSha: attributionMetadata.headSha,
+            baseSha: attributionMetadata.baseSha,
+            mergeBaseSha: attributionMetadata.mergeBaseSha,
+            signal: evidenceAborter.signal,
+          };
     // A repair may change only what it was asked to fix: the findings' count and
     // dispositions and the verdict stay those of the first result that passed the
     // result check. Before one does, only the finding count of the first readable
     // JSON is kept, unless the rule that failed was that list's own bound.
     let baseline: ReviewSubstance | undefined;
+    // Attribution repair is narrower than the generic result/citation repair:
+    // each failed candidate gets one chance to replace its witness or withdraw.
+    const attributionSteered = new Set<string>();
+    let attributionNarrativeRebuild = false;
+    // A consequential attribution_unproven candidate withdrawn or downgraded
+    // after its bounded correction can never be filtered into an approval.
+    let attributionUnprovenWithdrawn = false;
+    let pendingAttributionCorrection:
+      | {
+          readonly previous: NativeReviewAnalysis;
+          readonly failedIndices: readonly number[];
+          readonly unprovenConsequentialIndices: readonly number[];
+        }
+      | undefined;
+    // Independent semantic confirmation is requested once for every candidate
+    // that needs it; unresolved checks are handled as unproven afterwards.
+    let attributionChecksRequested = false;
+    // Each registered witness digest belongs to one candidate key; a digest
+    // shared by different candidate keys is ambiguous and fails closed.
+    const attributionCheckKeys = new Map<string, string | null>();
+    let pendingAttributionCheck:
+      | { readonly previous: NativeReviewAnalysis; readonly targets: readonly AttributionConfirmationTarget[] }
+      | undefined;
+    // A confirmed countercheck may restore only the candidates the host asked
+    // about; that restoration is the one allowed change to the fixed baseline.
+    let pendingAdjudicationRestoration:
+      | {
+          readonly requested: readonly string[];
+          readonly previous: NativeReviewAnalysis;
+          readonly matches: readonly ReviewCandidateFindingMatch[];
+        }
+      | undefined;
     /**
      * Idle, with no background completion still on its way to the coordinator:
      * `waitForIdle` does not cover a critic result queued for delivery, which
@@ -383,6 +548,13 @@ export async function runReviewProcess(
     type Step = { text: string } | { reason: ReviewSteeringReason; message: string; fail: () => never };
     const failWith = (message: string) => (): never => {
       throw new Error(`${message} after ${steering.turns} steering turns`);
+    };
+    const failUnprovenApproval = (): never => {
+      steering.unresolved = "attribution";
+      throw new AttributionGateError(
+        "unproven_consequential_approval",
+        "Unproven consequential finding cannot be filtered into an approval",
+      );
     };
     const critic = (reason: ReviewSteeringReason, message: string): Step => ({
       reason,
@@ -437,15 +609,73 @@ export async function runReviewProcess(
           fail: failWith("Review analysis result failed the host result check"),
         };
       }
+      if (pendingAttributionCorrection !== undefined) {
+        const correction = matchAttributionCorrection(
+          pendingAttributionCorrection.previous,
+          checked.analysis,
+          pendingAttributionCorrection.failedIndices,
+        );
+        if (
+          correction.ok &&
+          pendingAttributionCorrection.unprovenConsequentialIndices.some((index) =>
+            correction.withdrawnIndices.includes(index),
+          )
+        )
+          attributionUnprovenWithdrawn = true;
+        if (!correction.ok) {
+          if (attributionUnprovenWithdrawn && checked.analysis.verdict === "APPROVED") failUnprovenApproval();
+          steering.unresolved = "attribution";
+          throw new Error("Review attribution correction changed an unrelated finding or added a finding");
+        }
+        if (checked.analysis.findings.length < pendingAttributionCorrection.previous.findings.length)
+          attributionNarrativeRebuild = true;
+        pendingAttributionCorrection = undefined;
+        baseline = analysisSubstance(checked.analysis);
+      }
+      if (pendingAttributionCheck !== undefined) {
+        // A confirmation request is bound to the exact analysis whose witness
+        // digests were registered; any witness or finding change fails closed.
+        if (!sameAttributionAnalysis(pendingAttributionCheck.previous, checked.analysis)) {
+          steering.unresolved = "attribution";
+          throw new AttributionGateError(
+            "confirmation_analysis_changed",
+            "Review analysis changed while independent attribution confirmation was requested",
+          );
+        }
+        pendingAttributionCheck = undefined;
+      }
+      let invalidRestoration: ReviewSubstance | undefined;
+      const pendingRestoration = pendingAdjudicationRestoration;
+      if (pendingRestoration !== undefined) {
+        const confirmed = criticEvidence.confirmedRestorations(checked.analysis);
+        if (
+          checkAdjudicationRestoration(
+            pendingRestoration.previous,
+            checked.analysis,
+            pendingRestoration.requested,
+            confirmed,
+            pendingRestoration.matches,
+          )
+        ) {
+          pendingAdjudicationRestoration = undefined;
+          baseline = analysisSubstance(checked.analysis);
+        } else if (confirmed.some((match) => pendingRestoration.requested.includes(match.candidate))) {
+          // A requested candidate was restored together with an unrelated
+          // finding change; the general substance rule must reject that too.
+          invalidRestoration = baseline ?? analysisSubstance(pendingRestoration.previous);
+        }
+      }
       const substance = analysisSubstance(checked.analysis);
-      if (baseline && !sameSubstance(baseline, substance)) {
+      const changedBaseline =
+        baseline !== undefined && !sameSubstance(baseline, substance) ? baseline : invalidRestoration;
+      if (changedBaseline !== undefined) {
         const fail = failWith("Review analysis repair changed its findings or verdict");
         // One request to restore; a second change fails.
         if (steering.byReason.substance > 0) {
           steering.unresolved = "substance";
           fail();
         }
-        return { reason: "substance", message: steeringMessages.substance(baseline), fail };
+        return { reason: "substance", message: steeringMessages.substance(changedBaseline), fail };
       }
       if (!baseline?.checked) baseline = substance;
       const rejected = await rejectedEvidence(checked.analysis, readEvidence);
@@ -455,7 +685,150 @@ export async function runReviewProcess(
           message: steeringMessages.evidence(checked.analysis, rejected),
           fail: failWith("Review analysis finding evidence does not match the admitted source"),
         };
-      return { text };
+      // The adjudication ledger judges the coordinator's own checked candidates.
+      // Host attribution filtering below is not a model dismissal and is never
+      // re-fed to this check.
+      const adjudication = criticEvidence.adjudicationStatus(checked.analysis);
+      if (!adjudication.satisfied) {
+        const missing = steerableCounterchecks(adjudication);
+        if (missing.length > 0 && steering.byReason.adjudication === 0) {
+          pendingAdjudicationRestoration = {
+            requested: missing,
+            previous: checked.analysis,
+            matches: criticEvidence.candidateMatches(checked.analysis),
+          };
+          return {
+            reason: "adjudication",
+            message: steeringMessages.adjudication(missing),
+            fail: () => {
+              steering.unresolved = "adjudication";
+              throw new ReviewAdjudicationError("countercheck_incomplete");
+            },
+          };
+        }
+        if (steering.byReason.adjudication > 0) steering.unresolved = "adjudication";
+        throw new ReviewAdjudicationError(adjudication.reason ?? "countercheck_incomplete");
+      }
+      pendingAdjudicationRestoration = undefined;
+      const assertIndependentCounterEvidence = (analysis: NativeReviewAnalysis): void =>
+        criticEvidence.assertAdjudicated(analysis);
+      // Direct runReviewProcess preview tests omit host metadata; production
+      // reviewProcessMain always requires it and cannot take this branch.
+      if (attributionContext === undefined) {
+        assertIndependentCounterEvidence(checked.analysis);
+        return { text };
+      }
+      const witnesses = attributionWitnesses(checked.analysis);
+      const confirmations = attributionChecksRequested
+        ? attributionConfirmations(attributionContext, checked.analysis, attributionCheckKeys, (digest) =>
+            criticEvidence.attributionCheck(digest),
+          )
+        : undefined;
+      const classification = await classifyAttributionCandidates(checked.analysis, attributionContext, {
+        budget: REVIEW_ATTRIBUTION_BUDGET,
+        assertIndependentCounterEvidence,
+        ...(confirmations === undefined ? {} : { confirmations }),
+      });
+      const hostConfirmations =
+        confirmations === undefined ? undefined : confirmedHostConfirmations(classification.decisions, confirmations);
+      const hasHostConfirmation = hostConfirmations?.some((entry) => entry !== undefined) ?? false;
+      if (classification.failures.length === 0) {
+        if (attributionUnprovenWithdrawn && checked.analysis.verdict === "APPROVED") failUnprovenApproval();
+        if (attributionNarrativeRebuild) {
+          const rebuilt = rebuildAttributionNarratives(checked.analysis, {
+            assertRequiredEvidence: () => criticEvidence.assertAccepted(),
+            ...(hostConfirmations === undefined ? {} : { hostConfirmations }),
+          });
+          return { text: JSON.stringify(rebuilt) };
+        }
+        if (!hasHostConfirmation) return { text };
+        const confirmed = finalizeAttributionAnalysis(checked.analysis, classification.decisions, {
+          assertRequiredEvidence: () => criticEvidence.assertAccepted(),
+          ...(hostConfirmations === undefined ? {} : { hostConfirmations }),
+        });
+        if (confirmed.text === null)
+          throw new AttributionGateError(
+            "regenerated_result_invalid",
+            "Host-confirmed review analysis was not serialized for handoff",
+          );
+        return { text: confirmed.text };
+      }
+      const confirmationFailures = classification.failures.filter(
+        (failure) => failure.reason === "independent_confirmation_required",
+      );
+      // Independent confirmation results are final: a refuted, invalid or
+      // unresolved check is never reversed by the model's witness repair.
+      const correctionFailures = classification.failures.filter(
+        (failure) => !failure.reason.startsWith("independent_"),
+      );
+      if (
+        confirmationFailures.length > 0 &&
+        !attributionChecksRequested &&
+        steering.turns < REVIEW_STEERING_TURN_LIMIT
+      ) {
+        const targets = independentConfirmationTargets(checked.analysis, confirmationFailures);
+        if (targets.length > 0) {
+          criticEvidence.requireAttributionChecks(
+            targets.map((target) => ({
+              digest: target.digest,
+              assignment: attributionCheckAssignment(
+                target.digest,
+                target.index,
+                checked.analysis.findings[target.index],
+                witnesses[target.index],
+              ),
+            })),
+          );
+          attributionConfirmationKeys(targets, attributionCheckKeys);
+          attributionChecksRequested = true;
+          pendingAttributionCheck = { previous: checked.analysis, targets };
+          return {
+            reason: "attribution",
+            message: attributionCheckSteeringMessage(targets),
+            fail: failWith("Review finding independent attribution confirmation could not be completed"),
+          };
+        }
+      }
+      const eligible = eligibleAttributionSteering(correctionFailures, attributionSteered);
+      if (eligible.length > 0 && steering.turns < REVIEW_STEERING_TURN_LIMIT) {
+        for (const failure of eligible) attributionSteered.add(failure.key);
+        const unprovenConsequentialIndices = eligible
+          .filter((failure) => {
+            const finding = checked.analysis.findings[failure.index];
+            return failure.kind === "attribution_unproven" && finding !== undefined && consequentialFinding(finding);
+          })
+          .map((failure) => failure.index);
+        pendingAttributionCorrection = {
+          previous: checked.analysis,
+          failedIndices: eligible.map((failure) => failure.index),
+          unprovenConsequentialIndices,
+        };
+        return {
+          reason: "attribution",
+          message: steeringMessages.attribution(eligible),
+          fail: failWith("Review finding attribution could not be established"),
+        };
+      }
+      // Remaining pre-existing or unproven candidates are removed before handoff;
+      // verdicts and every narrative field are rebuilt from surviving findings.
+      let finalized: ReturnType<typeof finalizeAttributionAnalysis>;
+      try {
+        finalized = finalizeAttributionAnalysis(checked.analysis, classification.decisions, {
+          assertRequiredEvidence: () => criticEvidence.assertAccepted(),
+          ...(hostConfirmations === undefined ? {} : { hostConfirmations }),
+        });
+      } catch (error) {
+        if (error instanceof AttributionGateError && error.code === "unproven_consequential_approval")
+          steering.unresolved = "attribution";
+        throw error;
+      }
+      if (finalized.text === null)
+        throw new AttributionGateError(
+          "regenerated_result_invalid",
+          "Filtered review analysis was not serialized for handoff",
+        );
+      if (attributionUnprovenWithdrawn && finalized.analysis.verdict === "APPROVED") failUnprovenApproval();
+      return { text: finalized.text };
     };
     lastAssistant = undefined;
     await session.prompt(prompt);
@@ -512,9 +885,13 @@ export async function runReviewProcess(
     if (checkpointTimer) clearInterval(checkpointTimer);
     if (watchdogTimer) clearInterval(watchdogTimer);
     for (const unsubscribe of unsubscribers) unsubscribe();
-    if (session.agent.beforeToolCall === vetoPreCohortControl) {
+    if (session.agent.beforeToolCall === vetoSubagentControl) {
       if (priorBeforeToolCall) session.agent.beforeToolCall = priorBeforeToolCall;
       else delete session.agent.beforeToolCall;
+    }
+    if (session.agent.afterToolCall === cleanupAfterToolCall) {
+      if (priorAfterToolCall) session.agent.afterToolCall = priorAfterToolCall;
+      else delete session.agent.afterToolCall;
     }
     process.removeListener("SIGTERM", abort);
     process.removeListener("SIGINT", abort);
@@ -529,16 +906,26 @@ export async function runReviewProcess(
   }
 }
 
-/** The entrypoint: argv is the preset and checkout, stdin the credential envelope and prompt. */
+/** The entrypoint: argv is the preset, checkout and attribution metadata, stdin the credential envelope and prompt. */
 export async function reviewProcessMain(options: ReviewProcessOptions = {}): Promise<void> {
   try {
-    const [preset, checkout, ...extra] = process.argv.slice(2);
-    if (!preset || !checkout || !isAbsolute(checkout) || extra.length)
-      throw new ReviewConfigurationError("Expected review preset and checkout only; host prompt must use stdin");
+    const [preset, checkout, metadataArgument, ...extra] = process.argv.slice(2);
+    if (!preset || !checkout || !isAbsolute(checkout) || metadataArgument === undefined || extra.length)
+      throw new ReviewConfigurationError(
+        "Expected review preset, checkout and attribution metadata only; host prompt must use stdin",
+      );
+    const attributionContext = (() => {
+      try {
+        return parseReviewAttributionMetadataArgument(metadataArgument);
+      } catch (error) {
+        if (error instanceof AttributionMetadataError) throw new ReviewConfigurationError(error.message);
+        throw error;
+      }
+    })();
     enterReviewCheckout(checkout);
     const input = splitReviewStdin(await Bun.stdin.text());
     if (!input.prompt.trim()) throw new ReviewConfigurationError("Expected host prompt on stdin");
-    await runReviewProcess(preset, input.prompt, input.credentials, options);
+    await runReviewProcess(preset, input.prompt, input.credentials, { ...options, attributionContext });
     // The SDK's subagent await races its critics against an uncancellable
     // `Bun.sleep(timeout_ms)`. Once the session is disposed that timer is all
     // that keeps the process alive, holding the worker slot for up to the

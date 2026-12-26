@@ -5,8 +5,8 @@ import {
   resultJsonCandidates,
   validateNativeReviewEvidence,
 } from "../review/analysis.js";
+import { REVIEW_AXES, type ReviewAxis } from "../review/axes.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
-import type { ReviewCriticAxis } from "./gjc-review-evidence.js";
 
 /**
  * In-session steering: when the coordinator ends its turn with a run the host
@@ -17,7 +17,7 @@ import type { ReviewCriticAxis } from "./gjc-review-evidence.js";
 export const REVIEW_STEERING_TURN_LIMIT = 3;
 /** Why a steering turn was sent, as fixed codes for retained diagnostics. */
 export const REVIEW_STEERING_REASONS = [
-  /** No critic was ever scheduled: launch the initial five. */
+  /** No critic was ever scheduled: launch the initial required-axis cohort. */
   "critic_launch",
   /** An axis has no completed critic and none running: relaunch it. */
   "critic_replacement",
@@ -29,6 +29,10 @@ export const REVIEW_STEERING_REASONS = [
   "result_check",
   /** A finding quotes text its file does not hold at the cited revision. */
   "evidence",
+  /** A consequential critic candidate lacks a completed fresh independent countercheck. */
+  "adjudication",
+  /** A finding failed PR attribution and needs one bounded witness correction or withdrawal. */
+  "attribution",
   /** A repaired result changed the findings or verdict of an earlier one. */
   "substance",
 ] as const;
@@ -200,10 +204,17 @@ export function sameSubstance(baseline: ReviewSubstance, next: ReviewSubstance):
 const HOST = "[Parang review host]";
 const RETURN = "then return the final JSON object as your final message.";
 
+/** One finding that failed PR attribution classification in the current result. */
+export interface AttributionSteeringTarget {
+  readonly index: number;
+  readonly kind: "pre_existing" | "attribution_unproven";
+  readonly reason: string;
+}
+
 export const steeringMessages = {
   critic_launch: (): string =>
-    `${HOST} No critic was scheduled. Launch the five initial critics in ONE task call: agent critic, task ids exactly A1, A2, A3, A4 and A5, explicit inheritContext none on every task, and the SDK-required spawnPlan. Await them, ${RETURN}`,
-  critic_replacement: (axes: readonly ReviewCriticAxis[]): string =>
+    `${HOST} No critic was scheduled. Launch the six initial critics in ONE task call: agent critic, task ids exactly ${REVIEW_AXES.slice(0, -1).join(", ")} and ${REVIEW_AXES.at(-1)}, explicit inheritContext none on every task, and the SDK-required spawnPlan. Await them, ${RETURN}`,
+  critic_replacement: (axes: readonly ReviewAxis[]): string =>
     `${HOST} ${axes.length === 1 ? "Axis" : "Axes"} ${axes.join(", ")} still ${axes.length === 1 ? "needs" : "need"} a completed critic: the critic failed, was cancelled by the host for running too long, or finished without submitting through yield. Relaunch ${axes.length === 1 ? "it" : "each"} in one task call: agent critic, task id exactly the axis id, explicit inheritContext none, and that axis's original review context only, never other critics' conclusions; ask for a compact yield. Await ${axes.length === 1 ? "it" : "them"}, ${RETURN}`,
   critic_await: (settled: boolean): string =>
     settled
@@ -229,6 +240,16 @@ export const steeringMessages = {
       .join(
         " ",
       )} Re-read the file at that admitted revision and quote it exactly, or correct the path or revision. Change only those findings' evidence and return the full JSON object as your final message.`,
+  adjudication: (candidates: readonly string[]): string =>
+    `${HOST} Consequential critic candidate(s) ${candidates.join(
+      ", ",
+    )} were dismissed or downgraded without a completed independent countercheck. In ONE task call, launch a fresh independent critic countercheck for each listed candidate key only: agent critic, a distinct task id for each, explicit inheritContext none, and an assignment whose first line is exactly \`countercheck\` followed by that candidate key. Do not resume or steer an earlier critic, and do not dismiss or downgrade a candidate whose countercheck is not refuted. Await them, ${RETURN}`,
+  attribution: (targets: readonly AttributionSteeringTarget[]): string =>
+    `${HOST} PR attribution validation classified ${targets
+      .map((target) => `findings[${target.index}] as ${target.kind} (${target.reason})`)
+      .join(
+        ", ",
+      )}. Only a finding that the admitted merge-base→head change introduces, newly makes reachable, or materially worsens may publish. This is the only attribution correction for each listed finding: either supply a stronger causal witness for that same finding (an exact admitted failure-site citation and changed anchors at head or mergeBase with concise trigger, before, after and causalPath) or withdraw that finding. Change only the evidence/attribution witness of the listed findings or remove them; do not add findings and do not change any other finding or its witness. If withdrawing a finding changes a derived verdict or axis text, update only what that withdrawal requires, then return the full corrected JSON object as your final message.`,
   substance: (baseline: ReviewSubstance): string =>
     `${HOST} Your corrected result changed the findings or verdict of your earlier result (${baseline.count} findings, ${baseline.blocking} blocking${baseline.checked && baseline.verdict ? `, verdict ${baseline.verdict}` : ""}). Restore every earlier finding with its severity, blocking and axes${baseline.checked ? " and the earlier verdict" : ""}, keep only the requested corrections, and return the full JSON object as your final message.`,
 };

@@ -612,6 +612,32 @@ test("checkpoint writer failures propagate instead of claiming a completed check
   expect(() => observer.finish("completed", true)).toThrow("writer failed");
 });
 
+const admittedHead = "a".repeat(40);
+const admittedBase = "b".repeat(40);
+const admittedMergeBase = "c".repeat(40);
+const admittedMetadata = JSON.stringify({
+  repositoryId: "R_fixture",
+  headSha: admittedHead,
+  baseSha: admittedBase,
+  mergeBaseSha: admittedMergeBase,
+});
+const admittedPrompt = `Admitted head: ${admittedHead}\nAdmitted base: ${admittedBase}\nhost prompt`;
+function nativeAnalysisText(summary: string): string {
+  return JSON.stringify({
+    schemaVersion: 2,
+    headSha: admittedHead,
+    baseSha: admittedBase,
+    verdict: "APPROVED",
+    summary,
+    findings: [],
+    verification: [],
+    limitations: [],
+    axes: Object.fromEntries(
+      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
+    ),
+  });
+}
+
 async function runAdapter(
   failWriter: boolean,
   rejectAbort = false,
@@ -636,6 +662,9 @@ async function runAdapter(
     const disposed = join(cwd, "disposed");
     const processModule = fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url));
     const writerModule = fileURLToPath(new URL("../src/runtime/review-diagnostic-store.ts", import.meta.url));
+    const attributionModule = fileURLToPath(new URL("../src/review/attribution.ts", import.meta.url));
+    const finalText =
+      mode === "ok" && critics === "complete" ? nativeAnalysisText("terminal-only-result") : nativeAnalysisText(secret);
     await writeFile(
       preload,
       `import { mock } from "bun:test";
@@ -644,6 +673,11 @@ mock.module(${JSON.stringify(writerModule)}, () => ({ writeReviewExecutionDiagno
   if (${failWriter} && value.observedEvents > 0) throw new Error("checkpoint failure");
   writeFileSync(path, JSON.stringify(value));
 } }));
+mock.module(${JSON.stringify(attributionModule)}, () => ({
+  validateAttributions: async () => [],
+  // Imported by attribution-gate; the finding-less fixture analyses never call it.
+  attributionWitnessDigest: () => "0".repeat(64),
+}));
 mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, () => ({ SessionManager: { inMemory: () => ({}) } }));
 mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({ createAgentSession: async () => {
   if (process.env.PARANG_REVIEW_DIAGNOSTIC_PATH || process.env.PARANG_REVIEW_TERMINAL_SOCKET) throw new Error("Host custody path leaked to SDK");
@@ -665,7 +699,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       // A steering turn answers with the same final message and no new critic work.
       const repeat = session.prompted;
       session.prompted = true;
-      const final = { role: "assistant", stopReason: ${JSON.stringify(mode === "error" ? "error" : mode === "aborted" ? "aborted" : "stop")}, content: [{ type: "text", text: ${JSON.stringify(mode === "ok" && critics === "complete" ? "terminal-only-result" : JSON.stringify({ schemaVersion: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), verdict: "APPROVED", summary: secret, findings: [], verification: [], limitations: [], axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }])) }))} }, ...(${JSON.stringify(mode)} === "tool" ? [{ type: "toolCall", id: "call", name: "read", arguments: {} }] : [])] };
+      const final = { role: "assistant", stopReason: ${JSON.stringify(mode === "error" ? "error" : mode === "aborted" ? "aborted" : "stop")}, content: [{ type: "text", text: ${JSON.stringify(finalText)} }, ...(${JSON.stringify(mode)} === "tool" ? [{ type: "toolCall", id: "call", name: "read", arguments: {} }] : [])] };
       if (repeat) {
         session.state.messages.push(final);
         listener({ type: "message_end", message: final });
@@ -676,17 +710,17 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
         listener({ type: "message_end", message: final });
       }
       if (${JSON.stringify(critics)} !== "none") {
-        const axes = ["A1", "A2", "A3", "A4", "A5"];
+        const axes = ["A1", "A2", "A3", "A4", "A5", "A6"];
         listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
           agent: "critic", tasks: axes.map(id => ({ id, description: id, inheritContext: "none", assignment: ${JSON.stringify(secret)} })),
           spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic analysis required", independence: "No shared conclusions", expectedReceiptShape: "Structured findings", maxInlineTokens: 2000 },
         } });
         for (const [index, axis] of axes.entries()) {
-          if (${JSON.stringify(critics)} === "missing" && index === 4) break;
+          if (${JSON.stringify(critics)} === "missing" && index === 5) break;
           const id = "0-Session123." + index + "-" + axis;
-          const failed = ${JSON.stringify(critics)} === "failed" && index === 4;
+          const failed = ${JSON.stringify(critics)} === "failed" && index === 5;
           handlers.get("task:subagent:lifecycle")?.({ agent: "critic", status: "started", id, index: 0, description: ${JSON.stringify(secret)} });
-          handlers.get("task:subagent:progress")?.({ agent: "critic", progress: { id, agent: "critic", status: failed ? "failed" : "completed", extractedToolData: { yield: ${JSON.stringify(critics)} === "no_yield" ? [] : [{ status: "success", data: failed ? { markdown: "See message body." } : { evidence: ${JSON.stringify(secret)} } }] } } });
+          handlers.get("task:subagent:progress")?.({ agent: "critic", progress: { id, agent: "critic", status: failed ? "failed" : "completed", extractedToolData: { yield: ${JSON.stringify(critics)} === "no_yield" ? [] : [{ status: "success", data: failed ? { markdown: "See message body." } : { findings: [], coverage: { [axis]: ${JSON.stringify(secret)} } } }] } } });
           handlers.get("task:subagent:lifecycle")?.({ agent: "critic", status: failed ? "failed" : "completed", id, index: 0 });
         }
         statuses = [${JSON.stringify(critics)} === "missing" ? "queued" : "completed"];
@@ -706,18 +740,21 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
 } }));
 `,
     );
-    const child = Bun.spawn([process.execPath, "--preload", preload, processModule, "review-low", cwd], {
-      cwd,
-      env: {
-        ...process.env,
-        GJC_CODING_AGENT_DIR: cwd,
-        PARANG_REVIEW_DIAGNOSTIC_PATH: diagnosticsEnabled ? evidence : undefined,
-        PARANG_REVIEW_TERMINAL_SOCKET: diagnosticsEnabled ? handoff.path : undefined,
+    const child = Bun.spawn(
+      [process.execPath, "--preload", preload, processModule, "review-low", cwd, admittedMetadata],
+      {
+        cwd,
+        env: {
+          ...process.env,
+          GJC_CODING_AGENT_DIR: cwd,
+          PARANG_REVIEW_DIAGNOSTIC_PATH: diagnosticsEnabled ? evidence : undefined,
+          PARANG_REVIEW_TERMINAL_SOCKET: diagnosticsEnabled ? handoff.path : undefined,
+        },
+        stdin: new Blob([admittedPrompt]),
+        stdout: "pipe",
+        stderr: "pipe",
       },
-      stdin: new Blob(["host prompt"]),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    );
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
@@ -737,13 +774,14 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
 
 test("SDK adapter removes host path before creation, writes sanitized checkpoints and leaves terminal stdout unchanged", async () => {
   const result = await runAdapter(false);
+  const expected = nativeAnalysisText("terminal-only-result");
   expect(result.exitCode).toBe(0);
-  expect(result.stdout).toBe("terminal-only-result");
+  expect(result.stdout).toBe(expected);
   expect(result.stderr).toBe("");
   expect(result.snapshot?.outcome).toBe("completed");
   expect(result.snapshot?.sessionId).toBe(sessionId);
-  expect(result.snapshot?.aggregates[1]?.lifecycle.completed).toBe(5);
-  expect(result.terminalResults).toEqual(["terminal-only-result"]);
+  expect(result.snapshot?.aggregates[1]?.lifecycle.completed).toBe(6);
+  expect(result.terminalResults).toEqual([expected]);
 });
 
 test("SDK hook checkpoint failure aborts and fails adapter without terminal stdout while disposing session", async () => {
@@ -781,7 +819,7 @@ test.each([
   // A failed critic leaves its axis pending; the fixture's yields a placeholder the SDK rejects.
   ["failed", { yield_rejected: 1 }, "critic_replacement"],
   // Every critic of that fixture completes without a submission.
-  ["no_yield", { no_submission: 5 }, "critic_replacement"],
+  ["no_yield", { no_submission: 6 }, "critic_replacement"],
 ] as const)("schema-valid APPROVED synthesis with %s critic evidence never reaches handoff or stdout", async (critics, byCause, reason) => {
   // The fixture answers every steering turn with the same final message and no critic work.
   const result = await runAdapter(false, false, "ok", critics);
@@ -1167,7 +1205,7 @@ test("strict parser rejects malformed control recovery shapes, ordering, bounds 
       value.criticEvidence.controlRecovery.attempts[0].proof = secret;
     },
     (value) => {
-      value.criticEvidence.controlRecovery.attempts[0].missingAxes = ["A6"];
+      value.criticEvidence.controlRecovery.attempts[0].missingAxes = ["A7"];
     },
     (value) => {
       value.criticEvidence.controlRecovery.attempts[0].missingAxes = ["A5", "A5"];
@@ -1191,7 +1229,10 @@ test("strict parser rejects malformed control recovery shapes, ordering, bounds 
       value.criticEvidence.controlRecovery.replacement.scheduled = -1;
     },
     (value) => {
-      value.criticEvidence.controlRecovery.replacement.axes = ["A6"];
+      value.criticEvidence.controlRecovery.replacement.axes = ["A7"];
+    },
+    (value) => {
+      value.criticEvidence.controlRecovery.replacement.axes = ["A6", "A6"];
     },
     (value) => {
       value.criticEvidence.controlRecovery.replacement.axes = ["A2", "A1"];
@@ -1388,7 +1429,7 @@ test("progress diagnostics follow existing callbacks, count required-axis milest
   observer.observeProgress(
     criticProgress(childId, {
       status: "completed",
-      extractedToolData: { yield: [{ status: "success", data: { markdown: secret } }] },
+      extractedToolData: { yield: [{ status: "success", data: { findings: [], coverage: { A1: secret } } }] },
     }),
   );
   progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
@@ -1408,7 +1449,7 @@ test("progress diagnostics follow existing callbacks, count required-axis milest
   observer.observeProgress(
     criticProgress(childId, {
       status: "completed",
-      extractedToolData: { yield: [{ status: "success", data: { markdown: secret } }] },
+      extractedToolData: { yield: [{ status: "success", data: { findings: [], coverage: { A1: secret } } }] },
     }),
   );
   observer.observeChildEvent({ id: childId, index: 0, agent: "critic", event: { type: "message_update" } });
@@ -1436,7 +1477,7 @@ test("progress diagnostics bound child state and reject malformed shapes while p
   const { observer, advance } = fixture();
   for (let i = 0; i < 20; i += 1)
     observer.observeLifecycle({
-      id: `0-Session123.${i}-A${(i % 5) + 1}`,
+      id: `0-Session123.${i}-A${(i % 6) + 1}`,
       agent: "critic",
       status: "started",
       index: i,
@@ -1531,4 +1572,104 @@ test("progress diagnostics bound child state and reject malformed shapes while p
     mutate(value);
     expect(() => parseReviewExecutionDiagnostics(value)).toThrow("Invalid review execution diagnostics");
   }
+});
+
+test("#442: diagnostic progress counts A6 progress, completion and retries as the sixth required axis", () => {
+  const { observer, advance } = fixture();
+  observer.setSessionId(sessionId);
+  observer.stage("prompt");
+  const axes = ["A1", "A2", "A3", "A4", "A5", "A6"] as const;
+  const childId = (index: number, axis: string) => `namespace.${index}-${axis}`;
+  const accepted = (axis: string) => ({
+    status: "success",
+    data: { findings: [], coverage: { [axis]: secret } },
+  });
+  for (const [index, axis] of axes.slice(0, 5).entries()) {
+    const id = childId(index, axis);
+    observer.observeLifecycle({ id, agent: "critic", status: "started", index });
+    advance(10);
+    observer.observeProgress(
+      criticProgress(id, { status: "completed", extractedToolData: { yield: [accepted(axis)] } }),
+    );
+    advance(10);
+    observer.observeLifecycle({ id, agent: "critic", status: "completed", index });
+  }
+  observer.observeSession({
+    type: "message_start",
+    message: { role: "assistant", content: [], timestamp: 0 },
+  } as unknown as AgentSessionEvent);
+  let progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.requiredAxesCompleted).toBe(5);
+  expect(progress.phase).toBe("model_wait_or_stream");
+  expect(progress.milestoneSeq).toBe(5);
+
+  const a6 = childId(5, "A6");
+  observer.observeLifecycle({ id: a6, agent: "critic", status: "started", index: 5 });
+  advance(10);
+  observer.observeProgress(
+    criticProgress(a6, {
+      currentTool: "read",
+      retryState: {
+        attempt: 1,
+        maxAttempts: 2,
+        kind: "provider_error",
+        delayMs: 1_000,
+        errorMessage: secret,
+        startedAtMs: 0,
+      },
+    }),
+  );
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.children.find((child) => child.axis === "A6")).toMatchObject({
+    role: "critic",
+    axis: "A6",
+    phase: "retry_backoff",
+    retryKind: "upstream_error",
+    status: "running",
+  });
+  expect(progress.requiredAxesCompleted).toBe(5);
+  expect(progress.milestoneSeq).toBe(5);
+  const critic = observer.snapshot().aggregates.find((aggregate) => aggregate.role === "critic")!;
+  expect(critic).toMatchObject({ stage: "retry_wait", status: "running" });
+
+  advance(10);
+  observer.observeProgress(criticProgress(a6, { status: "completed", extractedToolData: { yield: [accepted("A6")] } }));
+  advance(10);
+  observer.observeLifecycle({ id: a6, agent: "critic", status: "completed", index: 5 });
+  // A repeated terminal snapshot must not count the sixth axis twice.
+  advance(10);
+  observer.observeProgress(criticProgress(a6, { status: "completed", extractedToolData: { yield: [accepted("A6")] } }));
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.requiredAxesCompleted).toBe(6);
+  expect(progress.milestoneSeq).toBe(6);
+  expect(progress.children.find((child) => child.axis === "A6")).toMatchObject({
+    role: "critic",
+    axis: "A6",
+    status: "completed",
+    phase: "terminal",
+    retryKind: null,
+  });
+  expect(observer.snapshot().aggregates.find((aggregate) => aggregate.role === "critic")).toMatchObject({
+    stage: "terminal",
+    status: "completed",
+    lifecycle: { started: 6, completed: 6, failed: 0, aborted: 0, paused: 0 },
+  });
+
+  observer.observeSession({
+    type: "message_start",
+    message: { role: "assistant", content: [], timestamp: 0 },
+  } as unknown as AgentSessionEvent);
+  progress = parseReviewExecutionDiagnostics(observer.snapshot()).progress!;
+  expect(progress.requiredAxesCompleted).toBe(6);
+  expect(progress.phase).toBe("validating_or_finalizing");
+  expect(progress.milestoneSeq).toBe(7);
+
+  const snapshot = JSON.parse(JSON.stringify(observer.snapshot())) as Record<string, any>;
+  expect(() => parseReviewExecutionDiagnostics(snapshot)).not.toThrow();
+  snapshot.progress.requiredAxesCompleted = 7;
+  expect(() => parseReviewExecutionDiagnostics(snapshot)).toThrow("Invalid review execution diagnostics");
+  const unknownAxis = JSON.parse(JSON.stringify(observer.snapshot())) as Record<string, any>;
+  for (const child of unknownAxis.progress.children as Array<Record<string, unknown>>)
+    if (child.axis === "A6") child.axis = "A7";
+  expect(() => parseReviewExecutionDiagnostics(unknownAxis)).toThrow("Invalid review execution diagnostics");
 });

@@ -134,7 +134,7 @@ test("twenty lanes fill from one repository's batch while the controller has fin
     }
 
     const analysis = JSON.stringify({
-      schemaVersion: 1,
+      schemaVersion: 2,
       headSha,
       baseSha,
       verdict: "APPROVED",
@@ -143,7 +143,7 @@ test("twenty lanes fill from one repository's batch while the controller has fin
       verification: ["Inspected immutable source."],
       limitations: [],
       axes: Object.fromEntries(
-        ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
+        ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
       ),
     });
     const result: ReviewAgentResult = {
@@ -155,6 +155,10 @@ test("twenty lanes fill from one repository's batch while the controller has fin
     };
     const descriptorDigest = "d".repeat(64);
     const preparing = new Map<string, number>();
+    const firstWaveBarrier = Promise.withResolvers<void>();
+    const sharedPoolBarrier = Promise.withResolvers<void>();
+    const firstWave: string[] = [];
+    let preparationsEntered = 0;
     let hostPeak = 0;
     let repositoryPeak = 0;
     const started: string[] = [];
@@ -180,7 +184,16 @@ test("twenty lanes fill from one repository's batch while the controller has fin
           hostPeak,
           [...preparing.values()].reduce((sum, count) => sum + count, 0),
         );
-        await Bun.sleep(20);
+        // Hold the first four preparations until they are genuinely concurrent,
+        // then hold the busy-only wave until it borrows the whole shared pool.
+        if (++preparationsEntered <= 4) {
+          firstWave.push(`${name}#${input.pullRequestNumber}`);
+          if (preparationsEntered === 4) firstWaveBarrier.resolve();
+          await firstWaveBarrier.promise;
+        } else {
+          if (name === "busy" && preparing.get("busy") === 4) sharedPoolBarrier.resolve();
+          await sharedPoolBarrier.promise;
+        }
         preparing.set(name, preparing.get(name)! - 1);
         expect(store.transitionReservation(token, "DISPATCHING", "RUNNING")).toBeTrue();
         input.onExecutionAdmitted?.(60_000);
@@ -285,9 +298,11 @@ test("twenty lanes fill from one repository's batch while the controller has fin
     expect(diagnostics).toEqual([]);
     expect(store.get(remote.id)).toMatchObject({ running: LANES, reserved: 0, availableLanes: 0 });
     expect({ evidenceFinished, posts: posts.length }).toEqual({ evidenceFinished: 0, posts: 0 });
-    // Placement never exceeds what the host prepares, and the other repository is not held behind the batch.
-    expect(repositoryPeak).toBe(2);
-    expect(hostPeak).toBeLessThanOrEqual(4);
+    // All four shared preparation permits run concurrently: competing repositories share them fairly,
+    // and once the other repository is exhausted the busy repository borrows the whole pool.
+    expect([...firstWave].sort()).toEqual(["busy#1", "busy#2", "other#1", "other#2"]);
+    expect(repositoryPeak).toBe(4);
+    expect(hostPeak).toBe(4);
     expect(Math.max(started.indexOf("other#1"), started.indexOf("other#2"))).toBeLessThan(LANES / 2);
 
     // Results that arrive first still wait for the controller's own evidence.

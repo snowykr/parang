@@ -212,7 +212,7 @@ async function source(root: string, name: string, count: number) {
 
 function analysisOutput(headSha: string, baseSha: string): string {
   return JSON.stringify({
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha,
     baseSha,
     verdict: "APPROVED",
@@ -221,7 +221,7 @@ function analysisOutput(headSha: string, baseSha: string): string {
     verification: ["Inspected immutable source."],
     limitations: [],
     axes: Object.fromEntries(
-      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
+      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
     ),
   });
 }

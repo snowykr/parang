@@ -61,7 +61,7 @@ function create(attemptId = "claim", environment = {}, workspaceRoot = root) {
 }
 function analysis(summary = "Inspected source.") {
   return JSON.stringify({
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha,
     baseSha,
     verdict: "APPROVED",
@@ -70,12 +70,115 @@ function analysis(summary = "Inspected source.") {
     verification: [],
     limitations: [],
     axes: Object.fromEntries(
-      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [
         axis,
         { verdict: "APPROVED", coverage: "Read immutable changes." },
       ]),
     ),
   });
+}
+function legacyAnalysisV1(summary = "Legacy interrupted analysis.", blocking = false) {
+  return {
+    schemaVersion: 1 as const,
+    headSha,
+    baseSha,
+    verdict: blocking ? "CHANGES_REQUESTED" : "APPROVED",
+    summary,
+    findings: blocking
+      ? [
+          {
+            severity: "P1" as const,
+            title: "Legacy blocking defect",
+            explanation: "The old checkpoint recorded a blocking finding.",
+            action: "Preserve the original verdict.",
+            blocking: true,
+            axes: ["A2"],
+            evidence: {
+              revision: "head" as const,
+              path: "src/legacy.ts",
+              startLine: 1,
+              endLine: 1,
+              quote: "export const legacy = true;",
+            },
+          },
+        ]
+      : [],
+    verification: [] as string[],
+    limitations: [] as string[],
+    axes: {
+      A1: { verdict: "APPROVED", coverage: "Read immutable changes." },
+      A2: { verdict: blocking ? "CHANGES_REQUESTED" : "APPROVED", coverage: "Read immutable changes." },
+      A3: { verdict: "APPROVED", coverage: "Read immutable changes." },
+      A4: { verdict: "APPROVED", coverage: "Read immutable changes." },
+      A5: { verdict: "APPROVED", coverage: "Read immutable changes." },
+    },
+  };
+}
+
+function attributedAnalysis(secret: string) {
+  return JSON.stringify({
+    schemaVersion: 2,
+    headSha,
+    baseSha,
+    verdict: "CHANGES_REQUESTED",
+    summary: "Attributed synthetic finding.",
+    findings: [
+      {
+        severity: "P1",
+        title: "Attributed synthetic defect",
+        explanation: "The fixture places the synthetic secret only in v2 attribution strings.",
+        action: "Mask every attribution string.",
+        blocking: true,
+        axes: ["A2"],
+        evidence: {
+          revision: "head",
+          path: "src/fixture.ts",
+          startLine: 1,
+          endLine: 1,
+          quote: "export const fixture = true;",
+        },
+        attribution: {
+          trigger: `Trigger ${secret}`,
+          before: `Before ${secret}`,
+          after: `After ${secret}`,
+          causalPath: `Path ${secret}`,
+          anchors: [
+            {
+              revision: "head",
+              path: `src/${secret}.ts`,
+              startLine: 1,
+              endLine: 1,
+              quote: `Quote ${secret}`,
+            },
+          ],
+        },
+      },
+    ],
+    verification: [],
+    limitations: [],
+    axes: Object.fromEntries(
+      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [
+        axis,
+        {
+          verdict: axis === "A2" ? "CHANGES_REQUESTED" : "APPROVED",
+          coverage: "Read immutable changes.",
+        },
+      ]),
+    ),
+  });
+}
+async function seedPastDiagnostic() {
+  const directory = join(root, ".review-diagnostics");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const path = join(directory, `${sha256Hex("previous-review-checkout")}.json`);
+  const content = JSON.stringify({
+    schemaVersion: 1,
+    outcome: "completed",
+    stage: "publication",
+    retainedMarker: "past-diagnostic-75",
+  });
+  await writeFile(path, content, { mode: 0o600 });
+  return { path, content };
 }
 
 test("structured result and execution metadata survive checkout deletion without private transcripts", async () => {
@@ -300,10 +403,22 @@ test("real command cancellation during SDK disposal retains the already-produced
   const marker = join(root, "disposing");
   const preload = join(root, "sdk-fixture.ts");
   const processModule = fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url));
+  const attributionModule = fileURLToPath(new URL("../src/review/attribution.ts", import.meta.url));
+  const attributionMetadata = JSON.stringify({
+    repositoryId: "R_fixture",
+    headSha,
+    baseSha,
+    mergeBaseSha: "c".repeat(40),
+  });
   await writeFile(
     preload,
     `import { mock } from "bun:test";
 import { writeFileSync } from "node:fs";
+mock.module(${JSON.stringify(attributionModule)}, () => ({
+  validateAttributions: async () => [],
+  // Imported by attribution-gate; the finding-less fixture analyses never call it.
+  attributionWitnessDigest: () => "0".repeat(64),
+}));
 mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, () => ({ SessionManager: { inMemory: () => ({}) } }));
 mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({ createAgentSession: async () => {
   let listener;
@@ -321,7 +436,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     formatCompactContext: () => "",
     settings: { override: () => {} },
     prompt: async () => {
-      const axes = ["A1", "A2", "A3", "A4", "A5"];
+      const axes = ["A1", "A2", "A3", "A4", "A5", "A6"];
       listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
         agent: "critic", tasks: axes.map(id => ({ id, description: id, assignment: "Inspect admitted source", inheritContext: "none" })),
         spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic analysis required", independence: "No shared conclusions", expectedReceiptShape: "Structured findings", maxInlineTokens: 2000 },
@@ -329,7 +444,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       for (const [index, axis] of axes.entries()) {
         const id = index + "-" + axis;
         handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "started", index: 0 });
-        handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [] } }] } } });
+        handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [], coverage: { [axis]: "Inspected." } } }] } } });
         handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "completed", index: 0 });
       }
       statuses = axes.map(() => "completed");
@@ -348,7 +463,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
   try {
     running = bunCommandRunner({
       command: process.execPath,
-      args: ["--preload", preload, processModule, "review-low", root],
+      args: ["--preload", preload, processModule, "review-low", root, attributionMetadata],
       cwd: root,
       env: {
         PATH: process.env.PATH,
@@ -356,7 +471,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
         PARANG_REVIEW_DIAGNOSTIC_PATH: evidence.executionPath,
         PARANG_REVIEW_TERMINAL_SOCKET: handoff.path,
       },
-      stdin: "host prompt",
+      stdin: `Admitted head: ${headSha}\nAdmitted base: ${baseSha}\nhost prompt`,
       signal: controller.signal,
       timeoutMs: null,
     }).then(
@@ -812,10 +927,153 @@ test("interrupted recovery revalidates analysis and applies the recovery host's 
     finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim");
     const retained = await readFile(evidence.path, "utf8");
     expect(retained).not.toContain("newly-known-recovery-secret");
-    expect(JSON.parse(retained)).toMatchObject({ outcome: "interrupted", analysis: { verdict: "APPROVED" } });
+    expect(JSON.parse(retained)).toMatchObject({
+      outcome: "interrupted",
+      analysis: { schemaVersion: 2, verdict: "APPROVED" },
+    });
   } finally {
     if (previous === undefined) delete process.env.PARANG_RECOVERY_SECRET;
     else process.env.PARANG_RECOVERY_SECRET = previous;
+  }
+});
+
+test("old interrupted v1 checkpoint is validated, re-masked and finalized without v2 coercion or a new approval", async () => {
+  const secret = "legacy-recovery-secret";
+  const evidence = create();
+  const host = JSON.parse(await readFile(evidence.path, "utf8"));
+  const legacy = legacyAnalysisV1(`Legacy summary ${secret}`, true);
+  const finding = legacy.findings[0];
+  if (!finding) throw new Error("legacy fixture has no finding");
+  finding.explanation = `Old finding mentions ${secret}.`;
+  finding.evidence.quote = `export const legacy = "${secret}";`;
+  legacy.verification = [`Checked ${secret}.`];
+  legacy.limitations = [`Known ${secret} limitation.`];
+  legacy.axes.A3.coverage = `Old coverage ${secret}.`;
+  await writeFile(evidence.path, JSON.stringify({ ...host, stage: "citations", analysis: legacy }), { mode: 0o600 });
+  const previous = process.env.PARANG_RECOVERY_SECRET;
+  try {
+    process.env.PARANG_RECOVERY_SECRET = secret;
+    finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim");
+  } finally {
+    if (previous === undefined) delete process.env.PARANG_RECOVERY_SECRET;
+    else process.env.PARANG_RECOVERY_SECRET = previous;
+  }
+  const text = await readFile(evidence.path, "utf8");
+  expect(text).not.toContain(secret);
+  const retained = JSON.parse(text);
+  expect(retained).toMatchObject({
+    outcome: "interrupted",
+    recoveredDuringCleanup: true,
+    stage: "citations",
+    analysis: {
+      schemaVersion: 1,
+      verdict: "CHANGES_REQUESTED",
+      axes: {
+        A1: { verdict: "APPROVED" },
+        A2: { verdict: "CHANGES_REQUESTED" },
+        A5: { verdict: "APPROVED" },
+      },
+    },
+  });
+  expect(Object.keys(retained.analysis.axes).sort()).toEqual(["A1", "A2", "A3", "A4", "A5"]);
+  expect("attribution" in retained.analysis.findings[0]).toBeFalse();
+  expect(retained.analysis.summary).toContain("***");
+  expect(await Bun.file(evidence.executionPath).exists()).toBeFalse();
+  expect(() => finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim")).not.toThrow();
+});
+
+test("#75-review v2 attribution strings are redacted on normal capture while past diagnostics remain", async () => {
+  const prior = await seedPastDiagnostic();
+  const secret = "synthetic-attribution-marker-75";
+  const evidence = create("claim", { GH_TOKEN: secret });
+  evidence.captureResult(attributedAnalysis(secret));
+  evidence.finish("completed");
+  const text = await readFile(evidence.path, "utf8");
+  expect(text).not.toContain(secret);
+  const retained = JSON.parse(text);
+  expect(retained.analysis.schemaVersion).toBe(2);
+  const finding = retained.analysis.findings[0];
+  for (const value of [
+    finding.attribution.trigger,
+    finding.attribution.before,
+    finding.attribution.after,
+    finding.attribution.causalPath,
+    finding.attribution.anchors[0].path,
+    finding.attribution.anchors[0].quote,
+  ]) {
+    expect(typeof value).toBe("string");
+    expect(value).toContain("***");
+  }
+  expect(await readFile(prior.path, "utf8")).toBe(prior.content);
+});
+
+test("#75-review v2 attribution strings are redacted during interrupted recovery while past diagnostics remain", async () => {
+  const prior = await seedPastDiagnostic();
+  const secret = "synthetic-recovery-attribution-marker-75";
+  const evidence = create();
+  evidence.captureResult(attributedAnalysis(secret));
+  expect(await readFile(evidence.path, "utf8")).toContain(secret);
+  const previous = process.env.GH_TOKEN;
+  try {
+    process.env.GH_TOKEN = secret;
+    finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim");
+  } finally {
+    if (previous === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = previous;
+  }
+  const text = await readFile(evidence.path, "utf8");
+  expect(text).not.toContain(secret);
+  const retained = JSON.parse(text);
+  expect(retained).toMatchObject({
+    outcome: "interrupted",
+    recoveredDuringCleanup: true,
+    analysis: { schemaVersion: 2 },
+  });
+  const finding = retained.analysis.findings[0];
+  for (const value of [
+    finding.attribution.trigger,
+    finding.attribution.before,
+    finding.attribution.after,
+    finding.attribution.causalPath,
+    finding.attribution.anchors[0].path,
+    finding.attribution.anchors[0].quote,
+  ]) {
+    expect(typeof value).toBe("string");
+    expect(value).toContain("***");
+  }
+  expect(await Bun.file(evidence.executionPath).exists()).toBeFalse();
+  expect(await readFile(prior.path, "utf8")).toBe(prior.content);
+});
+
+test("old v1 checkpoint with missing or contradictory verdict fails closed instead of inventing approval", async () => {
+  const cases: Array<(value: Record<string, unknown>) => void> = [
+    (value) => {
+      value.verdict = undefined;
+    },
+    (value) => {
+      value.verdict = "APPROVED";
+      (value.axes as Record<string, { verdict: string; coverage: string }>).A2 = {
+        verdict: "APPROVED",
+        coverage: "Read immutable changes.",
+      };
+    },
+  ];
+  for (const [index, mutate] of cases.entries()) {
+    const attemptId = `claim-${index}`;
+    const evidence = create(attemptId);
+    const host = JSON.parse(await readFile(evidence.path, "utf8"));
+    const legacy: Record<string, unknown> = { ...legacyAnalysisV1("Old checkpoint.", true) };
+    mutate(legacy);
+    await writeFile(evidence.path, JSON.stringify({ ...host, analysis: legacy }), { mode: 0o600 });
+    expect(() => finalizeReviewDiagnosticsForCleanup(root, `acme-widget-pr7-a${attemptId}`)).toThrow(
+      "Recovered review analysis checkpoint is invalid",
+    );
+    expect(await Bun.file(evidence.executionPath).exists()).toBeTrue();
+    const retained = JSON.parse(await readFile(evidence.path, "utf8"));
+    expect(retained.outcome).toBe("running");
+    expect(retained.recoveredDuringCleanup).toBeUndefined();
+    if (index === 0) expect(Object.hasOwn(retained.analysis, "verdict")).toBeFalse();
+    else expect(retained.analysis.verdict).toBe("APPROVED");
   }
 });
 

@@ -474,7 +474,7 @@ export class ResidentReviewAgent {
       promise: Promise.resolve(),
     };
   }
-  /** The journal already bounds unstarted preparations per host and repository. */
+  /** The journal already bounds unstarted preparations in the shared host pool. */
   private async runPreparation(
     run: Running,
     attempt: ReviewAgentAttempt,

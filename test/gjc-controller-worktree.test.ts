@@ -131,6 +131,71 @@ test.each(["regular", "symlink"] as const)(
   concreteWorktreeWithTrackedMarker,
 );
 
+test("controller worktree lease reports the verified merge base rather than the requested base", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-merge-base-"));
+  try {
+    const source = join(root, "source");
+    const remote = join(root, "remote.git");
+    await mkdir(source);
+    await command("git", ["init", "--quiet"], source);
+    await command("git", ["config", "user.email", "test@example.invalid"], source);
+    await command("git", ["config", "user.name", "Test"], source);
+    await writeFile(join(source, "review.txt"), "merge base\n");
+    await command("git", ["add", "review.txt"], source);
+    await command("git", ["commit", "--quiet", "-m", "merge base"], source);
+    const mergeBase = await command("git", ["rev-parse", "HEAD"], source);
+    const defaultBranch = await command("git", ["symbolic-ref", "--short", "HEAD"], source);
+    await command("git", ["checkout", "--quiet", "-b", "pr"], source);
+    await writeFile(join(source, "review.txt"), "head\n");
+    await command("git", ["commit", "--quiet", "-am", "head"], source);
+    const head = await command("git", ["rev-parse", "HEAD"], source);
+    await command("git", ["checkout", "--quiet", defaultBranch], source);
+    await writeFile(join(source, "base-only.txt"), "base advanced after branch creation\n");
+    await command("git", ["add", "base-only.txt"], source);
+    await command("git", ["commit", "--quiet", "-m", "base advanced"], source);
+    const base = await command("git", ["rev-parse", "HEAD"], source);
+    expect(base).not.toBe(mergeBase);
+    expect(head).not.toBe(mergeBase);
+    expect(await command("git", ["merge-base", base, head], source)).toBe(mergeBase);
+    await command("git", ["clone", "--bare", "--quiet", source, remote]);
+
+    const runner: CommandRunner = async (request) => {
+      const args =
+        request.command === "git" && request.args[0] === "remote" && request.args[1] === "add"
+          ? [...request.args.slice(0, 3), remote]
+          : request.args;
+      const child = Bun.spawn([request.command, ...args], {
+        ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+        env: { ...process.env, ...request.env },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      return { exitCode, stdout, stderr };
+    };
+    const lease = await createControllerWorktree({
+      workspaceRoot: join(root, "workspaces"),
+      repository: { owner: "acme", name: "widget" },
+      pullRequestNumber: 7,
+      attemptId: "claim-1",
+      headSha: head,
+      baseSha: base,
+      runner,
+      credential: { kind: "github_user", token: "test" },
+    });
+    expect(lease.mergeBaseSha).toBe(mergeBase);
+    expect(lease.mergeBaseSha).not.toBe(base);
+    expect(lease.mergeBaseSha).not.toBe(head);
+    expect(await command("git", ["merge-base", base, head], lease.path)).toBe(mergeBase);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("existing controller worktree reports a typed collision", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-worktree-recovery-"));
   try {

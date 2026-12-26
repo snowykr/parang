@@ -1,7 +1,10 @@
-import type { Dirent } from "node:fs";
+import { constants, Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import type { Dirent, Stats } from "node:fs";
 import { chmod, lstat, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { redactCredentialMaterial } from "../review/renderer.js";
 import { ensurePrivateComputeDirectory } from "./compute-wsl.js";
@@ -21,6 +24,22 @@ const MAX_CREDENTIAL_BYTES = 393_216;
 const PROVIDER_VIEW_PREFIX = ".review-provider-";
 /** Only an abandoned view is swept; a live review keeps its mount for its whole run. */
 const STALE_PROVIDER_VIEW_MS = 6 * 60 * 60 * 1_000;
+
+/**
+ * Pinned @gajae-code/ai 0.23.0 model-cache schema (`src/model-cache.ts`). A
+ * row with another version has an unknown payload shape and is ignored.
+ */
+const MODEL_CACHE_SCHEMA_VERSION = 6;
+const MODEL_CACHE_FILE = "models.db";
+const MODEL_CACHE_SIDECAR_SUFFIXES = ["-wal", "-shm"] as const;
+/** A WAL with only its 32-byte header has no frames left to apply. */
+const MODEL_CACHE_WAL_HEADER_BYTES = 32;
+const OPENAI_FAMILY_APIS = new Set<string>([
+  "openai-completions",
+  "openai-responses",
+  "openai-codex-responses",
+  "azure-openai-responses",
+]);
 
 /** Matches one absolute URL token inside a provider configuration string. */
 const URL_TOKEN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
@@ -399,13 +418,637 @@ export function scrubProviderConfig(value: unknown): unknown {
   return applyViewField(REVIEW_MODELS_VIEW_FIELDS, value);
 }
 
+/** Check identities before the view can overwrite colliding keys or discard headers. */
+function excludedDiscoveryProviderKeys(modelsConfig: unknown): ReadonlySet<string> {
+  const excluded = new Set<string>();
+  if (!isRecord(modelsConfig) || !isRecord(modelsConfig.providers)) return excluded;
+  const seen = new Set<string>();
+  for (const [name, provider] of Object.entries(modelsConfig.providers)) {
+    const visible = scrubConfigString(name);
+    if (!visible) continue;
+    // Selectors can match case-insensitively, but the cache belongs to the exact host name.
+    const key = visible.toLowerCase();
+    if (visible !== name || seen.has(key) || (isRecord(provider) && Object.hasOwn(provider, "headers"))) {
+      excluded.add(key);
+    }
+    seen.add(key);
+  }
+  return excluded;
+}
+
 /** Copies only allowlisted, non-secret settings from config.yml and settings.json. */
 export function scrubProviderSettings(value: unknown): unknown {
   return applyViewField(REVIEW_SETTINGS_VIEW_FIELDS, value);
 }
 
+interface CachedModelCacheRow {
+  readonly version: number;
+  readonly dynamic_model_ids: string | null;
+  readonly dynamic_model_provenance: string | null;
+  readonly models: string;
+}
+
+type CachedModelRecord = Record<string, unknown> & { readonly id: string };
+
+interface SelectedProviderModels {
+  readonly providerName: string;
+  readonly provider: Record<string, unknown>;
+  readonly selectors: readonly string[];
+  readonly existingModelIds: ReadonlySet<string>;
+  readonly endpoints: ReadonlySet<string>;
+  readonly expectedProvenance: string;
+}
+
+interface ModelCacheFileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+}
+
+interface ModelCacheReader {
+  readonly database: Database;
+  readonly cachePath: string;
+  readonly identity: ModelCacheFileIdentity;
+}
+
+interface ModelCacheInspection {
+  readonly identity: ModelCacheFileIdentity;
+  readonly uncheckpointedWal: boolean;
+}
+
+function ownField(record: unknown, key: string): unknown {
+  return isRecord(record) && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+// Scrubbing may rewrite a key or selector. Only unchanged entries at the same path can authorize discovery.
+function collectSelectorValues(value: unknown, original: unknown, selectors: string[]): void {
+  if (typeof value === "string" && typeof original === "string") {
+    const entries = value.split(",");
+    const originals = original.split(",");
+    if (entries.length !== originals.length) return;
+    for (const [index, entry] of entries.entries()) {
+      if (entry !== originals[index]) continue;
+      const selector = entry.trim();
+      if (selector.length > 0) selectors.push(selector);
+    }
+    return;
+  }
+  if (!Array.isArray(value) || !Array.isArray(original)) return;
+  for (const [index, entry] of value.entries()) collectSelectorValues(entry, original[index], selectors);
+}
+
+function collectModelRoleSelectors(roles: unknown, original: unknown, selectors: string[]): void {
+  if (!isRecord(roles)) return;
+  for (const [key, value] of Object.entries(roles)) collectSelectorValues(value, ownField(original, key), selectors);
+}
+
+function collectModelConfigSelectors(modelsConfig: unknown, original: unknown, selectors: string[]): void {
+  const bindings = ownField(modelsConfig, "modelBindings");
+  const originalBindings = ownField(original, "modelBindings");
+  for (const key of ["modelRoles", "agentModelOverrides"]) {
+    collectModelRoleSelectors(ownField(bindings, key), ownField(originalBindings, key), selectors);
+  }
+  const profiles = ownField(modelsConfig, "profiles");
+  if (!isRecord(profiles)) return;
+  const originalProfiles = ownField(original, "profiles");
+  for (const [name, profile] of Object.entries(profiles)) {
+    collectModelRoleSelectors(
+      ownField(profile, "model_mapping"),
+      ownField(ownField(originalProfiles, name), "model_mapping"),
+      selectors,
+    );
+  }
+}
+
+/** Parses one explicit `provider/modelId` selector, preserving the full model id including suffixes. */
+function parseExplicitModelSelector(selector: string): { readonly provider: string; readonly id: string } | undefined {
+  const trimmed = selector.trim();
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0 || slash === trimmed.length - 1) return undefined;
+  const provider = trimmed.slice(0, slash).trim();
+  const id = trimmed.slice(slash + 1).trim();
+  if (provider.length === 0 || id.length === 0) return undefined;
+  return { provider, id };
+}
+
+/** Candidate model ids in SDK resolution order: full selector id first, then its final-colon base. */
+function selectorModelIdCandidates(fullId: string): readonly string[] {
+  const candidates = [fullId];
+  const colon = fullId.lastIndexOf(":");
+  if (colon > 0) {
+    const base = fullId.slice(0, colon);
+    if (base.length > 0 && base.toLowerCase() !== fullId.toLowerCase()) candidates.push(base);
+  }
+  return candidates;
+}
+
+function canonicalEndpoint(value: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return undefined;
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.protocol}//${parsed.host}${path}`;
+}
+
+function openAIListEndpoint(value: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return undefined;
+  const trimmed = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = trimmed.endsWith("/v1") ? trimmed : `${trimmed}/v1`;
+  return canonicalEndpoint(parsed.toString());
+}
+
+function originV1Endpoint(value: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return undefined;
+  return canonicalEndpoint(`${parsed.protocol}//${parsed.host}/v1`);
+}
+
+function providerDiscoveryEndpoints(value: string, discoveryType: string): readonly string[] {
+  if (discoveryType === "ollama") {
+    const endpoint = originV1Endpoint(value);
+    return endpoint === undefined ? [] : [endpoint];
+  }
+  if (discoveryType === "llama.cpp") {
+    const endpoint = canonicalEndpoint(value);
+    return endpoint === undefined ? [] : [endpoint];
+  }
+  const endpoint = openAIListEndpoint(value);
+  return endpoint === undefined ? [] : [endpoint];
+}
+
+function dominantOpenAIFamilyModelApi(models: unknown): string | undefined {
+  if (!Array.isArray(models)) return undefined;
+  const counts = new Map<string, number>();
+  for (const model of models) {
+    if (!isRecord(model) || typeof model.api !== "string" || !OPENAI_FAMILY_APIS.has(model.api)) continue;
+    counts.set(model.api, (counts.get(model.api) ?? 0) + 1);
+  }
+  let best: string | undefined;
+  let bestCount = 0;
+  for (const [api, count] of counts) {
+    if (count > bestCount) {
+      best = api;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+/**
+ * Only providers whose pinned SDK configuration enables `/models` discovery
+ * can contribute cached models, and only for the endpoint that configuration
+ * currently names. Derived endpoints mirror the SDK's quiet normalization:
+ * ollama discovers from `<origin>/v1`, llama.cpp from its trimmed base, and
+ * every OpenAI-compatible / models.dev discovery from `<base>/v1`.
+ */
+function providerDiscoveryTargets(
+  providerName: string,
+  provider: Record<string, unknown>,
+): { readonly eligible: boolean; readonly endpoints: ReadonlySet<string> } {
+  const discovery = isRecord(provider.discovery) ? provider.discovery : undefined;
+  const discoveryType = discovery !== undefined && typeof discovery.type === "string" ? discovery.type : undefined;
+  const openaiCompat = isRecord(provider.openaiCompat) ? provider.openaiCompat : undefined;
+  const openaiCompatBaseUrl =
+    openaiCompat !== undefined && typeof openaiCompat.baseUrl === "string" ? openaiCompat.baseUrl : undefined;
+  const configuredApi = typeof provider.api === "string" ? provider.api : dominantOpenAIFamilyModelApi(provider.models);
+  const autoDiscovery =
+    discovery === undefined &&
+    openaiCompat === undefined &&
+    providerName !== "vllm" &&
+    providerName !== "sglang" &&
+    configuredApi !== undefined &&
+    OPENAI_FAMILY_APIS.has(configuredApi) &&
+    typeof provider.baseUrl === "string" &&
+    provider.baseUrl.length > 0;
+  if (discovery !== undefined && discoveryType === undefined) {
+    return { eligible: false, endpoints: new Set<string>() };
+  }
+  if (discovery === undefined && openaiCompatBaseUrl === undefined && !autoDiscovery) {
+    return { eligible: false, endpoints: new Set<string>() };
+  }
+  const endpoints = new Set<string>();
+  if (discoveryType !== undefined && typeof provider.baseUrl === "string") {
+    for (const endpoint of providerDiscoveryEndpoints(provider.baseUrl, discoveryType)) endpoints.add(endpoint);
+  }
+  if (autoDiscovery && typeof provider.baseUrl === "string") {
+    for (const endpoint of providerDiscoveryEndpoints(provider.baseUrl, "openai-models-list")) endpoints.add(endpoint);
+  }
+  if (openaiCompatBaseUrl !== undefined) {
+    for (const endpoint of providerDiscoveryEndpoints(openaiCompatBaseUrl, "openai-models-list")) {
+      endpoints.add(endpoint);
+    }
+  }
+  return { eligible: true, endpoints };
+}
+
+function sortedStringEntries(record: unknown): Array<[string, string]> {
+  if (!isRecord(record)) return [];
+  const entries: Array<[string, string]> = [];
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value === "string") entries.push([key, value]);
+  }
+  return entries.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+function normalizeEffectiveDiscoveryBaseUrl(baseUrl: string, discoveryType: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    if (discoveryType === "ollama") return `${parsed.protocol}//${parsed.host}`;
+    const trimmedPath = parsed.pathname.replace(/\/+$/g, "");
+    if (discoveryType === "llama.cpp") return `${parsed.protocol}//${parsed.host}${trimmedPath}`;
+    parsed.pathname = trimmedPath.endsWith("/v1") ? trimmedPath || "/v1" : `${trimmedPath}/v1`;
+    parsed.hash = "";
+    return parsed.toString().replace(/\/$/, "");
+  } catch {
+    return baseUrl;
+  }
+}
+
+function normalizeDiscoveryEvidenceEndpoint(endpoint: string): string {
+  try {
+    const parsed = new URL(endpoint);
+    const trimmedPath = parsed.pathname.replace(/\/+$/g, "");
+    return `${parsed.protocol}//${parsed.host}${trimmedPath}${parsed.search}`;
+  } catch {
+    return endpoint.replace(/\/+$/g, "");
+  }
+}
+
+/**
+ * Mirrors the pinned SDK's configured-discovery provenance fingerprint only for
+ * contexts whose credential evidence is provable from visible config: an
+ * explicit `auth: none` provider with no local openaiCompat discovery context.
+ * The hash binds the normalized endpoint, empty visible headers, discovery
+ * shape, and credentialless auth evidence. A credentialed provider, hidden or
+ * runtime request header, or any other unprovable input leaves the fingerprint
+ * undefined, so the cache row is not accepted.
+ */
+function expectedDiscoveryProvenance(providerName: string, provider: Record<string, unknown>): string | undefined {
+  if (provider.auth !== "none" || isRecord(provider.openaiCompat)) return undefined;
+  const discovery = isRecord(provider.discovery) ? provider.discovery : undefined;
+  const explicitType = discovery !== undefined && typeof discovery.type === "string" ? discovery.type : undefined;
+  if (discovery !== undefined && explicitType === undefined) return undefined;
+  const configuredApi = typeof provider.api === "string" ? provider.api : dominantOpenAIFamilyModelApi(provider.models);
+  if (configuredApi === undefined) return undefined;
+  const baseUrl = typeof provider.baseUrl === "string" ? provider.baseUrl : undefined;
+  if (baseUrl === undefined) return undefined;
+  const discoveryType =
+    discovery === undefined
+      ? providerName !== "vllm" && providerName !== "sglang" && OPENAI_FAMILY_APIS.has(configuredApi)
+        ? "openai-models-list"
+        : undefined
+      : explicitType;
+  if (discoveryType === undefined) return undefined;
+  const effectiveBaseUrl = normalizeEffectiveDiscoveryBaseUrl(baseUrl, discoveryType);
+  try {
+    const parsed = new URL(effectiveBaseUrl);
+    if (parsed.username || parsed.password || parsed.search) return undefined;
+  } catch {
+    return undefined;
+  }
+  const endpoint = normalizeDiscoveryEvidenceEndpoint(effectiveBaseUrl);
+  const outputModalitiesValue = discovery?.outputModalities;
+  const outputModalities = Array.isArray(outputModalitiesValue)
+    ? outputModalitiesValue.filter((value: unknown): value is string => typeof value === "string").sort()
+    : undefined;
+  const inputModalitiesValue = discovery?.inputModalities;
+  const inputModalities = Array.isArray(inputModalitiesValue)
+    ? inputModalitiesValue.filter((value: unknown): value is string => typeof value === "string").sort()
+    : undefined;
+  const modelsDevProviderValue = discovery?.modelsDevProvider;
+  const context = JSON.stringify({
+    authEvidence: `credentialless:${providerName}`,
+    endpoint,
+    headers: [],
+    discoveryType,
+    api: configuredApi,
+    apiByModelPrefix: sortedStringEntries(discovery?.apiByModelPrefix),
+    modelsDevProvider: typeof modelsDevProviderValue === "string" ? modelsDevProviderValue : "",
+    ...(outputModalities !== undefined ? { outputModalities } : {}),
+    ...(inputModalities !== undefined ? { inputModalities } : {}),
+    ...(discoveryType === "rapid-mlx" ? { rapidMlxAdmission: "operator-selected" } : {}),
+  });
+  return createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
+}
+
+/** Applies the existing model-field allowlist to one cached SDK model record. */
+function safeStaticCachedModel(model: Record<string, unknown>): Record<string, unknown> | undefined {
+  const scrubbed = applyViewField(objectOf(MODEL_FIELDS), model);
+  if (!isRecord(scrubbed)) return undefined;
+  if (typeof scrubbed.id !== "string" || scrubbed.id.length === 0) return undefined;
+  if ("name" in scrubbed && (typeof scrubbed.name !== "string" || scrubbed.name.length === 0)) delete scrubbed.name;
+  if ("cost" in scrubbed) {
+    const cost = scrubbed.cost;
+    if (
+      !isRecord(cost) ||
+      !["input", "output", "cacheRead", "cacheWrite"].every((key) => typeof cost[key] === "number")
+    ) {
+      delete scrubbed.cost;
+    }
+  }
+  if ("thinking" in scrubbed) {
+    const thinking = scrubbed.thinking;
+    if (!isRecord(thinking) || !["minLevel", "maxLevel", "mode"].every((key) => typeof thinking[key] === "string")) {
+      delete scrubbed.thinking;
+    }
+  }
+  if (
+    "maxTokens" in scrubbed &&
+    !(typeof scrubbed.maxTokens === "number" && Number.isSafeInteger(scrubbed.maxTokens) && scrubbed.maxTokens > 0)
+  ) {
+    delete scrubbed.maxTokens;
+  }
+  if (
+    "streamIdleTimeoutMs" in scrubbed &&
+    !(
+      typeof scrubbed.streamIdleTimeoutMs === "number" &&
+      Number.isSafeInteger(scrubbed.streamIdleTimeoutMs) &&
+      scrubbed.streamIdleTimeoutMs >= 0 &&
+      scrubbed.streamIdleTimeoutMs <= 2 ** 31 - 1
+    )
+  ) {
+    delete scrubbed.streamIdleTimeoutMs;
+  }
+  for (const key of ["contextPromotionTarget", "wireModelId"] as const) {
+    const value = scrubbed[key];
+    if (value !== undefined && (typeof value !== "string" || value.length === 0)) delete scrubbed[key];
+  }
+  return scrubbed;
+}
+
+function modelCacheFileIdentity(metadata: Stats): ModelCacheFileIdentity {
+  return {
+    dev: metadata.dev,
+    ino: metadata.ino,
+    size: metadata.size,
+    mtimeMs: metadata.mtimeMs,
+    ctimeMs: metadata.ctimeMs,
+  };
+}
+
+function sameModelCacheFileIdentity(left: ModelCacheFileIdentity, right: ModelCacheFileIdentity): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeMs === right.mtimeMs &&
+    left.ctimeMs === right.ctimeMs
+  );
+}
+
+/**
+ * Inspects the database and its WAL/SHM sidecars without opening SQLite yet.
+ * A symbolic link (or a linked sidecar) is rejected rather than followed so a
+ * view can never read a path outside the provider directory.
+ */
+async function inspectModelCache(cachePath: string): Promise<ModelCacheInspection | undefined> {
+  let metadata: Stats;
+  try {
+    metadata = await lstat(cachePath);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error("Unsafe review sandbox provider content entry");
+  let uncheckpointedWal = false;
+  for (const suffix of MODEL_CACHE_SIDECAR_SUFFIXES) {
+    try {
+      const sidecar = await lstat(`${cachePath}${suffix}`);
+      if (sidecar.isSymbolicLink() || !sidecar.isFile())
+        throw new Error("Unsafe review sandbox provider content entry");
+      if (suffix === "-wal" && sidecar.size > MODEL_CACHE_WAL_HEADER_BYTES) uncheckpointedWal = true;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") continue;
+      throw error;
+    }
+  }
+  return { identity: modelCacheFileIdentity(metadata), uncheckpointedWal };
+}
+
+async function isModelCacheReaderCurrent(reader: ModelCacheReader): Promise<boolean> {
+  try {
+    const current = await inspectModelCache(reader.cachePath);
+    if (current === undefined || current.uncheckpointedWal) return false;
+    return sameModelCacheFileIdentity(reader.identity, current.identity);
+  } catch {
+    return false;
+  }
+}
+
+/** SQLite URI path form with only percent-encoded pathname bytes. */
+function modelCacheDatabaseUri(cachePath: string): string {
+  const pathname = pathToFileURL(cachePath).pathname;
+  return `file:${pathname}?mode=ro&immutable=1`;
+}
+
+/**
+ * Opens the host model cache read-only without creating, migrating, or writing
+ * anything. `immutable=1` prevents SQLite from creating WAL/SHM sidecars or
+ * taking locks on read-only opens. Because an immutable connection ignores
+ * uncheckpointed WAL frames, a WAL sidecar with frames fails closed instead of
+ * materializing stale main-database rows. Callers re-check this snapshot after
+ * reading and discard the result if the host cache changed concurrently.
+ */
+async function openModelCacheReader(agentDir: string): Promise<ModelCacheReader | undefined> {
+  const cachePath = join(agentDir, MODEL_CACHE_FILE);
+  const inspection = await inspectModelCache(cachePath);
+  if (inspection === undefined || inspection.uncheckpointedWal || inspection.identity.size === 0) return undefined;
+  let database: Database;
+  try {
+    database = new Database(
+      modelCacheDatabaseUri(cachePath),
+      constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI,
+    );
+  } catch {
+    return undefined;
+  }
+  return { database, cachePath, identity: inspection.identity };
+}
+
+/** Reads only cached models whose discovery context fingerprint matches the visible provider config. */
+function readCachedProviderModels(
+  database: Database,
+  providerName: string,
+  expectedProvenance: string,
+): readonly CachedModelRecord[] {
+  try {
+    const row = database
+      .query<CachedModelCacheRow, [string]>(
+        "SELECT version, dynamic_model_ids, dynamic_model_provenance, models FROM model_cache WHERE provider_id = ?",
+      )
+      .get(providerName);
+    if (row === null || row === undefined) return [];
+    if (row.version !== MODEL_CACHE_SCHEMA_VERSION) return [];
+    if (
+      typeof row.dynamic_model_ids !== "string" ||
+      typeof row.dynamic_model_provenance !== "string" ||
+      row.dynamic_model_provenance !== expectedProvenance ||
+      typeof row.models !== "string"
+    ) {
+      return [];
+    }
+    const dynamicIds = JSON.parse(row.dynamic_model_ids) as unknown;
+    const models = JSON.parse(row.models) as unknown;
+    if (!Array.isArray(dynamicIds) || !dynamicIds.every((id): id is string => typeof id === "string")) return [];
+    if (!Array.isArray(models)) return [];
+    const dynamicIdSet = new Set(dynamicIds);
+    return models.filter(
+      (model): model is CachedModelRecord =>
+        isRecord(model) && typeof model.id === "string" && dynamicIdSet.has(model.id),
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Materializes only explicitly selected, dynamically discovered host-cache
+ * models as allowlisted static metadata in the scrubbed models config. The
+ * cache file and unselected models are never copied into the view, and the
+ * existing model-field scrubber stays the sole publication gate.
+ */
+async function appendSelectedDiscoveredModels(
+  agentDir: string,
+  modelsConfig: Record<string, unknown>,
+  selectors: readonly string[],
+  excludedProviderKeys: ReadonlySet<string>,
+): Promise<Record<string, unknown>> {
+  const providers = modelsConfig.providers;
+  if (!isRecord(providers)) return modelsConfig;
+  if (selectors.length === 0) return modelsConfig;
+  const parsedSelectors = selectors
+    .map(parseExplicitModelSelector)
+    .filter((value): value is { readonly provider: string; readonly id: string } => value !== undefined);
+  if (parsedSelectors.length === 0) return modelsConfig;
+  const providerNamesByLower = new Map<string, string[]>();
+  for (const name of Object.keys(providers)) {
+    const lower = name.toLowerCase();
+    const names = providerNamesByLower.get(lower);
+    if (names === undefined) providerNamesByLower.set(lower, [name]);
+    else names.push(name);
+  }
+  const selectedByProvider = new Map<string, Map<string, string>>();
+  for (const selector of parsedSelectors) {
+    const matches = providerNamesByLower.get(selector.provider.toLowerCase());
+    if (matches === undefined || matches.length !== 1) continue;
+    const providerName = matches[0]!;
+    let targets = selectedByProvider.get(providerName);
+    if (targets === undefined) {
+      targets = new Map();
+      selectedByProvider.set(providerName, targets);
+    }
+    const lowerId = selector.id.toLowerCase();
+    if (!targets.has(lowerId)) targets.set(lowerId, selector.id);
+  }
+  if (selectedByProvider.size === 0) return modelsConfig;
+  const requests: SelectedProviderModels[] = [];
+  for (const [providerName, targets] of selectedByProvider) {
+    const provider = providers[providerName];
+    if (!isRecord(provider)) continue;
+    if (excludedProviderKeys.has(providerName.toLowerCase())) continue;
+    const discovery = providerDiscoveryTargets(providerName, provider);
+    if (!discovery.eligible || discovery.endpoints.size === 0) continue;
+    const expectedProvenance = expectedDiscoveryProvenance(providerName, provider);
+    if (expectedProvenance === undefined) continue;
+    const existing = new Set<string>();
+    if (Array.isArray(provider.models)) {
+      for (const model of provider.models) {
+        if (isRecord(model) && typeof model.id === "string") existing.add(model.id.toLowerCase());
+      }
+    }
+    const selectorsToResolve = [...targets.values()].filter((id) => !existing.has(id.toLowerCase()));
+    if (selectorsToResolve.length === 0) continue;
+    requests.push({
+      providerName,
+      provider,
+      selectors: selectorsToResolve,
+      existingModelIds: existing,
+      endpoints: discovery.endpoints,
+      expectedProvenance,
+    });
+  }
+  if (requests.length === 0) return modelsConfig;
+  const reader = await openModelCacheReader(agentDir);
+  if (reader === undefined) return modelsConfig;
+  const proposals: Array<{ readonly provider: Record<string, unknown>; readonly models: Record<string, unknown>[] }> =
+    [];
+  try {
+    for (const request of requests) {
+      const cachedModels = readCachedProviderModels(reader.database, request.providerName, request.expectedProvenance);
+      if (cachedModels.length === 0) continue;
+      const appended: Record<string, unknown>[] = [];
+      const appendedLowerIds = new Set<string>();
+      const materialize = (record: CachedModelRecord, lowerId: string): void => {
+        if (appendedLowerIds.has(lowerId)) return;
+        if (typeof record.provider !== "string" || record.provider !== request.providerName) return;
+        const safe = safeStaticCachedModel(record);
+        if (safe === undefined || typeof safe.id !== "string" || safe.id.toLowerCase() !== lowerId) return;
+        if (typeof safe.baseUrl !== "string") return;
+        const endpoint = canonicalEndpoint(safe.baseUrl);
+        if (endpoint === undefined || !request.endpoints.has(endpoint)) return;
+        appendedLowerIds.add(lowerId);
+        appended.push(safe);
+      };
+      for (const selectorId of request.selectors) {
+        const candidates = selectorModelIdCandidates(selectorId);
+        const fullId = candidates[0]!;
+        const lowerFull = fullId.toLowerCase();
+        const exactMatches = cachedModels.filter((model) => model.id.toLowerCase() === lowerFull);
+        if (exactMatches.length > 0) {
+          const chosen = exactMatches.find((model) => model.id === fullId) ?? exactMatches[0];
+          if (chosen !== undefined) materialize(chosen, lowerFull);
+          // Exact full id wins even when publication is refused; never fall back to a different base id.
+          continue;
+        }
+        const baseId = candidates[1];
+        if (baseId === undefined) continue;
+        const lowerBase = baseId.toLowerCase();
+        if (request.existingModelIds.has(lowerBase)) continue;
+        const baseMatches = cachedModels.filter((model) => model.id.toLowerCase() === lowerBase);
+        if (baseMatches.length === 0) continue;
+        const chosen = baseMatches.find((model) => model.id === baseId) ?? baseMatches[0];
+        if (chosen !== undefined) materialize(chosen, lowerBase);
+      }
+      if (appended.length === 0) continue;
+      proposals.push({ provider: request.provider, models: appended });
+    }
+  } finally {
+    try {
+      reader.database.close();
+    } catch {
+      // Closing a read-only reader cannot invalidate the built view.
+    }
+  }
+  if (proposals.length === 0 || !(await isModelCacheReaderCurrent(reader))) return modelsConfig;
+  for (const proposal of proposals) {
+    const currentModels = Array.isArray(proposal.provider.models) ? proposal.provider.models : [];
+    proposal.provider.models = [...currentModels, ...proposal.models];
+  }
+  return modelsConfig;
+}
+
 async function readVisibleFile(path: string): Promise<unknown | undefined> {
-  let metadata: Awaited<ReturnType<typeof lstat>>;
+  let metadata: Stats;
   try {
     metadata = await lstat(path);
   } catch (error) {
@@ -496,6 +1139,9 @@ export async function buildGjcReviewProviderView(
   try {
     await chmod(directory, 0o700);
     const entries = await readdir(agentDir, { withFileTypes: true });
+    const scrubbedFiles = new Map<string, unknown>();
+    const selectorsByFile = new Map<string, string[]>();
+    let excludedProviderKeys: ReadonlySet<string> = new Set<string>();
     for (const entry of entries) {
       const visible = (VISIBLE_FILES as readonly string[]).includes(entry.name);
       const privateDirectory = (PRIVATE_DIRECTORIES as readonly string[]).includes(entry.name);
@@ -510,8 +1156,28 @@ export async function buildGjcReviewProviderView(
       if (entry.isSymbolicLink() || !entry.isFile()) throw new Error("Unsafe review sandbox provider content entry");
       const parsed = await readVisibleFile(join(agentDir, entry.name));
       if (parsed === undefined) continue;
+      if (entry.name === "models.yml") excludedProviderKeys = excludedDiscoveryProviderKeys(parsed);
       const scrubbed = entry.name === "models.yml" ? scrubProviderConfig(parsed) : scrubProviderSettings(parsed);
-      await writeFile(join(directory, entry.name), JSON.stringify(scrubbed ?? {}, null, 2), {
+      const selectors: string[] = [];
+      if (entry.name === "models.yml") collectModelConfigSelectors(scrubbed, parsed, selectors);
+      else collectModelRoleSelectors(ownField(scrubbed, "modelRoles"), ownField(parsed, "modelRoles"), selectors);
+      selectorsByFile.set(entry.name, selectors);
+      scrubbedFiles.set(entry.name, scrubbed ?? {});
+    }
+    const scrubbedModels = scrubbedFiles.get("models.yml");
+    if (isRecord(scrubbedModels)) {
+      scrubbedFiles.set(
+        "models.yml",
+        await appendSelectedDiscoveredModels(
+          agentDir,
+          scrubbedModels,
+          ["config.yml", "settings.json", "models.yml"].flatMap((name) => selectorsByFile.get(name) ?? []),
+          excludedProviderKeys,
+        ),
+      );
+    }
+    for (const [name, scrubbed] of scrubbedFiles) {
+      await writeFile(join(directory, name), JSON.stringify(scrubbed, null, 2), {
         mode: 0o600,
       });
     }

@@ -1,0 +1,1476 @@
+import { isValidAllocatedTaskId } from "@gajae-code/coding-agent/task/id";
+import { sha256Hex } from "../contracts/canonical.js";
+import { type NativeReviewAnalysis, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
+import type { AttributionIndependentEvidence } from "../review/attribution.js";
+
+export const REVIEW_ADJUDICATION_ERROR = "Review candidate adjudication is incomplete or invalid";
+
+export const REVIEW_ADJUDICATION_REASONS = ["countercheck_incomplete", "ledger_overflow"] as const;
+export type ReviewAdjudicationReason = (typeof REVIEW_ADJUDICATION_REASONS)[number];
+
+/** A fixed, non-secret rejection raised when approval lacks the required independent adjudication. */
+export class ReviewAdjudicationError extends Error {
+  override readonly name = "ReviewAdjudicationError";
+  readonly reason: ReviewAdjudicationReason;
+
+  constructor(reason: ReviewAdjudicationReason) {
+    super(REVIEW_ADJUDICATION_ERROR);
+    this.reason = reason;
+  }
+}
+
+export interface ReviewAdjudicationJudgment {
+  readonly requiredCounterchecks: number;
+  readonly completedCounterchecks: number;
+  readonly dismissed: number;
+  readonly downgraded: number;
+  readonly satisfied: boolean;
+}
+
+interface AdjudicationEvaluation extends ReviewAdjudicationJudgment {
+  /** Candidate keys whose disposition in the analysis requires a completed independent countercheck. */
+  readonly required: ReadonlySet<string>;
+  /** Required candidate keys that still lack a completed independent refuted countercheck. */
+  readonly missingCounterchecks: readonly string[];
+  /** Overlapping candidate keys or ambiguous final matches block satisfaction regardless of counterchecks. */
+  readonly conflicted: boolean;
+  readonly overflow: boolean;
+}
+
+/** The gate's adjudication state between coordinator turns; it never latches a rejection. */
+export interface ReviewAdjudicationStatus {
+  readonly satisfied: boolean;
+  readonly reason: ReviewAdjudicationReason | null;
+  readonly conflicted: boolean;
+  readonly missingCounterchecks: readonly string[];
+}
+
+export interface ReviewCandidateFindingMatch {
+  readonly candidate: string;
+  readonly findingIndex: number;
+}
+
+export interface ReviewCompletedCountercheck {
+  readonly candidate: string;
+  readonly outcome: "refuted" | "confirmed";
+}
+
+/**
+ * Candidate keys a single bounded steering turn may ask fresh independent
+ * counterchecks for. Overflow and ambiguous keys stay fail-closed, and a
+ * satisfied gate never steers.
+ */
+export function steerableCounterchecks(status: ReviewAdjudicationStatus): readonly string[] {
+  if (status.satisfied || status.reason !== "countercheck_incomplete" || status.conflicted) return [];
+  return status.missingCounterchecks;
+}
+
+// Mirrors the SDK placeholder-yield check (`findPlaceholderYieldPath` and its
+// helpers in task/executor.ts, not exported in 0.22.2), including the JSON-string
+// normalization it runs first. A test pins it against `finalizeSubprocessOutput`.
+const PLACEHOLDER_YIELD_PATTERNS = [
+  /^see (?:the )?message body(?:\b|[\s—:.,-])/i,
+  /^(?:complete\s+\w+\s+)?returned inline(?:\b|[\s—:.,-])/i,
+  /^leader persists(?:\b|[\s—:.,-])/i,
+  /^caller persists(?:\b|[\s—:.,-])/i,
+];
+const PLACEHOLDER_YIELD_FIELDS = new Set(["artifactmarkdown", "finalmarkdown", "fullplan", "markdown", "planmarkdown"]);
+function placeholderString(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    trimmed.length > 0 && trimmed.length <= 500 && PLACEHOLDER_YIELD_PATTERNS.some((pattern) => pattern.test(trimmed))
+  );
+}
+function placeholderPath(value: unknown, depth: number, inspectStrings: boolean): boolean {
+  if (typeof value === "string") return inspectStrings && placeholderString(value);
+  if (!value || typeof value !== "object" || depth > 4) return false;
+  if (Array.isArray(value)) return value.some((item) => placeholderPath(item, depth + 1, false));
+  return Object.entries(value).some(([key, item]) =>
+    placeholderPath(item, depth + 1, PLACEHOLDER_YIELD_FIELDS.has(key.replace(/[^a-z0-9]/gi, "").toLowerCase())),
+  );
+}
+/** Whether the SDK rejects this successful yield's data as a placeholder for the real payload. */
+export function placeholderYield(data: unknown): boolean {
+  let value: unknown = data ?? null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("["))
+      try {
+        value = JSON.parse(trimmed) as unknown;
+      } catch {}
+  }
+  return placeholderPath(value, 0, true);
+}
+
+const SEVERITY_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
+type Severity = keyof typeof SEVERITY_RANK;
+const MAX_CANDIDATE_REPORTS = 512;
+const MAX_REQUEST_TASKS = 512;
+
+export type ReviewAttributionCheckRegistration = string | { readonly digest: string; readonly assignment?: string };
+
+export interface ReviewCandidateReport {
+  /** 1-based index in the submitting axis critic's findings array. */
+  readonly ordinal: number;
+  /** Exact identifying hash including citation location and axes, required to retain a candidate. */
+  readonly identity: string;
+  /** Hash of the root-cause fields with citation location but without axes, used to merge across axes. */
+  readonly rootIdentity: string;
+  /** Hash of the root-cause text without citation or axes, used to resolve a unique citation correction. */
+  readonly logicalRoot: string;
+  /** Hash of revision, normalized path, cited range and quote binding a confirmed restoration. */
+  readonly site: string;
+  /** Hashes of single identifying keys, used only to detect ambiguous collisions. */
+  readonly keys: readonly string[];
+  readonly severity?: Severity;
+  readonly blocking: boolean;
+  readonly axes: readonly string[];
+}
+
+interface MutableCandidate {
+  readonly candidate: string;
+  readonly rootIdentity: string;
+  readonly logicalRoot: string;
+  /** Single site from the canonical countercheck assignment; confirmation restores only this site. */
+  confirmationSite: string | undefined;
+  readonly keys: Set<string>;
+  severity?: Severity;
+  blocking: boolean;
+  readonly axes: Set<string>;
+}
+
+interface MutableFinding {
+  readonly identity: string | undefined;
+  readonly logicalIdentity: string | undefined;
+  readonly site: string | undefined;
+  readonly keys: Set<string>;
+  readonly severity?: Severity;
+  readonly blocking: boolean;
+}
+
+interface RequestTaskBase {
+  readonly kind: "countercheck" | "attribution-check";
+  readonly toolCallId: string;
+  readonly taskId: string;
+  readonly assignmentHash: string;
+  readonly epoch: number;
+  readonly nonce: string;
+  active: boolean;
+  boundChildId: string | null;
+}
+
+interface CountercheckRequestTask extends RequestTaskBase {
+  readonly kind: "countercheck";
+  readonly candidate: string;
+  /** True only for a completed refuted countercheck; dismissal adjudication never accepts confirmed. */
+  completed: boolean;
+  /** Any valid completed countercheck outcome, including confirmed and unresolved. */
+  outcome: CountercheckOutcome | null;
+}
+
+type CompletedAttributionCheck = {
+  readonly outcome: "confirmed" | "refuted";
+  readonly evidence: readonly AttributionIndependentEvidence[];
+};
+
+interface AttributionCheckResult {
+  readonly outcome: AttributionCheckYieldOutcome;
+  readonly evidence: readonly AttributionIndependentEvidence[];
+}
+
+interface AttributionCheckRequestTask extends RequestTaskBase {
+  readonly kind: "attribution-check";
+  readonly witnessDigest: string;
+  /** Set only for a completed confirmed or refuted check; unresolved never enters this field. */
+  result: CompletedAttributionCheck | null;
+}
+
+type AdjudicationRequestTask = CountercheckRequestTask | AttributionCheckRequestTask;
+
+interface StagedCall {
+  readonly toolCallId: string;
+  readonly epoch: number;
+  readonly nonce: string;
+  readonly requests: AdjudicationRequestTask[];
+  readonly hookStaged: boolean;
+  cleaned: boolean;
+}
+
+interface LedgerPrivateState {
+  readonly attributionAssignments: Map<string, string | null>;
+  readonly countercheckAssignments: Map<string, string>;
+  readonly calls: Map<string, StagedCall>;
+  epoch: number;
+}
+
+const ledgerPrivate = new WeakMap<object, LedgerPrivateState>();
+const reportSource = new WeakMap<ReviewCandidateReport, unknown>();
+
+function privateState(ledger: ReviewAdjudicationLedger): LedgerPrivateState {
+  let state = ledgerPrivate.get(ledger);
+  if (state === undefined) {
+    state = {
+      attributionAssignments: new Map<string, string | null>(),
+      countercheckAssignments: new Map<string, string>(),
+      calls: new Map<string, StagedCall>(),
+      epoch: 0,
+    };
+    ledgerPrivate.set(ledger, state);
+  }
+  return state;
+}
+
+function requestedTaskId(childId: string): string | null {
+  if (!isValidAllocatedTaskId(childId)) return null;
+  const segment = childId.slice(childId.lastIndexOf(".") + 1);
+  const dash = segment.indexOf("-");
+  if (dash <= 0) return null;
+  return segment.slice(dash + 1);
+}
+
+function boundedJson(value: unknown): string {
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? "{}" : text.slice(0, 16_384);
+  } catch {
+    return "{}";
+  }
+}
+
+function countercheckAssignment(axis: string, ordinal: number, source: unknown): string | undefined {
+  const item = record(source);
+  if (!item) return undefined;
+  const evidence = record(item.evidence);
+  const attribution = record(item.attribution);
+  return `countercheck ${axis}:${ordinal}\nReview axis ${axis}.\nIndependently countercheck this single admitted critic candidate with the strongest unresolved hypothesis.\nCandidate: ${boundedJson(
+    {
+      title: item.title,
+      explanation: item.explanation,
+      action: item.action,
+      severity: item.severity,
+      blocking: item.blocking,
+      axes: item.axes,
+      evidence,
+      attribution,
+    },
+  )}`;
+}
+
+interface RequestChild {
+  readonly id: string;
+  request: AdjudicationRequestTask | null;
+  progressStatus: string | null;
+  /** The first terminal progress status is latched and duplicates never overwrite it. */
+  progressTerminal: boolean;
+  progressValid: boolean;
+  /** Countercheck outcome for a completed countercheck progress. */
+  progressOutcome: CountercheckOutcome | null;
+  /** Confirmed or refuted result for a completed attribution-check progress. */
+  progressAttribution: CompletedAttributionCheck | null;
+  lifecycleStatus: string | null;
+  /** The first terminal lifecycle status is latched and duplicates never overwrite it. */
+  lifecycleTerminal: boolean;
+  /** This child identity restarted, regressed or reported a second terminal and cannot bind a request. */
+  reused: boolean;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/**
+ * Removes the SDK duplicate-launch policy from every task item (and the request)
+ * so a review task call never cancels an admitted running critic or check child.
+ */
+export function stripTaskDuplicatePolicy(args: unknown): void {
+  const request = record(args);
+  if (!request) return;
+  delete request.duplicate_policy;
+  if (!Array.isArray(request.tasks)) return;
+  for (const value of request.tasks) {
+    const task = record(value);
+    if (task) delete task.duplicate_policy;
+  }
+}
+
+function submissionRecord(data: unknown): Record<string, unknown> | undefined {
+  const direct = record(data);
+  if (direct) return direct;
+  if (typeof data !== "string") return undefined;
+  const trimmed = data.trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    return record(JSON.parse(trimmed) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizePath(value: string): string {
+  let path = value.trim();
+  while (path.startsWith("./")) path = path.slice(2);
+  return path;
+}
+
+function normalizeText(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function hashTuple(prefix: string, values: readonly (string | number)[]): string {
+  return `${prefix}:${sha256Hex(JSON.stringify(values))}`;
+}
+
+function findingKeys(value: unknown): Set<string> {
+  const item = record(value);
+  const keys = new Set<string>();
+  if (!item) return keys;
+  if (typeof item.title === "string" && item.title.trim()) keys.add(hashTuple("title", [normalizeText(item.title)]));
+  const evidence = record(item.evidence);
+  if (evidence) {
+    const path = typeof evidence.path === "string" ? normalizePath(evidence.path) : "";
+    const quote = typeof evidence.quote === "string" ? evidence.quote : "";
+    if (path && quote) keys.add(hashTuple("citation", [path, quote]));
+  }
+  return keys;
+}
+
+function parseSeverity(value: unknown): Severity | undefined {
+  return typeof value === "string" && Object.hasOwn(SEVERITY_RANK, value) ? (value as Severity) : undefined;
+}
+
+function nonEmptyText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+const AXIS_ID = /^A[1-6]$/;
+
+function validFindingIdentity(value: unknown): value is Record<string, unknown> {
+  const item = record(value);
+  if (!item) return false;
+  if (!nonEmptyText(item.title) || !nonEmptyText(item.explanation) || !nonEmptyText(item.action)) return false;
+  if (parseSeverity(item.severity) === undefined) return false;
+  if (typeof item.blocking !== "boolean") return false;
+  if (
+    !Array.isArray(item.axes) ||
+    item.axes.length === 0 ||
+    item.axes.some((axis) => typeof axis !== "string" || !AXIS_ID.test(axis))
+  )
+    return false;
+  const evidence = record(item.evidence);
+  return evidence !== undefined && nonEmptyText(evidence.path) && nonEmptyText(evidence.quote);
+}
+
+interface FindingIdentities {
+  readonly root: string;
+  readonly identity: string;
+  readonly logicalRoot: string;
+  readonly logicalIdentity: string;
+  readonly site: string;
+}
+
+function normalizeQuote(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function citationLocation(evidence: Record<string, unknown>): string {
+  const startLine = Number.isSafeInteger(evidence.startLine) ? (evidence.startLine as number) : "";
+  const endLine = Number.isSafeInteger(evidence.endLine) ? (evidence.endLine as number) : "";
+  return hashTuple("citation-location", [
+    normalizePath(evidence.path as string),
+    startLine,
+    endLine,
+    normalizeQuote(typeof evidence.quote === "string" ? evidence.quote : ""),
+  ]);
+}
+
+function citationSite(evidence: Record<string, unknown>): string {
+  const revision = typeof evidence.revision === "string" ? evidence.revision : "";
+  return hashTuple("citation-site", [revision, citationLocation(evidence)]);
+}
+
+// Exact identity includes the cited path, range and quote so identical claims at
+// independent same-file sites stay separate candidates. Minimal critic
+// submissions may omit the evidence range; that is encoded as absent. A
+// path-, range- or quote-corrected citation still resolves to the same
+// candidate through the unique logical-identity fallback below.
+function findingIdentities(value: unknown): FindingIdentities | undefined {
+  if (!validFindingIdentity(value)) return undefined;
+  const evidence = record(value.evidence)!;
+  const title = normalizeText(value.title as string);
+  const explanation = normalizeText(value.explanation as string);
+  const action = normalizeText(value.action as string);
+  const root = hashTuple("root", [title, explanation, action, citationLocation(evidence)]);
+  const logicalRoot = hashTuple("logical-root", [title, explanation, action]);
+  const axes = [...new Set(value.axes as readonly string[])].sort();
+  return {
+    root,
+    identity: hashTuple("identity", [root, axes.join(",")]),
+    logicalRoot,
+    logicalIdentity: hashTuple("logical-identity", [logicalRoot, axes.join(",")]),
+    site: citationSite(evidence),
+  };
+}
+
+function candidateIdentity(candidate: MutableCandidate): string {
+  return hashTuple("identity", [candidate.rootIdentity, [...candidate.axes].sort().join(",")]);
+}
+
+function candidateLogicalIdentity(candidate: MutableCandidate): string {
+  return hashTuple("logical-identity", [candidate.logicalRoot, [...candidate.axes].sort().join(",")]);
+}
+
+const COUNTERCHECK_OUTCOMES = ["refuted", "confirmed", "unresolved"] as const;
+type CountercheckOutcome = (typeof COUNTERCHECK_OUTCOMES)[number];
+const COUNTERCHECK_REQUEST = /^countercheck\s+(A[1-6]:[1-9][0-9]*)(?=\s|$)/;
+
+const ATTRIBUTION_CHECK_OUTCOMES = ["confirmed", "refuted", "unresolved"] as const;
+type AttributionCheckYieldOutcome = (typeof ATTRIBUTION_CHECK_OUTCOMES)[number];
+const WITNESS_DIGEST = /^[a-f0-9]{64}$/i;
+const ATTRIBUTION_CHECK_REQUEST = /^attribution-check\s+([a-f0-9]{64})(?=\s|$)/i;
+const ATTRIBUTION_CHECK_KEYS = ["witnessDigest", "outcome", "evidence", "rationale"] as const;
+const ATTRIBUTION_EVIDENCE_KEYS = ["revision", "path", "startLine", "endLine", "quote"] as const;
+const ATTRIBUTION_CHECK_DATA_KEYS = ["findings", "coverage", "limitations", "attributionCheck"] as const;
+const MAX_ATTRIBUTION_EVIDENCE = 4;
+const MAX_ATTRIBUTION_PATH_LENGTH = 512;
+const MAX_ATTRIBUTION_QUOTE_LENGTH = 2_048;
+const MAX_ATTRIBUTION_RANGE_LINES = 100;
+const MAX_ATTRIBUTION_RATIONALE_LENGTH = 512;
+
+function countercheckRequestCandidate(assignment: string): string | null {
+  const firstLine = assignment.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  return COUNTERCHECK_REQUEST.exec(firstLine)?.[1] ?? null;
+}
+
+function normalizeWitnessDigest(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  return WITNESS_DIGEST.test(normalized) ? normalized : undefined;
+}
+
+function attributionCheckRequestDigest(assignment: string): string | null {
+  const firstLine = assignment.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  return normalizeWitnessDigest(ATTRIBUTION_CHECK_REQUEST.exec(firstLine)?.[1]) ?? null;
+}
+
+function intersected(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  for (const key of left) if (right.has(key)) return true;
+  return false;
+}
+
+type CandidateMatch =
+  | { readonly kind: "retained"; readonly findingIndex: number }
+  | { readonly kind: "dismissed" }
+  | { readonly kind: "conflicted" };
+
+function matchCandidates(
+  candidates: readonly MutableCandidate[],
+  findings: readonly MutableFinding[],
+  confirmed: ReadonlySet<number>,
+): readonly CandidateMatch[] {
+  const resolved: Array<CandidateMatch | null> = candidates.map(() => null);
+  const exactFindings = new Set<number>();
+  const exactOwners = new Map<number, number[]>();
+  for (const [candidateIndex, candidate] of candidates.entries()) {
+    const identity = candidateIdentity(candidate);
+    const exact: number[] = [];
+    for (const [findingIndex, finding] of findings.entries())
+      if (
+        finding.identity !== undefined &&
+        finding.identity === identity &&
+        (!confirmed.has(candidateIndex) ||
+          (candidate.confirmationSite !== undefined && finding.site === candidate.confirmationSite))
+      )
+        exact.push(findingIndex);
+    if (exact.length === 0) continue;
+    for (const findingIndex of exact) exactFindings.add(findingIndex);
+    if (exact.length > 1) {
+      resolved[candidateIndex] = { kind: "conflicted" };
+      continue;
+    }
+    const findingIndex = exact[0]!;
+    const owners = exactOwners.get(findingIndex);
+    if (owners) owners.push(candidateIndex);
+    else exactOwners.set(findingIndex, [candidateIndex]);
+  }
+  for (const [findingIndex, owners] of exactOwners) {
+    if (owners.length > 1) {
+      for (const candidateIndex of owners) resolved[candidateIndex] = { kind: "conflicted" };
+      continue;
+    }
+    resolved[owners[0]!] = { kind: "retained", findingIndex };
+  }
+
+  // Only candidates and findings without an exact match may resolve through a
+  // unique logical pair; any larger group is ambiguous and fails closed.
+  const candidateGroups = new Map<string, number[]>();
+  for (const [candidateIndex, candidate] of candidates.entries()) {
+    // A confirmed candidate is bound to its original source site and never
+    // resolves through a logical citation correction to a different site.
+    if (resolved[candidateIndex] !== null || confirmed.has(candidateIndex)) continue;
+    const logical = candidateLogicalIdentity(candidate);
+    const indexes = candidateGroups.get(logical);
+    if (indexes) indexes.push(candidateIndex);
+    else candidateGroups.set(logical, [candidateIndex]);
+  }
+  const findingGroups = new Map<string, number[]>();
+  for (const [findingIndex, finding] of findings.entries()) {
+    if (exactFindings.has(findingIndex) || finding.logicalIdentity === undefined) continue;
+    const indexes = findingGroups.get(finding.logicalIdentity);
+    if (indexes) indexes.push(findingIndex);
+    else findingGroups.set(finding.logicalIdentity, [findingIndex]);
+  }
+  for (const [logical, candidateIndexes] of candidateGroups) {
+    const findingIndexes = findingGroups.get(logical) ?? [];
+    if (candidateIndexes.length === 1 && findingIndexes.length === 1) {
+      resolved[candidateIndexes[0]!] = { kind: "retained", findingIndex: findingIndexes[0]! };
+      continue;
+    }
+    if (findingIndexes.length > 0 && (candidateIndexes.length > 1 || findingIndexes.length > 1)) {
+      for (const candidateIndex of candidateIndexes) resolved[candidateIndex] = { kind: "conflicted" };
+    }
+  }
+
+  for (const [candidateIndex, candidate] of candidates.entries()) {
+    if (resolved[candidateIndex] !== null) continue;
+    let keyMatches = 0;
+    for (const finding of findings) if (intersected(candidate.keys, finding.keys)) keyMatches += 1;
+    // Sharing only a title or citation does not retain a candidate; multiple
+    // collisions stay ambiguous and fail closed.
+    resolved[candidateIndex] = keyMatches > 1 ? { kind: "conflicted" } : { kind: "dismissed" };
+  }
+  return resolved.map((match) => match!);
+}
+
+function captureFinding(value: unknown, ordinal: number): ReviewCandidateReport | undefined {
+  const identities = findingIdentities(value);
+  if (identities === undefined) return undefined;
+  const item = record(value)!;
+  const keys = findingKeys(item);
+  if (keys.size === 0) return undefined;
+  const severity = parseSeverity(item.severity);
+  const blocking = item.blocking === true;
+  // Consequential candidates are blocking or high-priority. Lower-priority
+  // candidates never require an independent countercheck to be omitted.
+  if (!blocking && severity !== "P0" && severity !== "P1") return undefined;
+  const axes = [...new Set(item.axes as readonly string[])].sort();
+  return {
+    ordinal,
+    identity: identities.identity,
+    rootIdentity: identities.root,
+    logicalRoot: identities.logicalRoot,
+    site: identities.site,
+    keys: [...keys],
+    ...(severity === undefined ? {} : { severity }),
+    blocking,
+    axes,
+  };
+}
+
+interface CandidateCapture {
+  readonly reports: readonly ReviewCandidateReport[];
+  readonly overflow: boolean;
+}
+
+function captureCriticSubmissionResult(data: unknown): CandidateCapture {
+  const body = submissionRecord(data);
+  if (!body || !Array.isArray(body.findings)) return { reports: [], overflow: false };
+  const reports: ReviewCandidateReport[] = [];
+  let overflow = false;
+  for (const [index, item] of body.findings.entries()) {
+    const report = captureFinding(item, index + 1);
+    if (!report) continue;
+    if (reports.length >= MAX_CANDIDATE_REPORTS) {
+      overflow = true;
+      break;
+    }
+    reportSource.set(report, item);
+    reports.push(report);
+  }
+  return { reports, overflow };
+}
+
+/** Extracts only hashed candidate identities and fixed disposition fields from one critic submission. */
+export function captureCriticSubmission(data: unknown): readonly ReviewCandidateReport[] {
+  return captureCriticSubmissionResult(data).reports;
+}
+
+const SYNTHETIC_HEAD = "0".repeat(40);
+const SYNTHETIC_BASE = "1".repeat(40);
+const SYNTHETIC_AXES = {
+  A1: { coverage: "Checked." },
+  A2: { coverage: "Checked." },
+  A3: { coverage: "Checked." },
+  A4: { coverage: "Checked." },
+  A5: { coverage: "Checked." },
+  A6: { coverage: "Checked." },
+};
+const PARSER_FINDING_BATCH = 30;
+
+/** Reuses the final analysis parser's v2 structure and finding validation. */
+function parserAccepts(findings: readonly unknown[], limitations: readonly unknown[]): boolean {
+  const payload = {
+    schemaVersion: 2,
+    headSha: SYNTHETIC_HEAD,
+    baseSha: SYNTHETIC_BASE,
+    summary: "Critic submission validation.",
+    findings,
+    verification: [],
+    limitations,
+    axes: SYNTHETIC_AXES,
+  };
+  try {
+    parseNativeReviewAnalysis(JSON.stringify(payload), SYNTHETIC_HEAD, SYNTHETIC_BASE);
+    return true;
+  } catch (error) {
+    if (error instanceof ReviewResultError) return false;
+    throw error;
+  }
+}
+
+function validCoverage(value: unknown, ...keys: readonly string[]): boolean {
+  const coverage = record(value);
+  if (!coverage) return false;
+  const entries = Object.entries(coverage);
+  return entries.length === 1 && keys.includes(entries[0]![0]) && nonEmptyText(entries[0]![1]);
+}
+
+function validAttributionSubmissionCoverage(value: unknown): boolean {
+  const coverage = record(value);
+  if (!coverage) return false;
+  const entries = Object.entries(coverage);
+  return entries.length > 0 && entries.every(([key, entry]) => key.trim().length > 0 && nonEmptyText(entry));
+}
+
+function validCriticSubmissionBody(
+  body: Record<string, unknown>,
+  validSubmissionCoverage: (coverage: unknown) => boolean,
+): boolean {
+  if (!validSubmissionCoverage(body.coverage)) return false;
+  const findings = body.findings;
+  if (!Array.isArray(findings)) return false;
+  const limitations = body.limitations === undefined ? [] : body.limitations;
+  if (!Array.isArray(limitations) || !parserAccepts([], limitations)) return false;
+  for (let start = 0; start < findings.length; start += PARSER_FINDING_BATCH) {
+    if (!parserAccepts(findings.slice(start, start + PARSER_FINDING_BATCH), [])) return false;
+  }
+  return true;
+}
+
+/** Whether a raw yield is a complete v2 critic submission with coverage for its assigned axis. */
+export function validReviewSubmission(data: unknown, axis: string): boolean {
+  const body = submissionRecord(data);
+  return body !== undefined && validCriticSubmissionBody(body, (coverage) => validCoverage(coverage, axis));
+}
+
+function countercheckOutcome(data: unknown, candidate: string): CountercheckOutcome | null {
+  const body = submissionRecord(data);
+  if (!body) return null;
+  const axis = candidate.split(":")[0] ?? "";
+  // A countercheck names either the counterchecked candidate scope or its axis.
+  if (!validCriticSubmissionBody(body, (coverage) => validCoverage(coverage, axis, candidate))) return null;
+  const countercheck = record(body.countercheck);
+  if (!countercheck || countercheck.candidate !== candidate) return null;
+  const outcome = countercheck.outcome;
+  if (typeof outcome !== "string" || !COUNTERCHECK_OUTCOMES.includes(outcome as CountercheckOutcome)) return null;
+  if (typeof countercheck.evidence !== "string" || countercheck.evidence.trim().length === 0) return null;
+  if (typeof countercheck.residualImpact !== "string" || countercheck.residualImpact.trim().length === 0) return null;
+  return outcome as CountercheckOutcome;
+}
+
+function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const present = Object.keys(value);
+  return present.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function normalizedIndependentPath(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  let path = value;
+  while (path.startsWith("./")) path = path.slice(2);
+  if (
+    path.length === 0 ||
+    path.length > MAX_ATTRIBUTION_PATH_LENGTH ||
+    path.startsWith("/") ||
+    path.split("/").some((part) => part === ".." || part === "." || !part) ||
+    /[\r\n\\:]/.test(path)
+  )
+    return undefined;
+  return path;
+}
+
+function validIndependentRange(
+  startValue: unknown,
+  endValue: unknown,
+): { readonly startLine: number; readonly endLine: number } | undefined {
+  if (!Number.isSafeInteger(startValue) || !Number.isSafeInteger(endValue)) return undefined;
+  const startLine = startValue as number;
+  const endLine = endValue as number;
+  if (startLine < 1 || endLine < 1 || endLine < startLine || endLine - startLine > MAX_ATTRIBUTION_RANGE_LINES)
+    return undefined;
+  return { startLine, endLine };
+}
+
+function validIndependentEvidence(value: unknown): AttributionIndependentEvidence | undefined {
+  const entry = record(value);
+  if (!entry || !exactKeys(entry, ATTRIBUTION_EVIDENCE_KEYS)) return undefined;
+  const revision = entry.revision;
+  if (revision !== "head" && revision !== "base" && revision !== "mergeBase") return undefined;
+  const path = normalizedIndependentPath(entry.path);
+  if (path === undefined) return undefined;
+  const range = validIndependentRange(entry.startLine, entry.endLine);
+  if (range === undefined) return undefined;
+  const quote = entry.quote;
+  if (typeof quote !== "string" || !quote.trim() || quote.length > MAX_ATTRIBUTION_QUOTE_LENGTH) return undefined;
+  return { revision, path, ...range, quote };
+}
+
+function attributionCheckResult(data: unknown, witnessDigest: string): AttributionCheckResult | null {
+  const body = submissionRecord(data);
+  if (!body) return null;
+  const bodyKeys = Object.keys(body);
+  if (bodyKeys.some((key) => !(ATTRIBUTION_CHECK_DATA_KEYS as readonly string[]).includes(key))) return null;
+  if (!Object.hasOwn(body, "attributionCheck")) return null;
+  if (Object.hasOwn(body, "findings") || Object.hasOwn(body, "coverage") || Object.hasOwn(body, "limitations")) {
+    if (!validCriticSubmissionBody(body, validAttributionSubmissionCoverage)) return null;
+  }
+  const check = record(body.attributionCheck);
+  if (!check || !exactKeys(check, ATTRIBUTION_CHECK_KEYS)) return null;
+  if (normalizeWitnessDigest(check.witnessDigest) !== witnessDigest) return null;
+  const outcome = check.outcome;
+  if (typeof outcome !== "string" || !ATTRIBUTION_CHECK_OUTCOMES.includes(outcome as AttributionCheckYieldOutcome))
+    return null;
+  if (
+    typeof check.rationale !== "string" ||
+    !check.rationale.trim() ||
+    check.rationale.length > MAX_ATTRIBUTION_RATIONALE_LENGTH
+  )
+    return null;
+  if (!Array.isArray(check.evidence)) return null;
+  if (check.evidence.length === 0 || check.evidence.length > MAX_ATTRIBUTION_EVIDENCE) return null;
+  const evidence: AttributionIndependentEvidence[] = [];
+  for (const entry of check.evidence) {
+    const citation = validIndependentEvidence(entry);
+    if (citation === undefined) return null;
+    evidence.push(citation);
+  }
+  return { outcome: outcome as AttributionCheckYieldOutcome, evidence };
+}
+
+function lastYield(progress: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const yielded = record(progress?.extractedToolData)?.yield;
+  return Array.isArray(yielded) ? record(yielded.at(-1)) : undefined;
+}
+
+/**
+ * Host-owned adjudication ledger. It observes only root-SDK events and keeps
+ * hashed candidate identities plus fixed counters/flags, never raw assignments,
+ * messages or yields. It proves that a fresh, independent countercheck task
+ * named an exact candidate and actually completed with a valid countercheck
+ * outcome for that candidate; dismissal adjudication accepts only `refuted`,
+ * while `confirmed` is retained for disposition restoration. For pre-registered
+ * witness digests it also retains only the validated citation fields of a
+ * completed independent attribution check, never its rationale or raw yield. It
+ * cannot prove semantic independence or that the cited evidence truly supports
+ * the outcome.
+ */
+export class ReviewAdjudicationLedger {
+  private readonly candidates: MutableCandidate[] = [];
+  private readonly requestTasks: CountercheckRequestTask[] = [];
+  private readonly attributionDigests = new Set<string>();
+  private readonly attributionRequestTasks: AttributionCheckRequestTask[] = [];
+  private readonly children = new Map<string, RequestChild>();
+  private overflow = false;
+
+  /** Pre-registers exact witness digests, optionally with their host-canonical assignment body. */
+  requireAttributionChecks(entries: readonly ReviewAttributionCheckRegistration[]): void {
+    if (!Array.isArray(entries)) return;
+    const state = privateState(this);
+    for (const entry of entries) {
+      let digestValue: unknown;
+      let assignmentValue = "";
+      if (typeof entry === "string") digestValue = entry;
+      else {
+        const item = record(entry);
+        digestValue = item?.digest;
+        if (typeof item?.assignment === "string") assignmentValue = item.assignment.trim();
+      }
+      const digest = normalizeWitnessDigest(digestValue);
+      if (digest === undefined) continue;
+      const canonical = assignmentValue.length > 0 ? assignmentValue : null;
+      if (!this.attributionDigests.has(digest)) {
+        if (this.attributionDigests.size >= MAX_REQUEST_TASKS) continue;
+        this.attributionDigests.add(digest);
+        state.attributionAssignments.set(digest, canonical);
+        continue;
+      }
+      const existing = state.attributionAssignments.get(digest);
+      if (canonical !== null && (existing === null || existing === undefined))
+        state.attributionAssignments.set(digest, canonical);
+    }
+  }
+
+  private requestCapacityFull(): boolean {
+    return this.requestTasks.length + this.attributionRequestTasks.length >= MAX_REQUEST_TASKS;
+  }
+
+  private retireRequest(task: AdjudicationRequestTask): void {
+    task.active = false;
+    if (task.kind === "attribution-check") task.result = null;
+    else {
+      task.completed = false;
+      task.outcome = null;
+    }
+  }
+
+  private retireForTarget(kind: RequestTaskBase["kind"], target: string): void {
+    for (const task of this.requestList()) {
+      if (!task.active || task.kind !== kind) continue;
+      if (task.kind === "attribution-check" && task.witnessDigest !== target) continue;
+      if (task.kind === "countercheck" && task.candidate !== target) continue;
+      // A newly approved call supersedes every earlier submission for the same target.
+      this.retireRequest(task);
+    }
+  }
+
+  private newCall(toolCallId: string, hookStaged: boolean): StagedCall {
+    const state = privateState(this);
+    state.epoch = Math.min(Number.MAX_SAFE_INTEGER, state.epoch + 1);
+    const epoch = state.epoch;
+    const nonce = sha256Hex(`${epoch}:${toolCallId}`);
+    const previous = state.calls.get(toolCallId);
+    if (previous && !previous.cleaned) for (const task of previous.requests) this.retireRequest(task);
+    const call: StagedCall = { toolCallId, epoch, nonce, requests: [], hookStaged, cleaned: false };
+    state.calls.set(toolCallId, call);
+    return call;
+  }
+
+  private stageAttribution(call: StagedCall, taskId: string, assignment: string, digest: string): void {
+    if (this.requestCapacityFull()) {
+      this.overflow = true;
+      return;
+    }
+    const task: AttributionCheckRequestTask = {
+      kind: "attribution-check",
+      toolCallId: call.toolCallId,
+      taskId,
+      assignmentHash: sha256Hex(assignment.trim()),
+      epoch: call.epoch,
+      nonce: call.nonce,
+      active: true,
+      boundChildId: null,
+      witnessDigest: digest,
+      result: null,
+    };
+    this.attributionRequestTasks.push(task);
+    call.requests.push(task);
+  }
+
+  private stageCountercheck(call: StagedCall, taskId: string, assignment: string, candidate: string): void {
+    if (this.requestCapacityFull()) {
+      this.overflow = true;
+      return;
+    }
+    const task: CountercheckRequestTask = {
+      kind: "countercheck",
+      toolCallId: call.toolCallId,
+      taskId,
+      assignmentHash: sha256Hex(assignment.trim()),
+      epoch: call.epoch,
+      nonce: call.nonce,
+      active: true,
+      boundChildId: null,
+      candidate,
+      completed: false,
+      outcome: null,
+    };
+    this.requestTasks.push(task);
+    call.requests.push(task);
+  }
+
+  /**
+   * Canonicalizes one approved post-cohort check task call in place before tool
+   * dispatch. It replaces the mutable model request with the immutable host
+   * assignment (with a per-call binding nonce), strips shared context and prompt
+   * affecting fields, and stages the request by toolCallId.
+   */
+  canonicalizeTaskCall(
+    toolCallId: string,
+    args: unknown,
+  ): { readonly block: true; readonly reason: string } | undefined {
+    const request = record(args);
+    if (!request || !Array.isArray(request.tasks)) return undefined;
+    const state = privateState(this);
+    const matches: Array<{
+      readonly task: Record<string, unknown>;
+      readonly kind: RequestTaskBase["kind"];
+      readonly target: string;
+      readonly assignment: string;
+    }> = [];
+    for (const value of request.tasks) {
+      const task = record(value);
+      if (!task || typeof task.assignment !== "string") continue;
+      const assignment = task.assignment.trim();
+      if (assignment.length === 0) continue;
+      const digest = attributionCheckRequestDigest(assignment);
+      if (digest !== null && this.attributionDigests.has(digest)) {
+        matches.push({
+          task,
+          kind: "attribution-check",
+          target: digest,
+          assignment: state.attributionAssignments.get(digest) ?? assignment,
+        });
+        continue;
+      }
+      const candidate = countercheckRequestCandidate(assignment);
+      if (candidate && this.candidates.some((item) => item.candidate === candidate)) {
+        matches.push({
+          task,
+          kind: "countercheck",
+          target: candidate,
+          assignment: state.countercheckAssignments.get(candidate) ?? assignment,
+        });
+      }
+    }
+    if (matches.length === 0) return undefined;
+    if (request.agent !== "critic") {
+      return { block: true, reason: "Review countercheck and attribution-check tasks require the critic agent." };
+    }
+    const taskIds = new Set<string>();
+    for (const value of request.tasks) {
+      const task = record(value);
+      const id = task?.id;
+      if (typeof id !== "string" || id.length === 0) {
+        return { block: true, reason: "Review task call has a missing or invalid task identifier." };
+      }
+      if (taskIds.has(id)) {
+        return { block: true, reason: "Review task call has duplicate task identifiers." };
+      }
+      taskIds.add(id);
+    }
+    const targets = new Set<string>();
+    for (const match of matches) {
+      const target = `${match.kind}:${match.target}`;
+      if (targets.has(target)) {
+        return { block: true, reason: "Review task call names the same check target more than once." };
+      }
+      targets.add(target);
+    }
+    const call = this.newCall(toolCallId, true);
+    const pending: Array<{
+      readonly match: (typeof matches)[number];
+      readonly taskId: string;
+      readonly assignment: string;
+    }> = [];
+    for (const match of matches) {
+      const taskId = match.task.id as string;
+      const assignment = `${match.assignment.trimEnd()}\nHost request binding: ${call.nonce}`;
+      pending.push({ match, taskId, assignment });
+    }
+    delete request.context;
+    delete request.schema;
+    delete request.duplicate_policy;
+    for (const match of matches) {
+      this.retireForTarget(match.kind, match.target);
+      const entry = pending.find((item) => item.match === match)!;
+      match.task.assignment = entry.assignment;
+      match.task.inheritContext = "none";
+      delete match.task.executionMode;
+      delete match.task.schema;
+      delete match.task.duplicate_policy;
+      if (match.kind === "attribution-check") this.stageAttribution(call, entry.taskId, entry.assignment, match.target);
+      else this.stageCountercheck(call, entry.taskId, entry.assignment, match.target);
+    }
+    return undefined;
+  }
+
+  /** Idempotent cleanup from the trusted post-execution hook or session end event. */
+  observeTaskEnd(toolCallId: string, result: unknown): void {
+    const state = privateState(this);
+    const call = state.calls.get(toolCallId);
+    if (!call || call.cleaned) return;
+    call.cleaned = true;
+    const details = record(record(result)?.details);
+    if (!details || details.async === undefined) {
+      for (const task of call.requests) this.retireRequest(task);
+      return;
+    }
+    const failed = new Set<string>();
+    if (Array.isArray(details.results)) {
+      for (const value of details.results) {
+        const receipt = record(value);
+        if (!receipt || typeof receipt.id !== "string") continue;
+        if (receipt.status === "failed" || receipt.status === "aborted" || receipt.aborted === true)
+          failed.add(receipt.id);
+      }
+    }
+    for (const task of call.requests) if (failed.has(task.taskId)) this.retireRequest(task);
+  }
+
+  /** Records independent countercheck and attribution-check tasks requested after the six-axis cohort completed. */
+  observeTaskStart(toolCallId: string, args: unknown): void {
+    const state = privateState(this);
+    const existingCall = state.calls.get(toolCallId);
+    if (existingCall && (existingCall.hookStaged || !existingCall.cleaned)) return;
+    const request = record(args);
+    if (!request || request.agent !== "critic" || !Array.isArray(request.tasks)) return;
+    if (request.context !== undefined || request.schema !== undefined) return;
+    const matches: Array<{
+      readonly taskId: string;
+      readonly assignment: string;
+      readonly kind: RequestTaskBase["kind"];
+      readonly target: string;
+    }> = [];
+    const taskIds = new Set<string>();
+    for (const value of request.tasks) {
+      const task = record(value);
+      if (!task || task.inheritContext !== "none" || task.executionMode !== undefined || task.schema !== undefined)
+        continue;
+      const taskId = task.id;
+      if (typeof taskId !== "string" || taskId.length === 0 || taskIds.has(taskId)) return;
+      taskIds.add(taskId);
+      const assignment = typeof task.assignment === "string" ? task.assignment.trim() : null;
+      if (assignment === null || assignment.length === 0) continue;
+      const witnessDigest = attributionCheckRequestDigest(assignment);
+      if (witnessDigest !== null) {
+        if (!this.attributionDigests.has(witnessDigest)) continue;
+        const canonical = state.attributionAssignments.get(witnessDigest) ?? null;
+        if (canonical !== null && canonical !== assignment) continue;
+        matches.push({ taskId, assignment, kind: "attribution-check", target: witnessDigest });
+        continue;
+      }
+      const candidate = countercheckRequestCandidate(assignment);
+      if (!candidate || !this.candidates.some((item) => item.candidate === candidate)) continue;
+      matches.push({ taskId, assignment, kind: "countercheck", target: candidate });
+    }
+    if (matches.length === 0) return;
+    const call = this.newCall(toolCallId, false);
+    for (const match of matches) {
+      if (match.kind === "attribution-check") this.stageAttribution(call, match.taskId, match.assignment, match.target);
+      else this.stageCountercheck(call, match.taskId, match.assignment, match.target);
+    }
+  }
+
+  /** Completed confirmed or refuted independent attribution check for one pre-registered witness digest. */
+  attributionCheck(digest: string): CompletedAttributionCheck | undefined {
+    const normalized = normalizeWitnessDigest(digest);
+    if (normalized === undefined || !this.attributionDigests.has(normalized)) return undefined;
+    const results: CompletedAttributionCheck[] = [];
+    for (const task of this.attributionRequestTasks) {
+      if (task.witnessDigest !== normalized) continue;
+      const result = task.result;
+      if (result !== null) results.push(result);
+    }
+    if (results.length === 0) return undefined;
+    if (new Set(results.map((result) => result.outcome)).size !== 1) return undefined;
+    const latest = results[results.length - 1]!;
+    return { outcome: latest.outcome, evidence: latest.evidence.map((citation) => ({ ...citation })) };
+  }
+
+  /** Captures candidate reports without retaining the raw submission data. */
+  captureSubmission(data: unknown): readonly ReviewCandidateReport[] {
+    const { reports, overflow } = captureCriticSubmissionResult(data);
+    if (overflow) this.overflow = true;
+    return reports;
+  }
+
+  recordCandidates(axis: string, reports: readonly ReviewCandidateReport[]): void {
+    const state = privateState(this);
+    for (const report of reports) {
+      const source = reportSource.get(report);
+      const assignment = source === undefined ? undefined : countercheckAssignment(axis, report.ordinal, source);
+      const target = this.addCandidate(axis, report);
+      if (target === undefined || assignment === undefined) continue;
+      if (state.countercheckAssignments.has(target.candidate)) continue;
+      state.countercheckAssignments.set(target.candidate, assignment);
+      // Confirmation authority binds only to the report site this canonical
+      // assignment actually carries, never to every merged report site.
+      target.confirmationSite = report.site;
+    }
+  }
+
+  private addCandidate(axis: string, report: ReviewCandidateReport): MutableCandidate | undefined {
+    const candidate = `${axis}:${report.ordinal}`;
+    const keys = new Set(report.keys);
+    // Identical causes reported by multiple axes are one logical candidate.
+    const existing =
+      this.candidates.find((item) => item.candidate === candidate) ??
+      this.candidates.find((item) => item.rootIdentity === report.rootIdentity);
+    if (existing) {
+      for (const key of keys) existing.keys.add(key);
+      if (
+        report.severity !== undefined &&
+        (existing.severity === undefined || SEVERITY_RANK[report.severity] < SEVERITY_RANK[existing.severity])
+      )
+        existing.severity = report.severity;
+      existing.blocking = existing.blocking || report.blocking;
+      for (const item of report.axes) existing.axes.add(item);
+      return existing;
+    }
+    if (this.candidates.length >= MAX_CANDIDATE_REPORTS) {
+      this.overflow = true;
+      return undefined;
+    }
+    const added: MutableCandidate = {
+      candidate,
+      rootIdentity: report.rootIdentity,
+      logicalRoot: report.logicalRoot,
+      confirmationSite: undefined,
+      keys,
+      ...(report.severity === undefined ? {} : { severity: report.severity }),
+      blocking: report.blocking,
+      axes: new Set(report.axes),
+    };
+    this.candidates.push(added);
+    return added;
+  }
+
+  /** Observes a post-cohort child progress event; only validation fields are retained. */
+  observeProgress(value: unknown): void {
+    const payload = record(value);
+    const progress = record(payload?.progress);
+    if (!payload || !progress) return;
+    const id = progress.id;
+    if (typeof id !== "string" || id.length === 0) return;
+    if (payload.agent !== "critic" || progress.agent !== "critic") return;
+    const child = this.child(id);
+    const assignment =
+      typeof payload.assignment === "string"
+        ? payload.assignment
+        : typeof progress.assignment === "string"
+          ? progress.assignment
+          : undefined;
+    if (assignment === undefined || assignment.trim().length === 0) return;
+    const assignmentHash = sha256Hex(assignment.trim());
+    if (child.request === null) {
+      if (child.reused) return;
+      this.bindChild(child, id, assignmentHash);
+    }
+    if (child.request === null || !child.request.active || child.request.assignmentHash !== assignmentHash) return;
+    const status = progress.status;
+    if (typeof status !== "string") return;
+    const request = child.request;
+    if (request === null) return;
+    if (status === "pending" || status === "running") {
+      // A running/pending update after any terminal observation is the same child
+      // regressing or being reused: retire so the request can never be satisfied.
+      if (child.progressTerminal || child.lifecycleTerminal || child.reused) {
+        this.reuseChild(child);
+        return;
+      }
+      child.progressStatus = status;
+      child.progressValid = false;
+      child.progressOutcome = null;
+      child.progressAttribution = null;
+      this.refresh(child);
+      return;
+    }
+    if (child.progressTerminal) {
+      // A repeated identical terminal is a duplicate notification; a different
+      // terminal is a second terminal result that reuses the child. Neither
+      // overwrites the latched result or restores a retired request.
+      if (child.progressStatus !== status) this.reuseChild(child);
+      return;
+    }
+    if (child.lifecycleTerminal || child.reused) {
+      // The SDK reports progress completion before lifecycle completion; a
+      // progress terminal after lifecycle termination reuses the same child.
+      this.reuseChild(child);
+      return;
+    }
+    child.progressTerminal = true;
+    child.progressStatus = status;
+    if (status === "completed") {
+      const last = lastYield(progress);
+      const successYield =
+        last?.status === "success" &&
+        last.data !== null &&
+        last.data !== undefined &&
+        (last.error === null || last.error === undefined) &&
+        !placeholderYield(last.data);
+      if (request?.kind === "attribution-check") {
+        const result = successYield ? attributionCheckResult(last!.data, request.witnessDigest) : null;
+        child.progressValid = result !== null;
+        child.progressOutcome = null;
+        child.progressAttribution =
+          result !== null && result.outcome !== "unresolved"
+            ? { outcome: result.outcome, evidence: result.evidence }
+            : null;
+      } else {
+        const outcome =
+          request?.kind === "countercheck" && successYield ? countercheckOutcome(last!.data, request.candidate) : null;
+        child.progressOutcome = outcome;
+        child.progressValid = outcome !== null;
+        child.progressAttribution = null;
+      }
+    } else {
+      child.progressOutcome = null;
+      child.progressAttribution = null;
+      child.progressValid = false;
+    }
+    this.refresh(child);
+  }
+
+  /** Observes a post-cohort child lifecycle event. */
+  observeLifecycle(value: unknown): void {
+    const payload = record(value);
+    if (!payload || payload.agent !== "critic") return;
+    const id = payload.id;
+    if (typeof id !== "string" || id.length === 0) return;
+    const status = payload.status;
+    if (typeof status !== "string") return;
+    const child = this.child(id);
+    if (status === "started" || status === "pending" || status === "running") {
+      // A new started event, including a repeated one, or a running/pending
+      // regression after a terminal observation reuses the child: retire.
+      if (child.progressTerminal || child.lifecycleTerminal || child.lifecycleStatus !== null || child.reused) {
+        this.reuseChild(child);
+        return;
+      }
+      child.lifecycleStatus = status;
+      this.refresh(child);
+      return;
+    }
+    if (child.lifecycleTerminal) {
+      // A repeated identical terminal is a duplicate notification; a different
+      // terminal is a second terminal result that reuses the child.
+      if (child.lifecycleStatus !== status) this.reuseChild(child);
+      return;
+    }
+    if (child.reused) return;
+    child.lifecycleTerminal = true;
+    child.lifecycleStatus = status;
+    this.refresh(child);
+  }
+
+  private reuseChild(child: RequestChild): void {
+    child.reused = true;
+    if (child.request?.active) this.retireRequest(child.request);
+  }
+
+  private child(id: string): RequestChild {
+    let child = this.children.get(id);
+    if (!child) {
+      child = {
+        id,
+        request: null,
+        progressStatus: null,
+        progressTerminal: false,
+        progressValid: false,
+        progressOutcome: null,
+        progressAttribution: null,
+        lifecycleStatus: null,
+        lifecycleTerminal: false,
+        reused: false,
+      };
+      this.children.set(id, child);
+    }
+    return child;
+  }
+
+  private requestList(): readonly AdjudicationRequestTask[] {
+    return [...this.requestTasks, ...this.attributionRequestTasks];
+  }
+
+  private bindChild(child: RequestChild, childId: string, assignmentHash: string): void {
+    const requested = requestedTaskId(childId);
+    if (requested === null) return;
+    const candidates = this.requestList().filter(
+      (task) =>
+        task.active &&
+        task.boundChildId === null &&
+        task.taskId === requested &&
+        task.assignmentHash === assignmentHash,
+    );
+    if (candidates.length !== 1) return;
+    const task = candidates[0]!;
+    task.boundChildId = childId;
+    child.request = task;
+  }
+
+  private refresh(child: RequestChild): void {
+    const request = child.request;
+    if (!request || !request.active) return;
+    const completed =
+      child.progressStatus === "completed" && child.progressValid && child.lifecycleStatus === "completed";
+    if (request.kind === "attribution-check") {
+      request.result = completed ? child.progressAttribution : null;
+      return;
+    }
+    const outcome = completed ? child.progressOutcome : null;
+    request.outcome = outcome;
+    request.completed = outcome === "refuted";
+  }
+
+  private finalFindings(analysis: NativeReviewAnalysis): readonly MutableFinding[] {
+    return analysis.findings.map((value) => {
+      const item = record(value);
+      const identities = findingIdentities(item);
+      const severity = parseSeverity(item?.severity);
+      return {
+        identity: identities?.identity,
+        logicalIdentity: identities?.logicalIdentity,
+        site: identities?.site,
+        keys: findingKeys(item),
+        ...(severity === undefined ? {} : { severity }),
+        blocking: item?.blocking === true,
+      };
+    });
+  }
+
+  private confirmedCandidateIndexes(): ReadonlySet<number> {
+    const confirmed = new Set<number>();
+    for (const [index, candidate] of this.candidates.entries()) {
+      const outcomes = this.completedOutcomes(candidate.candidate);
+      if (outcomes.size === 1 && outcomes.has("confirmed")) confirmed.add(index);
+    }
+    return confirmed;
+  }
+
+  private resolveMatches(analysis: NativeReviewAnalysis): {
+    readonly findings: readonly MutableFinding[];
+    readonly matches: readonly CandidateMatch[];
+  } {
+    const findings = this.finalFindings(analysis);
+    return {
+      findings,
+      matches: matchCandidates(this.candidates, findings, this.confirmedCandidateIndexes()),
+    };
+  }
+
+  private evaluate(analysis: NativeReviewAnalysis): AdjudicationEvaluation {
+    let dismissed = 0;
+    let downgraded = 0;
+    let conflicted = false;
+    const required = new Set<string>();
+    const { findings, matches } = this.resolveMatches(analysis);
+    const completed = new Set(this.requestTasks.filter((task) => task.completed).map((task) => task.candidate));
+    const owners = new Map<string, number[]>();
+    for (const [candidateIndex, candidate] of this.candidates.entries()) {
+      for (const key of candidate.keys) {
+        if (!key.startsWith("title:")) continue;
+        const indexes = owners.get(key);
+        if (indexes) indexes.push(candidateIndex);
+        else owners.set(key, [candidateIndex]);
+      }
+    }
+    for (const indexes of owners.values()) {
+      if (indexes.length < 2) continue;
+      const retained = indexes.filter((index) => matches[index]!.kind === "retained");
+      if (retained.length === 0 || retained.length === indexes.length) continue;
+      // Same-title distinct retained findings are separate candidates. A
+      // missing one cannot borrow the retained candidate's title key, but a
+      // same-title candidate whose own refuted countercheck completed no
+      // longer needs to conflict.
+      const unresolved = indexes.some((index) => {
+        const match = matches[index]!;
+        if (match.kind === "retained") return false;
+        if (match.kind === "dismissed" && completed.has(this.candidates[index]!.candidate)) return false;
+        return true;
+      });
+      if (unresolved) conflicted = true;
+    }
+    for (const [candidateIndex, candidate] of this.candidates.entries()) {
+      const match = matches[candidateIndex]!;
+      if (match.kind === "conflicted") {
+        conflicted = true;
+        continue;
+      }
+      if (match.kind === "dismissed") {
+        dismissed += 1;
+        required.add(candidate.candidate);
+        continue;
+      }
+      const matched = findings[match.findingIndex]!;
+      const severityDowngraded =
+        candidate.severity !== undefined &&
+        (matched.severity === undefined || SEVERITY_RANK[matched.severity] > SEVERITY_RANK[candidate.severity]);
+      const blockingDowngraded = candidate.blocking && !matched.blocking;
+      if (severityDowngraded || blockingDowngraded) {
+        downgraded += 1;
+        required.add(candidate.candidate);
+      }
+    }
+    const completedCounterchecks = [...required].filter((candidate) => completed.has(candidate)).length;
+    const missingCounterchecks = [...required].filter((candidate) => !completed.has(candidate));
+    return {
+      required,
+      requiredCounterchecks: required.size,
+      completedCounterchecks,
+      dismissed,
+      downgraded,
+      missingCounterchecks,
+      conflicted,
+      overflow: this.overflow,
+      satisfied: !this.overflow && !conflicted && missingCounterchecks.length === 0,
+    };
+  }
+
+  private completedOutcomes(candidate: string): Set<CountercheckOutcome> {
+    const outcomes = new Set<CountercheckOutcome>();
+    for (const task of this.requestTasks)
+      if (task.candidate === candidate && task.outcome !== null) outcomes.add(task.outcome);
+    return outcomes;
+  }
+
+  /** Resolved retained matches between ledger candidates and this analysis, excluding ambiguous candidates. */
+  candidateMatches(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
+    const { matches } = this.resolveMatches(analysis);
+    const retained: ReviewCandidateFindingMatch[] = [];
+    for (const [candidateIndex, match] of matches.entries()) {
+      if (match.kind === "retained")
+        retained.push({ candidate: this.candidates[candidateIndex]!.candidate, findingIndex: match.findingIndex });
+    }
+    return retained;
+  }
+
+  /** Findings restored to a confirmed candidate's exact disposition after that countercheck completed. */
+  confirmedRestorations(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
+    const { findings, matches } = this.resolveMatches(analysis);
+    const restorations: ReviewCandidateFindingMatch[] = [];
+    for (const [candidateIndex, candidate] of this.candidates.entries()) {
+      const outcomes = this.completedOutcomes(candidate.candidate);
+      if (outcomes.size !== 1 || !outcomes.has("confirmed")) continue;
+      const match = matches[candidateIndex]!;
+      if (match.kind !== "retained") continue;
+      const finding = findings[match.findingIndex]!;
+      if (finding.severity !== candidate.severity || finding.blocking !== candidate.blocking) continue;
+      restorations.push({ candidate: candidate.candidate, findingIndex: match.findingIndex });
+    }
+    return restorations;
+  }
+
+  /** Completed refuted or confirmed counterchecks for candidates this analysis still requires. */
+  completedCounterchecks(analysis: NativeReviewAnalysis): readonly ReviewCompletedCountercheck[] {
+    const required = this.evaluate(analysis).required;
+    const completed: ReviewCompletedCountercheck[] = [];
+    for (const candidate of required) {
+      const outcomes = this.completedOutcomes(candidate);
+      if (outcomes.size !== 1) continue;
+      const [outcome] = outcomes;
+      if (outcome === "refuted" || outcome === "confirmed") completed.push({ candidate, outcome });
+    }
+    return completed;
+  }
+
+  judge(analysis: NativeReviewAnalysis): ReviewAdjudicationJudgment {
+    const { requiredCounterchecks, completedCounterchecks, dismissed, downgraded, satisfied } = this.evaluate(analysis);
+    return { requiredCounterchecks, completedCounterchecks, dismissed, downgraded, satisfied };
+  }
+
+  status(analysis: NativeReviewAnalysis): ReviewAdjudicationStatus {
+    const judgment = this.evaluate(analysis);
+    return {
+      satisfied: judgment.satisfied,
+      reason: judgment.satisfied ? null : judgment.overflow ? "ledger_overflow" : "countercheck_incomplete",
+      conflicted: judgment.conflicted,
+      missingCounterchecks: judgment.missingCounterchecks,
+    };
+  }
+
+  assertAdjudicated(analysis: NativeReviewAnalysis): void {
+    const judgment = this.evaluate(analysis);
+    if (judgment.satisfied) return;
+    throw new ReviewAdjudicationError(judgment.overflow ? "ledger_overflow" : "countercheck_incomplete");
+  }
+}

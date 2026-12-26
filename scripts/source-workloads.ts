@@ -762,20 +762,15 @@ export class AdjustableGate {
 }
 
 /**
- * Host-wide and per-repository preparation permits. The first waiting request
- * whose repository has room is granted, so one busy repository cannot block another.
+ * Host-wide preparation permits shared by every repository. Waiters are granted
+ * in order from one host pool.
  */
 export class PreparationPermits {
-  readonly #active = new Map<string, number>();
-  readonly #waiters: { readonly key: string; readonly grant: () => void }[] = [];
+  readonly #waiters: { readonly grant: () => void }[] = [];
   #total = 0;
 
-  constructor(
-    readonly hostLimit: number,
-    readonly repositoryLimit: number,
-  ) {
+  constructor(readonly hostLimit: number) {
     assertInteger(hostLimit, 1, 1_024, "host limit");
-    assertInteger(repositoryLimit, 1, 1_024, "repository limit");
   }
 
   get total(): number {
@@ -783,14 +778,13 @@ export class PreparationPermits {
   }
 
   /** An aborted `signal` rejects with its reason and leaves the queue; it is never granted afterwards. */
-  acquire(key: string, signal?: AbortSignal): Promise<() => void> {
+  acquire(signal?: AbortSignal): Promise<() => void> {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(signal.reason);
       const waiter = {
-        key,
         grant: (): void => {
           signal?.removeEventListener("abort", abort);
-          resolve(this.#release(key));
+          resolve(this.#release());
         },
       };
       const abort = (): void => {
@@ -804,31 +798,20 @@ export class PreparationPermits {
     });
   }
 
-  #release(key: string): () => void {
+  #release(): () => void {
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.#total -= 1;
-      const remaining = this.#active.get(key)! - 1;
-      if (remaining === 0) this.#active.delete(key);
-      else this.#active.set(key, remaining);
       this.#drain();
     };
   }
 
   #drain(): void {
-    for (let index = 0; index < this.#waiters.length && this.#total < this.hostLimit; ) {
-      const waiter = this.#waiters[index]!;
-      const used = this.#active.get(waiter.key) ?? 0;
-      if (used >= this.repositoryLimit) {
-        index += 1;
-        continue;
-      }
-      this.#waiters.splice(index, 1);
+    while (this.#total < this.hostLimit && this.#waiters.length > 0) {
       this.#total += 1;
-      this.#active.set(waiter.key, used + 1);
-      waiter.grant();
+      this.#waiters.shift()!.grant();
     }
   }
 }

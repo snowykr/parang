@@ -9208,3 +9208,250 @@ test("#438: automatic discovery refreshes a rotated assignment request and the d
     database.close();
   }
 });
+
+function seedDaemonQueue438A5ToA6Fixture() {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  markLocalReady(repositories);
+  const settings = {
+    ...policyTestRepositorySettings,
+    id: "queue-438-a5-a6-dispatch",
+    externalId: "acme/queue-438-a5-a6-dispatch",
+    requirePassedCi: true,
+    enabled: true,
+    githubHost: "github.com",
+  };
+  const a5ConfigId = policyReviewConfigId({ ...policyTestRepository, ...settings }, "github.com");
+  const a5PolicyDigest = gjcReviewPolicyDigest();
+  const a6PolicyDigest = canonicalJsonSha256({
+    axes: ["A1", "A2", "A3", "A4", "A5", "A6"],
+    from: a5PolicyDigest,
+    reviewPolicy: "A5->A6",
+  } as unknown as JsonValue);
+  const a6ConfigId = canonicalJsonSha256({
+    from: a5ConfigId,
+    githubHost: "github.com",
+    policyDigest: a6PolicyDigest,
+    reviewConfig: "A5->A6",
+  } as unknown as JsonValue);
+  expect(a6ConfigId).not.toBe(a5ConfigId);
+  expect(a6PolicyDigest).not.toBe(a5PolicyDigest);
+  repositories.upsertRepository({
+    ...policyTestRepository,
+    ...settings,
+    reviewConfigId: a5ConfigId,
+    policyDigest: a5PolicyDigest,
+  });
+  const stored = repositories.getRepository(settings.id);
+  if (!stored) throw new Error("expected queue #438 A5 to A6 dispatch repository");
+  expect(stored.reviewConfigId).toBe(a5ConfigId);
+  const requestEpoch = "2026-12-19T17:50:00.000Z";
+  repositories.upsertReviewRequest({
+    repositoryId: settings.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestAuthority: "assignment",
+    requestedAt: requestEpoch,
+    requestEpoch,
+  });
+  const oldJob = repositories.recordCiAndEnqueue(
+    settings.id,
+    7,
+    headSha,
+    "PASSED",
+    undefined,
+    {
+      baseSha,
+      reviewConfigId: a5ConfigId,
+      policyDigest: a5PolicyDigest,
+      requestEpoch,
+      ...reviewDescriptionIdentity,
+    },
+    false,
+    false,
+    0,
+    "1".repeat(64),
+    { reviewConfigId: a5ConfigId, policyDigest: a5PolicyDigest, ...ciProof("SUCCESS", "SATISFIED") },
+    "assignment",
+  );
+  if (!oldJob) throw new Error("expected A5 proof-bound queued job");
+  return {
+    database,
+    repositories,
+    settings,
+    headSha,
+    baseSha,
+    requestEpoch,
+    oldJob,
+    a5ConfigId,
+    a5PolicyDigest,
+    a6ConfigId,
+    a6PolicyDigest,
+  };
+}
+
+function daemonQueue438A6Observation(
+  fixture: ReturnType<typeof seedDaemonQueue438A5ToA6Fixture>,
+  ciFingerprint = "2".repeat(64),
+) {
+  return {
+    ...reviewObservationIdentity(fixture.settings.id, 7, fixture.headSha, fixture.baseSha, fixture.a6ConfigId),
+    policyDigest: fixture.a6PolicyDigest,
+    repositoryId: fixture.settings.id,
+    pullRequestNumber: 7,
+    headSha: fixture.headSha,
+    status: "PASSED" as const,
+    sourceUrl: "https://ci.example/queue-438-a5-a6",
+    reviewRequestAt: fixture.requestEpoch,
+    ciFingerprint,
+    ...ciProof("SUCCESS", "SATISFIED"),
+  };
+}
+
+test("#438: A5->A6 rotation rejects A5-only dispatch and admits exactly one A6 review", async () => {
+  const fixture = seedDaemonQueue438A5ToA6Fixture();
+  const { database, repositories, settings, headSha, a6ConfigId, a6PolicyDigest } = fixture;
+  try {
+    expect(
+      database.sqlite
+        .query(
+          "SELECT ci_evaluator_version, rollup_state, ci_policy_result FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = 7",
+        )
+        .get(settings.id),
+    ).toEqual({ ci_evaluator_version: 1, rollup_state: "SUCCESS", ci_policy_result: "SATISFIED" });
+    expect(repositories.reconcileRepositoryPolicy(settings.id, a6ConfigId, a6PolicyDigest)).toBeTrue();
+    expect(repositories.getRepository(settings.id)).toMatchObject({
+      reviewConfigId: a6ConfigId,
+      policyDigest: a6PolicyDigest,
+    });
+    const targetJobs = () =>
+      database.sqlite
+        .query<
+          {
+            id: string;
+            state: string;
+            request_authority: string;
+            request_epoch: string | null;
+            policy_digest: string | null;
+          },
+          [string, string]
+        >(
+          "SELECT id, state, request_authority, request_epoch, policy_digest FROM review_jobs WHERE repository_id = ? AND review_config_id = ? ORDER BY rowid",
+        )
+        .all(settings.id, a6ConfigId);
+    const activeJobCount = () =>
+      database.sqlite
+        .query<{ count: number }, [string]>(
+          "SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING')",
+        )
+        .get(settings.id)!.count;
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string, string]>(
+          "SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING') AND review_config_id <> ?",
+        )
+        .get(settings.id, a6ConfigId),
+    ).toEqual({ count: 0 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+
+    const dispatcher = createProductionPassedReviewDispatcher(repositories, a6PolicyDigest);
+    await dispatcher(daemonQueue438A6Observation(fixture));
+    const first = targetJobs();
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({
+      state: "QUEUED",
+      request_authority: "assignment",
+      request_epoch: fixture.requestEpoch,
+      policy_digest: a6PolicyDigest,
+    });
+    expect(activeJobCount()).toBe(1);
+
+    await dispatcher(daemonQueue438A6Observation(fixture));
+    expect(targetJobs()).toHaveLength(1);
+    expect(targetJobs()[0]?.id).toBe(first[0]?.id);
+    await dispatcher(daemonQueue438A6Observation(fixture, "3".repeat(64)));
+    expect(targetJobs()).toHaveLength(1);
+    expect(targetJobs()[0]?.id).toBe(first[0]?.id);
+    expect(activeJobCount()).toBe(1);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT status, review_config_id, policy_digest, ci_evaluator_version, rollup_state, ci_policy_result FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = 7 ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(settings.id),
+    ).toEqual({
+      status: "PASSED",
+      review_config_id: a6ConfigId,
+      policy_digest: a6PolicyDigest,
+      ci_evaluator_version: 1,
+      rollup_state: "SUCCESS",
+      ci_policy_result: "SATISFIED",
+    });
+
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).toMatchObject({
+      id: first[0]?.id,
+      state: "RUNNING",
+      requestAuthority: "assignment",
+      requestEpoch: fixture.requestEpoch,
+      reviewConfigId: a6ConfigId,
+      policyDigest: a6PolicyDigest,
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ?")
+        .get(first[0]!.id),
+    ).toEqual({ count: 1 });
+  } finally {
+    database.close();
+  }
+});
+
+test("#438: A5->A6 rotation preserves an operator stop across new A6 dispatches", async () => {
+  const fixture = seedDaemonQueue438A5ToA6Fixture();
+  const { database, repositories, settings, oldJob, a6ConfigId, a6PolicyDigest } = fixture;
+  try {
+    expect(repositories.cancelDashboardJob(oldJob.id, "cancelled_by_dashboard")).toEqual({
+      outcome: "cancelled",
+      jobId: oldJob.id,
+    });
+    expect(repositories.reconcileRepositoryPolicy(settings.id, a6ConfigId, a6PolicyDigest)).toBeTrue();
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const dispatcher = createProductionPassedReviewDispatcher(repositories, a6PolicyDigest);
+    await dispatcher(daemonQueue438A6Observation(fixture));
+    await dispatcher(daemonQueue438A6Observation(fixture, "3".repeat(64)));
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string, string]>(
+          "SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ? AND review_config_id = ?",
+        )
+        .get(settings.id, a6ConfigId),
+    ).toEqual({ count: 0 });
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>(
+          "SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING')",
+        )
+        .get(settings.id),
+    ).toEqual({ count: 0 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>(
+          "SELECT COUNT(*) AS count FROM audit_log WHERE repository_id = ? AND event_type = 'review.operator_stopped'",
+        )
+        .get(settings.id),
+    ).toEqual({ count: 1 });
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>(
+          "SELECT COUNT(*) AS count FROM audit_log WHERE repository_id = ? AND event_type = 'review.operator_stop_released'",
+        )
+        .get(settings.id),
+    ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});

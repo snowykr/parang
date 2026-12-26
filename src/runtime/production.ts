@@ -37,6 +37,12 @@ import {
   renderNativeReview,
   validateNativeReviewEvidence,
 } from "../review/analysis.js";
+import {
+  type AttributionDecision,
+  type validateAttributions,
+  validateTerminalAttributions,
+} from "../review/attribution.js";
+import { REVIEW_ATTRIBUTION_BUDGET } from "../review/change-inventory.js";
 import { DEFAULT_LEASE_MS, REMOTE_PREPARATION_LEASE_MS } from "../storage/lease.js";
 import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
 import {
@@ -460,6 +466,7 @@ export interface ProductionRuntimeOptions {
     readonly runReviewSession?: typeof runGjcReviewSession;
     readonly createWorktree?: typeof createControllerWorktree;
     readonly prepareRemoteEvidence?: typeof prepareRemoteReviewEvidence;
+    readonly validateAttributions?: typeof validateAttributions;
     readonly reviewSessionTimeoutMs?: number;
     readonly remoteObservationIntervalMs?: number;
     /** Hermetic Local soft-deadline progress decision standing in for the host checker. */
@@ -4089,8 +4096,10 @@ async function createProductionRoleRuntime(
                     agentDir: required(environment, "PARANG_GJC_AGENT_DIR"),
                     preset,
                     pullRequestUrl,
+                    repositoryId: repository.id,
                     headSha: job.headSha,
                     baseSha: job.baseSha,
+                    mergeBaseSha: worktree!.mergeBaseSha,
                     onRunnerHandoff: recordLocalExecutionAdmission,
                     onProgressCheckReady: (check) => {
                       localProgressCheck = check;
@@ -4378,6 +4387,18 @@ async function createProductionRoleRuntime(
                 evidenceReadFailed = true;
                 throw error;
               });
+            const rejectCompletedDelivery = async (): Promise<void> => {
+              if (remoteDelivery === undefined || reviewAborter.signal.aborted) return;
+              const rejected = remoteDelivery;
+              try {
+                // Keep the durable negative receipt but let the deadline abort
+                // the ACK wait, matching the positive acknowledgement path.
+                await untilAborted(reviewAborter.signal, () => options.remoteReviewCompute!.reject(rejected));
+              } catch {
+                // A lost ACK is replayable from the durable negative receipt.
+                reviewAborter.signal.throwIfAborted();
+              }
+            };
             const analysis = await validateNativeReviewEvidence(
               parsedAnalysis,
               (revision, path, startLine, endLine) =>
@@ -4387,19 +4408,65 @@ async function createProductionRoleRuntime(
               // Only a definitive comparison against successfully read immutable
               // evidence rejects a completed delivery. Read failures and aborts
               // cannot grant nonpublishing retirement authority.
-              if (remoteDelivery !== undefined && !evidenceReadFailed && !reviewAborter.signal.aborted) {
-                const rejected = remoteDelivery;
-                try {
-                  // Keep the durable negative receipt but let the deadline abort
-                  // the ACK wait, matching the positive acknowledgement path.
-                  await untilAborted(reviewAborter.signal, () => options.remoteReviewCompute!.reject(rejected));
-                } catch {
-                  // A lost ACK is replayable from the durable negative receipt.
-                  reviewAborter.signal.throwIfAborted();
-                }
-              }
+              if (!evidenceReadFailed && !reviewAborter.signal.aborted) await rejectCompletedDelivery();
               throw error;
             });
+            const verifiedMergeBaseSha = remote ? remoteEvidence?.graph.mergeBaseSha : worktree?.mergeBaseSha;
+            if (
+              typeof repository.id !== "string" ||
+              !repository.id.trim() ||
+              typeof verifiedMergeBaseSha !== "string" ||
+              !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(verifiedMergeBaseSha)
+            )
+              throw new TypeError("Verified attribution metadata is unavailable");
+            const findingWitnesses = analysis.findings.map(({ evidence, attribution, hostConfirmation }) => ({
+              evidence,
+              attribution,
+              ...(hostConfirmation === undefined ? {} : { hostConfirmation }),
+            }));
+            if (findingWitnesses.length > 0) {
+              const context = {
+                cwd: reviewWorktreePath,
+                repositoryId: repository.id,
+                headSha: job.headSha,
+                baseSha: job.baseSha,
+                mergeBaseSha: verifiedMergeBaseSha,
+                signal: reviewAborter.signal,
+              };
+              let decisions: readonly AttributionDecision[];
+              try {
+                const validate = options.seams?.validateAttributions;
+                decisions =
+                  validate === undefined
+                    ? await validateTerminalAttributions(context, findingWitnesses, {
+                        budget: REVIEW_ATTRIBUTION_BUDGET,
+                      })
+                    : await validate(context, findingWitnesses);
+              } catch (error) {
+                // Cancellation, budget and snapshot failures prove no finding
+                // mismatch and cannot grant remote reject authority.
+                throw error;
+              }
+              if (decisions.length !== findingWitnesses.length)
+                throw new TypeError("Attribution validation did not classify every surviving finding");
+              // A cancelled check proves no mismatch; never reject a completed
+              // delivery on it. Mechanical evidence revalidation failures stay
+              // ordinary unproven decisions and do reject a remote delivery.
+              if (reviewAborter.signal.aborted) reviewAborter.signal.throwIfAborted();
+              if (decisions.some((decision) => decision.reason === "cancelled")) {
+                reviewAborter.signal.throwIfAborted();
+                throw new Error("Attribution validation was cancelled");
+              }
+              const mismatches = decisions.flatMap((decision, findingIndex) =>
+                decision.kind === "introduced_or_worsened" ? [] : [{ findingIndex, attribution: decision.kind }],
+              );
+              if (mismatches.length > 0) {
+                await rejectCompletedDelivery();
+                throw new TypeError(
+                  `Finding attribution does not match the admitted immutable source: ${JSON.stringify({ mismatches })}`,
+                );
+              }
+            }
             const sourceSnapshotDigest = sha256Hex(
               canonicalizeJson({
                 headSha: job.headSha,

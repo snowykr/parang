@@ -11,10 +11,10 @@ import {
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
-const axes = ["A1", "A2", "A3", "A4", "A5"] as const;
+const axes = ["A1", "A2", "A3", "A4", "A5", "A6"] as const;
 function analysis(findings: Array<{ blocking: boolean; severity?: string; axes?: string[]; quote?: string }>) {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha: head,
     baseSha: base,
     verdict: findings.some((finding) => finding.blocking) ? "CHANGES_REQUESTED" : "APPROVED",
@@ -27,6 +27,21 @@ function analysis(findings: Array<{ blocking: boolean; severity?: string; axes?:
       blocking: finding.blocking,
       axes: finding.axes ?? ["A2"],
       evidence: { revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote: finding.quote ?? "two" },
+      attribution: {
+        trigger: "The admitted change introduces the reviewed behavior.",
+        before: "The behavior was absent at the merge base.",
+        after: "The behavior exists at the admitted head.",
+        causalPath: "The admitted change modifies src/app.ts.",
+        anchors: [
+          {
+            revision: "head",
+            path: "src/app.ts",
+            startLine: 2,
+            endLine: 2,
+            quote: "two",
+          },
+        ],
+      },
     })),
     verification: [],
     limitations: [],
@@ -97,7 +112,7 @@ test("a repair keeps the finding count, every disposition and the verdict", () =
 });
 
 test("before any result passes, the readable JSON's counts and a severe non-approval are kept", () => {
-  const raw = rawSubstance(JSON.stringify({ ...analysis([{ blocking: true }]), schemaVersion: 2 }))!;
+  const raw = rawSubstance(JSON.stringify({ ...analysis([{ blocking: true }]), schemaVersion: 1 }))!;
   expect(raw).toMatchObject({ checked: false, nonApproval: true, count: 1, blocking: 1, severe: true });
   expect(sameSubstance(raw, analysisSubstance(parsed(analysis([{ blocking: true, severity: "P2" }]))))).toBeTrue();
   expect(sameSubstance(raw, analysisSubstance(parsed(analysis([]))))).toBeFalse();
@@ -119,7 +134,7 @@ test("before any result passes, the readable JSON's counts and a severe non-appr
 });
 
 test("a fenced or prose-wrapped result is read the way the host check reads it", () => {
-  const body = JSON.stringify({ ...analysis([{ blocking: true }]), schemaVersion: 2 });
+  const body = JSON.stringify({ ...analysis([{ blocking: true }]), schemaVersion: 1 });
   for (const text of [body, `\`\`\`json\n${body}\n\`\`\``, `Here is the result:\n${body}`])
     expect(rawSubstance(text)).toMatchObject({ count: 1, blocking: 1, nonApproval: true });
 });

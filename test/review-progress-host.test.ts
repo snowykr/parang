@@ -82,7 +82,7 @@ function checkpoint(patch: CheckpointPatch): ReviewExecutionDiagnostics {
   progress.producerSeq = patch.seq;
   const milestoneSeq = patch.milestoneSeq ?? 0;
   progress.milestoneSeq = milestoneSeq;
-  progress.requiredAxesCompleted = patch.requiredAxesCompleted ?? Math.min(milestoneSeq, 5);
+  progress.requiredAxesCompleted = patch.requiredAxesCompleted ?? Math.min(milestoneSeq, 6);
   progress.lastMilestoneAtMs = milestoneSeq === 0 ? null : (patch.lastMilestoneAtMs ?? 0);
   progress.phase = patch.phase ?? (value.outcome === "running" ? "model_wait_or_stream" : "terminal");
   progress.phaseStartedAtMs = patch.phaseStartedAtMs ?? 0;
@@ -756,4 +756,39 @@ test("host clock regression is uncorrelatable and never refreshes progress", () 
   expect(check()).toMatchObject({ verdict: "unknown", reason: "uncorrelatable" });
   hostNow += 2_000;
   expect(check()).toMatchObject({ verdict: "unknown", reason: "uncorrelatable" });
+});
+
+test("#442: the sixth required-axis milestone qualifies and is observable", () => {
+  const { host, check, advance } = startHost();
+  let elapsed = advance(1_000);
+  const milestoneAt = elapsed;
+  publish({
+    seq: 1,
+    elapsedMs: elapsed,
+    milestoneSeq: 6,
+    requiredAxesCompleted: 6,
+    lastMilestoneAtMs: milestoneAt,
+    phase: "awaiting_children",
+  });
+  host.poll();
+  expect(check()).toMatchObject({ verdict: "unknown", reason: "producer_stale", producerSeq: 1, milestoneSeq: 6 });
+  elapsed = advance(1_000);
+  publish({
+    seq: 2,
+    elapsedMs: elapsed,
+    milestoneSeq: 6,
+    requiredAxesCompleted: 6,
+    lastMilestoneAtMs: milestoneAt,
+    phase: "validating_or_finalizing",
+  });
+  host.poll();
+  const status = check();
+  expect(status).toMatchObject({
+    verdict: "running",
+    reason: "qualifying_progress",
+    producerSeq: 2,
+    milestoneSeq: 6,
+    phase: "validating_or_finalizing",
+  });
+  expect(status.milestoneAgeMs).not.toBeNull();
 });

@@ -11,6 +11,7 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import {
   nativeAnalysisDigest,
   parseNativeReviewAnalysis,
+  ReviewResultError,
   validateNativeReviewEvidence,
 } from "../src/review/analysis.js";
 import {
@@ -53,6 +54,7 @@ import {
   type ReviewAttemptDescriptor,
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
+  reviewResultRejectionDiagnostic,
 } from "../src/runtime/review-agent-protocol.js";
 import type {
   ComputeEnvironment,
@@ -9984,7 +9986,7 @@ test("controller-rejected completion retires expired spool only after durable re
     const now = Date.now();
     startPreparedAttempt(journal, start.descriptor, 3, "agent", now);
     const analysis = JSON.stringify({
-      schemaVersion: 1,
+      schemaVersion: 2,
       headSha: start.descriptor.headSha,
       baseSha: start.descriptor.baseSha,
       verdict: "APPROVED",
@@ -9998,12 +10000,19 @@ test("controller-rejected completion retires expired spool only after durable re
           blocking: false,
           axes: ["A1"],
           evidence: { revision: "head", path: "source.ts", startLine: 1, endLine: 1, quote: "invented code" },
+          attribution: {
+            trigger: "A review candidate cites a source line.",
+            before: "The prior cited quote matched its admitted revision.",
+            after: "The change replaces the cited quote.",
+            causalPath: "The mismatch reaches evidence validation.",
+            anchors: [{ revision: "mergeBase", path: "source.ts", startLine: 1, endLine: 1, quote: "original code" }],
+          },
         },
       ],
       verification: ["Inspected source."],
       limitations: [],
       axes: Object.fromEntries(
-        ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Inspected." }]),
+        ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Inspected." }]),
       ),
     });
     const parsed = parseNativeReviewAnalysis(analysis, start.descriptor.headSha, start.descriptor.baseSha);
@@ -10246,6 +10255,7 @@ for (const conflict of ["agent", "descriptor", "result"] as const) {
 test.each([
   "execution-clock-v1",
   "direct-source-v1",
+  "host-preparation-pool-v1",
 ])("agents without %s cannot admit new remote work", async (missing) => {
   const f = fixture({
     hello: { ...hello, capabilities: hello.capabilities.filter((value) => value !== missing) },
@@ -11943,6 +11953,7 @@ async function softDeadlineExecution(
   input: {
     readonly executionTimeoutMs?: number;
     readonly acknowledgeExtension?: boolean;
+    readonly source?: RetainedRepositoryEvidence;
     readonly logAttemptEvent?: ComputeSessionManagerOptions["logAttemptEvent"];
     readonly onStatusRequest?: (
       request: SoftDeadlineStatusRequest,
@@ -12100,7 +12111,7 @@ async function softDeadlineExecution(
     const abort = new AbortController();
     const completion = f.manager
       .execute({
-        ...computeInput(await evidence(), abort.signal),
+        ...computeInput(input.source ?? (await evidence()), abort.signal),
         executionTimeoutMs: softMs,
         onExecutionAdmitted: (remaining) => {
           softDeadlineAt ??= clock + remaining;
@@ -12413,8 +12424,10 @@ test("#432 a result-first terminal result just past the soft deadline opens the 
 });
 
 test("#432 timer-first and result-first terminal results at the soft deadline produce the same accepted outcome", async () => {
+  // A shared retained graph keeps both runs on the same descriptor digest.
+  const source = await evidence();
   const runScenario = async (timerFirst: boolean) => {
-    const run = await softDeadlineExecution({ onStatusRequest: () => {} });
+    const run = await softDeadlineExecution({ onStatusRequest: () => {}, source });
     try {
       const soft = run.softDeadlineAt();
       if (timerFirst) {
@@ -14591,6 +14604,408 @@ test("a valid rejection token for another attempt identity is never mapped to th
   } finally {
     f.abort.abort();
     await f.manager.stop();
+  }
+});
+
+// #409: the v2 result envelope misses, swaps or malforms the admitted commits, cites the
+// merge base as the admitted base, goes stale after a head change, or returns another valid
+// SHA. The exact field diagnostic and the v2 success after a retry stay isolated per attempt.
+function bindingSource(
+  headSha = "1".repeat(40),
+  baseSha = "2".repeat(40),
+  mergeBaseSha = "3".repeat(40),
+): RetainedRepositoryEvidence {
+  return {
+    attemptId: "attempt",
+    generationId: "generation",
+    gitDir: "/not-used",
+    graph: { headSha, baseSha, mergeBaseSha },
+  };
+}
+
+function bindingAnalysis(headSha: string, baseSha: string) {
+  return {
+    schemaVersion: 2,
+    headSha,
+    baseSha,
+    verdict: "APPROVED",
+    summary: "No verified blocking defects.",
+    findings: [] as unknown[],
+    verification: ["Inspected the admitted commit binding."],
+    limitations: [] as string[],
+    axes: {
+      A1: { verdict: "APPROVED", coverage: "A1: inspected." },
+      A2: { verdict: "APPROVED", coverage: "A2: inspected." },
+      A3: { verdict: "APPROVED", coverage: "A3: inspected." },
+      A4: { verdict: "APPROVED", coverage: "A4: inspected." },
+      A5: { verdict: "APPROVED", coverage: "A5: inspected." },
+      A6: { verdict: "APPROVED", coverage: "A6: inspected." },
+    },
+  };
+}
+
+function bindingFixture() {
+  const digests = new Map<string, string>();
+  const descriptors = new Map<string, ReviewAttemptDescriptor>();
+  const f = fixture({
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") {
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((attempt) => ({
+            ...attempt,
+            state: "running",
+            resultDigest: null,
+          })),
+        });
+        return;
+      }
+      if (message.type === "direct_prepare")
+        transport.emit({
+          version: 1,
+          type: "direct_ready",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+        });
+      if (message.type === "direct_start") {
+        digests.set(message.descriptor.attemptId, message.descriptorDigest);
+        descriptors.set(message.descriptor.attemptId, message.descriptor);
+        transport.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+        });
+      }
+      if (message.type === "result_ack") {
+        // Persistence precedes every ACK for both negative and accepted results.
+        const recorded = f.registry.negatives.get(message.attemptId) ?? f.registry.accepted.get(message.attemptId);
+        expect(recorded?.resultDigest).toBe(message.resultDigest);
+      }
+    },
+  });
+  return { ...f, digests, descriptors };
+}
+
+async function launchBindingAttempt(
+  context: ReturnType<typeof bindingFixture>,
+  source: RetainedRepositoryEvidence,
+  attemptId: string,
+) {
+  context.registry.reserve(attemptId);
+  const abort = new AbortController();
+  const completion = context.manager.execute({ ...computeInput(source, abort.signal), attemptId });
+  void completion.catch(() => {});
+  await until(() => context.digests.has(attemptId));
+  const digest = context.digests.get(attemptId);
+  const descriptor = context.descriptors.get(attemptId);
+  if (digest === undefined || descriptor === undefined) throw new Error("Attempt did not start");
+  return { abort, completion, digest, descriptor };
+}
+
+const BINDING_VARIANTS: readonly {
+  readonly name: string;
+  readonly field: "headSha" | "baseSha";
+  readonly mutate: (analysis: Record<string, unknown>) => Record<string, unknown>;
+}[] = [
+  {
+    name: "missing headSha",
+    field: "headSha",
+    mutate: (analysis) => {
+      const { headSha: _omitted, ...rest } = analysis;
+      return rest;
+    },
+  },
+  {
+    name: "missing baseSha",
+    field: "baseSha",
+    mutate: (analysis) => {
+      const { baseSha: _omitted, ...rest } = analysis;
+      return rest;
+    },
+  },
+  {
+    name: "swapped admitted commits",
+    field: "headSha",
+    mutate: (analysis) => ({ ...analysis, headSha: analysis.baseSha, baseSha: analysis.headSha }),
+  },
+  {
+    name: "malformed headSha",
+    field: "headSha",
+    mutate: (analysis) => ({ ...analysis, headSha: "HeadSha" }),
+  },
+  {
+    name: "merge-base used as admitted base",
+    field: "baseSha",
+    mutate: (analysis) => ({ ...analysis, baseSha: "3".repeat(40) }),
+  },
+  {
+    name: "stale head after head change",
+    field: "headSha",
+    mutate: (analysis) => ({ ...analysis, headSha: "4".repeat(40) }),
+  },
+  {
+    name: "unrelated valid head SHA",
+    field: "headSha",
+    mutate: (analysis) => ({ ...analysis, headSha: "5".repeat(40) }),
+  },
+  {
+    name: "unrelated valid base SHA",
+    field: "baseSha",
+    mutate: (analysis) => ({ ...analysis, baseSha: "5".repeat(40) }),
+  },
+];
+
+for (const variant of BINDING_VARIANTS) {
+  test(`commit binding diagnostic for ${variant.name} survives the negative receipt and replay`, async () => {
+    const b = bindingFixture();
+    try {
+      await b.manager.poll();
+      await until(() => b.registry.environment.status === "ready");
+      const source = bindingSource();
+      const started = await launchBindingAttempt(b, source, "attempt");
+      const envelope = variant.mutate(bindingAnalysis(source.graph.headSha, source.graph.baseSha));
+      let error: ReviewResultError | undefined;
+      try {
+        parseNativeReviewAnalysis(JSON.stringify(envelope), source.graph.headSha, source.graph.baseSha);
+      } catch (caught) {
+        if (caught instanceof ReviewResultError) error = caught;
+        else throw caught;
+      }
+      expect(error?.code).toBe("commit_binding");
+      expect(error?.path).toBe(variant.field);
+      expect(error?.repairable).toBeFalse();
+      if (error === undefined) throw new Error("Expected commit binding rejection");
+      const diagnostic = reviewResultRejectionDiagnostic(error);
+      expect(diagnostic).toBe(`result_rejected:v1:commit_binding:${variant.field}`);
+      const negative = rejectedResult(diagnostic);
+      const resultDigest = reviewAgentResultDigest(negative);
+      const expectedReason =
+        variant.field === "headSha"
+          ? "Review result rejected: commit binding (headSha)"
+          : "Review result rejected: commit binding (baseSha)";
+      const message: Extract<ReviewAgentMessage, { type: "result" }> = {
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest: started.digest,
+        agentIncarnation: "incarnation",
+        result: negative,
+        resultDigest,
+      };
+      b.transports[0]!.emit(message);
+      const outcome = await started.completion;
+      expect(outcome).toMatchObject({ kind: "analysis_process_failed", reason: expectedReason });
+      const receipt = b.registry.negatives.get("attempt");
+      expect(receipt).toMatchObject({
+        claimToken: "attempt",
+        jobId: "job",
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        descriptorDigest: started.digest,
+        resultDigest,
+        outcome: {
+          kind: "analysis_process_failed",
+          reason: expectedReason,
+          resultRejection: { rule: "commit_binding", field: variant.field },
+        },
+      });
+      // The durable outcome never copies the expected or model-returned commit SHAs.
+      expect(JSON.stringify(receipt?.outcome)).not.toContain(source.graph.headSha);
+      expect(JSON.stringify(receipt?.outcome)).not.toContain(source.graph.baseSha);
+      expect(b.registry.accepted.size).toBe(0);
+      const acknowledgements = () =>
+        b.transports[0]!.messages.filter((frame) => frame.type === "result_ack" && frame.resultDigest === resultDigest)
+          .length;
+      await until(() => acknowledgements() === 1);
+      // Exact negative replay ACKs again without rewriting the receipt or accepting a result.
+      b.transports[0]!.emit(message);
+      await until(() => acknowledgements() === 2);
+      expect(b.registry.negatives.get("attempt")).toEqual(receipt);
+      expect(b.registry.accepted.size).toBe(0);
+    } finally {
+      await b.manager.stop();
+    }
+  });
+}
+
+test("mismatched result envelopes cannot invent a commit binding cause", async () => {
+  const b = bindingFixture();
+  try {
+    await b.manager.poll();
+    await until(() => b.registry.environment.status === "ready");
+    const source = bindingSource();
+    const started = await launchBindingAttempt(b, source, "attempt");
+    const genuine = rejectedResult("result_rejected:v1:commit_binding:baseSha");
+    const digest = reviewAgentResultDigest(genuine);
+    const mismatched: ReviewAgentMessage[] = [
+      {
+        version: 1,
+        type: "result",
+        attemptId: "attempt-other",
+        descriptorDigest: started.digest,
+        agentIncarnation: "incarnation",
+        result: genuine,
+        resultDigest: digest,
+      },
+      {
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest: "f".repeat(64),
+        agentIncarnation: "incarnation",
+        result: genuine,
+        resultDigest: digest,
+      },
+      {
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest: started.digest,
+        agentIncarnation: "other-incarnation",
+        result: genuine,
+        resultDigest: digest,
+      },
+    ];
+    for (const message of mismatched) {
+      b.transports[0]!.emit(message);
+      await Bun.sleep(20);
+      expect(b.registry.negatives.size).toBe(0);
+      expect(b.registry.accepted.size).toBe(0);
+      expect(b.transports[0]!.messages.some((frame) => frame.type === "result_ack")).toBeFalse();
+    }
+    // Only the exact envelope records its closed token; none of the mismatches invents a cause.
+    b.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: started.digest,
+      agentIncarnation: "incarnation",
+      result: genuine,
+      resultDigest: digest,
+    });
+    const outcome = await started.completion;
+    expect(outcome).toMatchObject({
+      kind: "analysis_process_failed",
+      reason: "Review result rejected: commit binding (baseSha)",
+    });
+    expect(b.registry.negatives.get("attempt")).toMatchObject({
+      descriptorDigest: started.digest,
+      resultDigest: digest,
+      outcome: {
+        kind: "analysis_process_failed",
+        reason: "Review result rejected: commit binding (baseSha)",
+        resultRejection: { rule: "commit_binding", field: "baseSha" },
+      },
+    });
+    await until(() =>
+      b.transports[0]!.messages.some((frame) => frame.type === "result_ack" && frame.resultDigest === digest),
+    );
+  } finally {
+    await b.manager.stop();
+  }
+});
+
+test("a successful v2 retry after a commit binding rejection keeps the negative receipt isolated", async () => {
+  const b = bindingFixture();
+  try {
+    await b.manager.poll();
+    await until(() => b.registry.environment.status === "ready");
+    const source = bindingSource();
+    const first = await launchBindingAttempt(b, source, "attempt");
+    const stale = { ...bindingAnalysis(source.graph.headSha, source.graph.baseSha), headSha: "4".repeat(40) };
+    let rejectionError: ReviewResultError | undefined;
+    try {
+      parseNativeReviewAnalysis(JSON.stringify(stale), source.graph.headSha, source.graph.baseSha);
+    } catch (caught) {
+      if (caught instanceof ReviewResultError) rejectionError = caught;
+      else throw caught;
+    }
+    expect(rejectionError?.code).toBe("commit_binding");
+    expect(rejectionError?.path).toBe("headSha");
+    if (rejectionError === undefined) throw new Error("Expected commit binding rejection");
+    const negative = rejectedResult(reviewResultRejectionDiagnostic(rejectionError));
+    const negativeDigest = reviewAgentResultDigest(negative);
+    const negativeMessage: Extract<ReviewAgentMessage, { type: "result" }> = {
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: first.digest,
+      agentIncarnation: "incarnation",
+      result: negative,
+      resultDigest: negativeDigest,
+    };
+    b.transports[0]!.emit(negativeMessage);
+    const firstOutcome = await first.completion;
+    expect(firstOutcome).toMatchObject({
+      kind: "analysis_process_failed",
+      reason: "Review result rejected: commit binding (headSha)",
+    });
+    const firstReceipt = b.registry.negatives.get("attempt");
+    expect(firstReceipt).toMatchObject({
+      claimToken: "attempt",
+      descriptorDigest: first.digest,
+      resultDigest: negativeDigest,
+      outcome: {
+        kind: "analysis_process_failed",
+        reason: "Review result rejected: commit binding (headSha)",
+        resultRejection: { rule: "commit_binding", field: "headSha" },
+      },
+    });
+    expect(JSON.stringify(firstReceipt?.outcome)).not.toContain("4".repeat(40));
+    await until(() =>
+      b.transports[0]!.messages.some((frame) => frame.type === "result_ack" && frame.resultDigest === negativeDigest),
+    );
+
+    const retry = await launchBindingAttempt(b, source, "attempt-2");
+    const analysis = bindingAnalysis(retry.descriptor.headSha, retry.descriptor.baseSha);
+    const serialized = JSON.stringify(analysis);
+    const parsed = parseNativeReviewAnalysis(serialized, retry.descriptor.headSha, retry.descriptor.baseSha);
+    const positive = {
+      category: "analysis_completed" as const,
+      analysis: serialized,
+      diagnostic: "",
+      sourceDigest: sha256Hex(
+        canonicalizeJson({
+          headSha: source.graph.headSha,
+          baseSha: source.graph.baseSha,
+          mergeBaseSha: source.graph.mergeBaseSha,
+        }),
+      ),
+      synthesisDigest: nativeAnalysisDigest(parsed),
+    };
+    const positiveDigest = reviewAgentResultDigest(positive);
+    b.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt-2",
+      descriptorDigest: retry.digest,
+      agentIncarnation: "incarnation",
+      result: positive,
+      resultDigest: positiveDigest,
+    });
+    const retryOutcome = await retry.completion;
+    expect(retryOutcome.kind).toBe("analysis_completed");
+    if (retryOutcome.kind !== "analysis_completed") throw new Error("Expected successful retry");
+    expect(retryOutcome.stdout).toBe(serialized);
+    expect(b.registry.negatives.get("attempt")).toEqual(firstReceipt);
+    expect(b.registry.negatives.has("attempt-2")).toBeFalse();
+    expect(b.registry.accepted.size).toBe(0);
+    // Replaying the failed attempt after the retry succeeds ACKs again without replacing it.
+    b.transports[0]!.emit(negativeMessage);
+    await until(
+      () =>
+        b.transports[0]!.messages.filter(
+          (frame) => frame.type === "result_ack" && frame.resultDigest === negativeDigest,
+        ).length === 2,
+    );
+    expect(b.registry.negatives.get("attempt")).toEqual(firstReceipt);
+    expect(b.registry.negatives.has("attempt-2")).toBeFalse();
+  } finally {
+    await b.manager.stop();
   }
 });
 

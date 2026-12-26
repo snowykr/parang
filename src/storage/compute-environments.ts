@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalizeJson } from "../contracts/canonical.js";
 import { assertComputeLinuxPath } from "../runtime/compute-wsl.js";
-import { DIRECT_HOST_PREPARATIONS, DIRECT_REPOSITORY_PREPARATIONS } from "../runtime/review-agent-protocol.js";
+import { DIRECT_HOST_PREPARATIONS } from "../runtime/review-agent-protocol.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 
@@ -14,8 +14,9 @@ export function undispatchedRemoteReservationSql(alias: string): string {
 }
 
 export interface RemotePreparations {
+  /** Repositories with at least one unstarted remote preparation. */
   readonly repositoryIds: readonly string[];
-  /** Without a repository, only the host-wide bound applies. */
+  /** Local never prepares remotely; an SSH host admits up to the shared preparation pool. */
   readonly hasRoom: (environmentId: string, repositoryId?: string) => boolean;
 }
 export type AdmissionHoldReason = "local_confirmation" | "operator_pause" | "update";
@@ -1128,7 +1129,8 @@ export class ComputeEnvironmentStore {
   /**
    * Remote attempts that have not started executing. A host prepares only a
    * bounded number of sources at once, so assigning more would leave claims
-   * waiting there without a supervisor to renew them.
+   * waiting there without a supervisor to renew them. Repository fairness is
+   * scheduled by the claim writer; this only owns the physical host pool.
    */
   remotePreparations(): RemotePreparations {
     const rows = this.database.sqlite
@@ -1143,12 +1145,7 @@ export class ComputeEnvironmentStore {
       rows.reduce((sum, row) => (row.environment_id === environmentId ? sum + row.count : sum), 0);
     return {
       repositoryIds: [...new Set(rows.map((row) => row.repository_id))],
-      hasRoom: (environmentId, repositoryId) =>
-        environmentId === "local" ||
-        (total(environmentId) < DIRECT_HOST_PREPARATIONS &&
-          (repositoryId === undefined ||
-            (rows.find((row) => row.environment_id === environmentId && row.repository_id === repositoryId)?.count ??
-              0) < DIRECT_REPOSITORY_PREPARATIONS)),
+      hasRoom: (environmentId) => environmentId === "local" || total(environmentId) < DIRECT_HOST_PREPARATIONS,
     };
   }
 

@@ -1,11 +1,27 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import type { Verdict } from "../github-user/types.js";
+import type { AttributionIndependentEvidence } from "./attribution.js";
+import { REVIEW_AXES, type ReviewAxis } from "./axes.js";
 import { type FormalReviewRenderInput, renderFormalReview } from "./renderer.js";
 
-export const REVIEW_AXES = ["A1", "A2", "A3", "A4", "A5"] as const;
-export type ReviewAxis = (typeof REVIEW_AXES)[number];
+export { parseCriticAxis, REVIEW_AXES, REVIEW_AXIS_LABELS, type ReviewAxis } from "./axes.js";
+
+export interface ReviewAttributionAnchor {
+  readonly revision: "head" | "mergeBase";
+  readonly path: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly quote: string;
+}
+export interface ReviewAttribution {
+  readonly trigger: string;
+  readonly before: string;
+  readonly after: string;
+  readonly causalPath: string;
+  readonly anchors: readonly ReviewAttributionAnchor[];
+}
 export interface NativeReviewAnalysis {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 2;
   readonly headSha: string;
   readonly baseSha: string;
   readonly verdict: Verdict;
@@ -24,6 +40,9 @@ export interface NativeReviewAnalysis {
       readonly endLine: number;
       readonly quote: string;
     };
+    readonly attribution: ReviewAttribution;
+    /** Host-only citations attached by the trusted wrapper after SDK validation; never model output. */
+    readonly hostConfirmation?: readonly AttributionIndependentEvidence[];
   }[];
   readonly verification: readonly string[];
   readonly limitations: readonly string[];
@@ -140,6 +159,29 @@ function list(value: unknown, maximum: number, path: string): unknown[] {
   return value;
 }
 
+function repositoryPath(value: unknown, path: string): string {
+  let normalized = text(value, 512, path);
+  while (normalized.startsWith("./")) normalized = normalized.slice(2);
+  if (
+    normalized.startsWith("/") ||
+    normalized.split("/").some((part) => part === ".." || part === "." || !part) ||
+    /[\r\n\\:]/.test(normalized)
+  )
+    throw new ReviewResultError("evidence_path", path);
+  return normalized;
+}
+
+function lineRange(value: Record<string, unknown>, path: string): { startLine: number; endLine: number } {
+  for (const key of ["startLine", "endLine"] as const)
+    if (!Number.isSafeInteger(value[key]) || (value[key] as number) < 1)
+      throw new ReviewResultError("evidence_line", `${path}.${key}`);
+  const startLine = value.startLine as number;
+  const endLine = value.endLine as number;
+  if (endLine < startLine || endLine - startLine > 100)
+    throw new ReviewResultError("evidence_range", `${path}.endLine`);
+  return { startLine, endLine };
+}
+
 /** Where the object starting at `start` closes, skipping braces inside JSON strings. */
 function closingBrace(value: string, start: number): number | undefined {
   let depth = 0;
@@ -204,16 +246,31 @@ export function resultJsonCandidates(stdout: string): unknown[] {
  * cut short of its evidence.
  */
 export function parseNativeReviewAnalysis(stdout: string, headSha: string, baseSha: string): NativeReviewAnalysis {
+  return parseNativeReviewAnalysisValue(stdout, headSha, baseSha, true);
+}
+
+function parseNativeReviewAnalysisValue(
+  stdout: string,
+  headSha: string,
+  baseSha: string,
+  allowHostConfirmation: boolean,
+): NativeReviewAnalysis {
   if (Buffer.byteLength(stdout, "utf8") > 65_536) throw new ReviewResultError("byte_budget");
   const result = object(parseResultJson(stdout), []);
   // A result about other commits is never repaired, so binding is checked first.
   if (result.headSha !== headSha) throw new ReviewResultError("commit_binding", "headSha");
   if (result.baseSha !== baseSha) throw new ReviewResultError("commit_binding", "baseSha");
-  if (result.schemaVersion !== 1) throw new ReviewResultError("schema_version", "schemaVersion");
+  if (result.schemaVersion !== 2) throw new ReviewResultError("schema_version", "schemaVersion");
   object(result, ["summary", "findings", "verification", "limitations", "axes"]);
   const findings = list(result.findings, 30, "findings").map((value, index) => {
     const at = `findings[${index}]`;
-    const finding = object(value, ["severity", "title", "explanation", "action", "blocking", "axes", "evidence"], at);
+    const finding = object(
+      value,
+      ["severity", "title", "explanation", "action", "blocking", "axes", "evidence", "attribution"],
+      at,
+    );
+    if (!allowHostConfirmation && Object.hasOwn(finding, "hostConfirmation"))
+      throw new ReviewResultError("missing_field", `${at}.hostConfirmation`);
     if (typeof finding.severity !== "string" || !["P0", "P1", "P2", "P3"].includes(finding.severity))
       throw new ReviewResultError("severity", `${at}.severity`);
     if (typeof finding.blocking !== "boolean") throw new ReviewResultError("blocking", `${at}.blocking`);
@@ -226,21 +283,52 @@ export function parseNativeReviewAnalysis(stdout: string, headSha: string, baseS
     const evidence = object(finding.evidence, ["revision", "path", "startLine", "endLine", "quote"], evidenceAt);
     if (evidence.revision !== "head" && evidence.revision !== "base")
       throw new ReviewResultError("evidence_revision", `${evidenceAt}.revision`);
-    let path = text(evidence.path, 512, `${evidenceAt}.path`);
-    while (path.startsWith("./")) path = path.slice(2);
-    if (
-      path.startsWith("/") ||
-      path.split("/").some((part) => part === ".." || part === "." || !part) ||
-      /[\r\n\\:]/.test(path)
-    )
-      throw new ReviewResultError("evidence_path", `${evidenceAt}.path`);
-    for (const key of ["startLine", "endLine"] as const)
-      if (!Number.isSafeInteger(evidence[key]) || (evidence[key] as number) < 1)
-        throw new ReviewResultError("evidence_line", `${evidenceAt}.${key}`);
-    const startLine = evidence.startLine as number;
-    const endLine = evidence.endLine as number;
-    if (endLine < startLine || endLine - startLine > 100)
-      throw new ReviewResultError("evidence_range", `${evidenceAt}.endLine`);
+    const path = repositoryPath(evidence.path, `${evidenceAt}.path`);
+    const { startLine, endLine } = lineRange(evidence, evidenceAt);
+    const attributionAt = `${at}.attribution`;
+    const attribution = object(
+      finding.attribution,
+      ["trigger", "before", "after", "causalPath", "anchors"],
+      attributionAt,
+    );
+    const attributionText = {
+      trigger: text(attribution.trigger, 512, `${attributionAt}.trigger`),
+      before: text(attribution.before, 512, `${attributionAt}.before`),
+      after: text(attribution.after, 512, `${attributionAt}.after`),
+      causalPath: text(attribution.causalPath, 512, `${attributionAt}.causalPath`),
+    };
+    const anchorValues = list(attribution.anchors, 4, `${attributionAt}.anchors`);
+    if (!anchorValues.length) throw new ReviewResultError("missing_field", `${attributionAt}.anchors`);
+    const anchors = anchorValues.map((anchorValue, anchorIndex) => {
+      const anchorAt = `${attributionAt}.anchors[${anchorIndex}]`;
+      const anchor = object(anchorValue, ["revision", "path", "startLine", "endLine", "quote"], anchorAt);
+      if (anchor.revision !== "head" && anchor.revision !== "mergeBase")
+        throw new ReviewResultError("evidence_revision", `${anchorAt}.revision`);
+      return {
+        revision: anchor.revision as "head" | "mergeBase",
+        path: repositoryPath(anchor.path, `${anchorAt}.path`),
+        ...lineRange(anchor, anchorAt),
+        quote: text(anchor.quote, 2_048, `${anchorAt}.quote`),
+      };
+    });
+    const hostConfirmationAt = `${at}.hostConfirmation`;
+    let hostConfirmation: readonly AttributionIndependentEvidence[] | undefined;
+    if (Object.hasOwn(finding, "hostConfirmation")) {
+      const citationValues = list(finding.hostConfirmation, 4, hostConfirmationAt);
+      if (!citationValues.length) throw new ReviewResultError("missing_field", hostConfirmationAt);
+      hostConfirmation = citationValues.map((citationValue, citationIndex) => {
+        const citationAt = `${hostConfirmationAt}[${citationIndex}]`;
+        const citation = object(citationValue, ["revision", "path", "startLine", "endLine", "quote"], citationAt);
+        if (citation.revision !== "head" && citation.revision !== "base" && citation.revision !== "mergeBase")
+          throw new ReviewResultError("evidence_revision", `${citationAt}.revision`);
+        return {
+          revision: citation.revision as "head" | "base" | "mergeBase",
+          path: repositoryPath(citation.path, `${citationAt}.path`),
+          ...lineRange(citation, citationAt),
+          quote: text(citation.quote, 2_048, `${citationAt}.quote`),
+        };
+      });
+    }
     return {
       severity: finding.severity as "P0" | "P1" | "P2" | "P3",
       title: text(finding.title, 256, `${at}.title`),
@@ -255,6 +343,8 @@ export function parseNativeReviewAnalysis(stdout: string, headSha: string, baseS
         endLine,
         quote: text(evidence.quote, 2_048, `${evidenceAt}.quote`),
       },
+      attribution: { ...attributionText, anchors },
+      ...(hostConfirmation === undefined ? {} : { hostConfirmation }),
     };
   });
   /** A verdict the findings approve must not say otherwise; one they reject is corrected. */
@@ -287,7 +377,7 @@ export function parseNativeReviewAnalysis(stdout: string, headSha: string, baseS
     }),
   ) as NativeReviewAnalysis["axes"];
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha,
     baseSha,
     verdict,
@@ -314,7 +404,7 @@ export function checkNativeReviewAnalysis(
   baseSha: string,
 ): { readonly analysis: NativeReviewAnalysis } | { readonly error: ReviewResultError } {
   try {
-    return { analysis: parseNativeReviewAnalysis(stdout, headSha, baseSha) };
+    return { analysis: parseNativeReviewAnalysisValue(stdout, headSha, baseSha, false) };
   } catch (error) {
     if (error instanceof ReviewResultError) return { error };
     throw error;

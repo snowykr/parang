@@ -28,6 +28,7 @@ import {
   parseNativeReviewAnalysis,
   validateNativeReviewEvidence,
 } from "../src/review/analysis.js";
+import { ChangeInventoryError } from "../src/review/change-inventory.js";
 import { renderFormalReview } from "../src/review/renderer.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "../src/runtime/bun-untrusted-cwd.js";
 import { COMPUTE_REQUIRED_CAPABILITIES, COMPUTE_SDK_VERSION } from "../src/runtime/compute-agent-channel.js";
@@ -171,7 +172,7 @@ function reviewJob(
 
 function analysisOutput(overrides: Record<string, unknown> = {}): string {
   return JSON.stringify({
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha,
     baseSha,
     verdict: "APPROVED",
@@ -180,7 +181,7 @@ function analysisOutput(overrides: Record<string, unknown> = {}): string {
     verification: ["Inspected immutable source."],
     limitations: [],
     axes: Object.fromEntries(
-      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
+      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
     ),
     ...overrides,
   });
@@ -918,6 +919,21 @@ test.each([
                         startLine: 1,
                         endLine: 1,
                         quote: "invented code",
+                      },
+                      attribution: {
+                        trigger: "The cited code is treated as existing behavior.",
+                        before: "Before this change the cited behavior was not established.",
+                        after: "The result relies on the invented code.",
+                        causalPath: "The citation does not match the admitted immutable source.",
+                        anchors: [
+                          {
+                            revision: "head",
+                            path: "src/index.ts",
+                            startLine: 1,
+                            endLine: 1,
+                            quote: "invented code",
+                          },
+                        ],
                       },
                     },
                   ],
@@ -1876,6 +1892,21 @@ test("#422-follow an evidence mismatch preserves its negative receipt and return
             endLine: 1,
             quote: "invented code",
           },
+          attribution: {
+            trigger: "The cited code is treated as existing behavior.",
+            before: "Before this change the cited behavior was not established.",
+            after: "The result relies on the invented code.",
+            causalPath: "The citation does not match the admitted immutable source.",
+            anchors: [
+              {
+                revision: "head",
+                path: "src/index.ts",
+                startLine: 1,
+                endLine: 1,
+                quote: "invented code",
+              },
+            ],
+          },
         },
       ],
     });
@@ -2395,7 +2426,7 @@ test("#376 production Local review is Preparing through checkout, In progress at
         // Claim, dispatch fencing and its started_at are not analysis: checkout is still setup.
         createWorktree: async () => {
           observe("checkout");
-          return { path: "/reviews/pr7", cleanup: async () => {} };
+          return { path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} };
         },
         // The session seam stands in for the sandboxed GJC runner handoff.
         runReviewSession: async () => {
@@ -2493,7 +2524,7 @@ test("#057reg #376 a production Local runner handoff whose admission writes are 
       },
       seams: {
         gateway,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         // The session seam stands in for the sandboxed GJC runner handoff; it stays
         // running until the test has observed the card.
         runReviewSession: async () => {
@@ -2641,7 +2672,7 @@ test("#057reg #376 an unrelated ci_failure action owned by the live Local job is
         createWorktree: async () => {
           observe("checkout");
           attachUnrelated("preparing, ownerless ci_failure", "1", "none");
-          return { path: "/reviews/pr7", cleanup: async () => {} };
+          return { path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} };
         },
         runReviewSession: async () => {
           observe("analysis");
@@ -2887,6 +2918,7 @@ async function checkoutRefusalFixture(
         expect(repositories.controllerWorktrees.markMaterialized(custody)).toBeTrue();
         return {
           path: checkout,
+          mergeBaseSha: baseSha,
           cleanup: async () => {
             expect(sessionDrained).toBeTrue();
             expect(await Bun.file(join(checkout, ".gjc/agents/critic.md")).exists()).toBeFalse();
@@ -3388,8 +3420,22 @@ test.each([
         findings: [],
         verification: ["Inspected admitted revisions."],
         limitations: [],
-        axisCoverage: { A1: "Inspected", A2: "Inspected", A3: "Inspected", A4: "Inspected", A5: "Inspected" },
-        axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+        axisCoverage: {
+          A1: "Inspected",
+          A2: "Inspected",
+          A3: "Inspected",
+          A4: "Inspected",
+          A5: "Inspected",
+          A6: "Inspected",
+        },
+        axisVerdicts: {
+          A1: "APPROVED",
+          A2: "APPROVED",
+          A3: "APPROVED",
+          A4: "APPROVED",
+          A5: "APPROVED",
+          A6: "APPROVED",
+        },
         reviewedHeadSha: headSha,
         baseSha,
         evidenceDigest: "e".repeat(64),
@@ -3435,7 +3481,7 @@ test.each([
       ...common,
       seams: {
         gateway,
-        createWorktree: async () => ({ path: "/reviews/self", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/self", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async () => {
           launches += 1;
           if (scenario === "preflight_author_changed") author = "foreign";
@@ -3742,7 +3788,7 @@ async function autoSelfDescriptionEditHarness(database: ParangDatabase, reposito
     ...common,
     seams: {
       gateway,
-      createWorktree: async () => ({ path: "/reviews/self-edit", cleanup: async () => {} }),
+      createWorktree: async () => ({ path: "/reviews/self-edit", mergeBaseSha: baseSha, cleanup: async () => {} }),
       runReviewSession: async () => {
         launches += 1;
         return { stdout: analysisOutput({ summary: `Analysis of ${live.body}.` }), stderr: "" };
@@ -4052,8 +4098,12 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
         },
         seams: {
           gateway,
-          createWorktree: async () => ({ path: checkout, cleanup: async () => {} }),
+          createWorktree: async () => ({ path: checkout, mergeBaseSha: baseSha, cleanup: async () => {} }),
           runReviewSession: async (input) => {
+            expect(input.repositoryId).toBe(repository.id);
+            expect(input.mergeBaseSha).toBe(baseSha);
+            expect(input.headSha).toBe(headSha);
+            expect(input.baseSha).toBe(baseSha);
             const context = JSON.parse(input.readonlyContext);
             expect(context.pullRequest).not.toHaveProperty("body");
             expect(context.pullRequest).not.toHaveProperty("title");
@@ -4074,6 +4124,19 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
                 expect(request.command).toMatch(/(?:^|\/)bwrap$/);
                 const executableIndex = request.args.lastIndexOf(process.execPath);
                 expect(executableIndex).toBeGreaterThan(0);
+                expect(request.args.at(-4)).toBe(
+                  fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
+                );
+                expect(request.args.at(-3)).toBe(input.preset);
+                expect(request.args.at(-2)).toMatch(/\/checkout$/);
+                expect(request.args.at(-1)).toBe(
+                  JSON.stringify({
+                    repositoryId: repository.id,
+                    headSha: input.headSha,
+                    baseSha: input.baseSha,
+                    mergeBaseSha: input.mergeBaseSha,
+                  }),
+                );
                 // Exercise projected stdin, isolation and the actual handoff,
                 // substituting the analysis helper with deterministic fixture output.
                 return bunCommandRunner({
@@ -4165,7 +4228,7 @@ test("a delayed POST response preserves a newer same-head request for discovery 
       },
       seams: {
         gateway,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
       },
     });
@@ -4563,7 +4626,7 @@ test("rate-limited startup refreshes stable publisher identity before publishing
             };
           },
         } as unknown as GhGateway),
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
       },
     });
@@ -4678,7 +4741,7 @@ test.each([
       seams: {
         gateway: createGhGateway({ kind: "github_user", token: "token" }, runner),
         remoteObservationIntervalMs: 60_000,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async () => {
           launches += 1;
           analysisFinished = true;
@@ -4705,10 +4768,25 @@ test.each([
                           endLine: 1,
                           quote: "expected code",
                         },
+                        attribution: {
+                          trigger: "The changed source is expected to contain the cited line.",
+                          before: "The cited line was not present before the change.",
+                          after: "The changed source violates the expected behavior.",
+                          causalPath: "The change to src/index.ts introduces the observed behavior.",
+                          anchors: [
+                            {
+                              revision: "head",
+                              path: "src/index.ts",
+                              startLine: 1,
+                              endLine: 1,
+                              quote: "expected code",
+                            },
+                          ],
+                        },
                       },
                     ],
                     axes: Object.fromEntries(
-                      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+                      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [
                         axis,
                         { verdict: axis === "A1" ? "CHANGES_REQUESTED" : "APPROVED", coverage: "Reviewed." },
                       ]),
@@ -4718,6 +4796,8 @@ test.each([
             stderr: "",
           };
         },
+        validateAttributions: async (_context, findings) =>
+          findings.map(() => ({ kind: "introduced_or_worsened" as const, reason: "fixture decision" })),
       },
     });
     const execution = await runtime.executeReview(job);
@@ -4825,7 +4905,7 @@ test.each([
         } as unknown as GhGateway),
         createWorktree: async () => {
           worktrees += 1;
-          return { path: "/reviews/pr7", cleanup: async () => {} };
+          return { path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} };
         },
         runReviewSession: async () => {
           launches += 1;
@@ -5007,7 +5087,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
             repositories.controllerWorktrees.reserve(oldCustody);
             executionId = repositories.controllerWorktrees.beginExecution(oldCustody);
           }
-          return { path: "/reviews/pr7", cleanup: async () => {} };
+          return { path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} };
         },
         runReviewSession: async () => ({
           stdout: analysisOutput({ summary: `Synthesis ${++launches}` }),
@@ -5280,6 +5360,7 @@ for (const scenario of [
           gateway,
           createWorktree: async () => ({
             path: "/reviews/pr7",
+            mergeBaseSha: baseSha,
             cleanup: async () => {
               const files = await readdir(join(fixtureWorkspaceRoot, ".review-diagnostics"));
               expect(files).toHaveLength(1);
@@ -5516,7 +5597,7 @@ for (const scenario of [
                 return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
               },
             } as unknown as GhGateway),
-            createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+            createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
             runReviewSession: async () => ({
               stdout: analysisOutput({
                 verdict: scenario.blocking ? "CHANGES_REQUESTED" : "APPROVED",
@@ -5536,10 +5617,25 @@ for (const scenario of [
                       endLine: 1,
                       quote: "expected code",
                     },
+                    attribution: {
+                      trigger: "The changed source is expected to contain the cited line.",
+                      before: "The cited line was not present before the change.",
+                      after: "The changed source exposes the cited behavior.",
+                      causalPath: "The change to src/index.ts introduces the observed behavior.",
+                      anchors: [
+                        {
+                          revision: "head",
+                          path: "src/index.ts",
+                          startLine: 1,
+                          endLine: 1,
+                          quote: "expected code",
+                        },
+                      ],
+                    },
                   },
                 ],
                 axes: Object.fromEntries(
-                  ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+                  ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [
                     axis,
                     {
                       verdict: scenario.blocking && axis === "A1" ? "CHANGES_REQUESTED" : "APPROVED",
@@ -5550,6 +5646,8 @@ for (const scenario of [
               }),
               stderr: "",
             }),
+            validateAttributions: async (_context, findings) =>
+              findings.map(() => ({ kind: "introduced_or_worsened" as const, reason: "fixture decision" })),
           },
         });
         const execution = await runtime.executeReview(job);
@@ -5673,7 +5771,7 @@ for (const scenario of [
         },
         seams: {
           gateway,
-          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
           runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
         },
       };
@@ -5840,6 +5938,7 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
           } as unknown as GhGateway),
           createWorktree: async () => ({
             path: "/reviews/pr7",
+            mergeBaseSha: baseSha,
             cleanup: async () => {
               expect(drained).toBeTrue();
               const files = await readdir(join(fixtureWorkspaceRoot, ".review-diagnostics"));
@@ -5944,6 +6043,7 @@ for (const scenario of ["deadline", "shutdown"] as const) {
           } as unknown as GhGateway),
           createWorktree: async () => ({
             path: "/reviews/pr7",
+            mergeBaseSha: baseSha,
             cleanup: async () => {
               expect(stalled).toBeTrue();
               cleaned = true;
@@ -6146,6 +6246,7 @@ test("an abort between the two preflights skips the sealed-target reads and stil
         } as unknown as GhGateway),
         createWorktree: async () => ({
           path: "/reviews/pr7",
+          mergeBaseSha: baseSha,
           cleanup: async () => {
             cleaned = true;
           },
@@ -6234,6 +6335,7 @@ test("a deadline that lands inside the sealed-target preflight releases the rese
         } as unknown as GhGateway),
         createWorktree: async () => ({
           path: "/reviews/pr7",
+          mergeBaseSha: baseSha,
           cleanup: async () => {
             cleaned = true;
           },
@@ -6360,6 +6462,7 @@ process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
         remoteObservationIntervalMs: 60_000,
         createWorktree: async () => ({
           path: "/reviews/pr7",
+          mergeBaseSha: baseSha,
           cleanup: async () => {
             cleaned = true;
           },
@@ -6868,6 +6971,7 @@ test("a deadline inside the post-analysis confirmation read terminates its super
         remoteObservationIntervalMs: 60_000,
         createWorktree: async () => ({
           path: "/reviews/pr7",
+          mergeBaseSha: baseSha,
           cleanup: async () => {
             cleaned = true;
           },
@@ -6983,7 +7087,7 @@ test("the post-deadline closure probe starts live and through the review gateway
       seams: {
         reviewSessionTimeoutMs: 300,
         remoteObservationIntervalMs: 60_000,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async ({ signal }) => {
           reviewSignal = signal;
           return await new Promise<never>((_resolve, reject) => {
@@ -7083,7 +7187,7 @@ test("a 403 on the post-deadline closure probe blocks the session startup gate",
       seams: {
         reviewSessionTimeoutMs: 300,
         remoteObservationIntervalMs: 60_000,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async ({ signal }) => {
           return await new Promise<never>((_resolve, reject) => {
             const abort = (): void => reject(signal!.reason);
@@ -7169,7 +7273,7 @@ for (const scenario of ["budget", "shutdown"] as const) {
         seams: {
           reviewSessionTimeoutMs: 300,
           remoteObservationIntervalMs: 60_000,
-          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
           runReviewSession: async ({ signal }) => {
             return await new Promise<never>((_resolve, reject) => {
               const abort = (): void => reject(signal!.reason);
@@ -7258,7 +7362,7 @@ async function terminalClosureRuntime(input: {
     seams: {
       reviewSessionTimeoutMs: input.reviewSessionTimeoutMs,
       remoteObservationIntervalMs: input.remoteObservationIntervalMs ?? 60_000,
-      createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+      createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
       runReviewSession: async ({ signal }) => {
         input.onSession?.(signal);
         return await new Promise<never>((_resolve, reject) => {
@@ -8160,7 +8264,7 @@ test("an abort inside admission CI binds every review read and terminates its su
       seams: {
         reviewSessionTimeoutMs: 5_000,
         remoteObservationIntervalMs: 60_000,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async () => {
           throw new Error("review session must not start before the CI check settles");
         },
@@ -8441,7 +8545,7 @@ test("an aborted review's stalled remote-state read no longer holds the worker s
       seams: {
         reviewSessionTimeoutMs: 60_000,
         remoteObservationIntervalMs: 60_000,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async ({ signal }) => {
           sessionStarted = true;
           return await new Promise<never>((_resolve, reject) => {
@@ -9060,6 +9164,7 @@ test("worker protects preparation and pending cleanup from the workspace janitor
           await preparation;
           return {
             path: `/reviews/${name}`,
+            mergeBaseSha: baseSha,
             cleanup: async () => {
               cleanupStarted();
               await cleanup;
@@ -9182,6 +9287,7 @@ test("each native review receives a fresh 60-minute deadline and drains after ex
         } as unknown as GhGateway),
         createWorktree: async () => ({
           path: "/reviews/pr7",
+          mergeBaseSha: baseSha,
           cleanup: async () => {
             cleaned = true;
           },
@@ -9284,7 +9390,7 @@ test("a configured review deadline sets the session timer and names its minutes"
           }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async ({ signal }) => {
           launched();
           await new Promise<void>((_resolve, reject) =>
@@ -9510,6 +9616,7 @@ async function softDeadlineProductionFixture(input: {
         } as unknown as GhGateway),
         createWorktree: async () => ({
           path: "/reviews/pr7",
+          mergeBaseSha: baseSha,
           cleanup: async () => {
             cleaned = true;
           },
@@ -10531,6 +10638,7 @@ test.each([
         } as unknown as GhGateway),
         createWorktree: async () => ({
           path: "/reviews/pr7",
+          mergeBaseSha: baseSha,
           cleanup: async () => {
             cleaned = true;
           },
@@ -10603,7 +10711,7 @@ test("production rejects malformed analysis without reflecting model stdout into
             return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
           },
         } as unknown as GhGateway),
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async () => ({
           stdout: "Review submitted: untrusted model text",
           stderr: "untrusted diagnostic",
@@ -10652,7 +10760,11 @@ test("production reloads the execution preset for each review", async () => {
       metrics: new ControlPlaneMetrics(registry),
       seams: {
         gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        createWorktree: async () => ({
+          path: "/reviews/acme-widget-pr7-g1",
+          mergeBaseSha: baseSha,
+          cleanup: async () => {},
+        }),
         runReviewSession: async ({ preset }) => {
           presets.push(preset);
           reviews = [];
@@ -10719,7 +10831,11 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
       },
       seams: {
         gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        createWorktree: async () => ({
+          path: "/reviews/acme-widget-pr7-g1",
+          mergeBaseSha: baseSha,
+          cleanup: async () => {},
+        }),
         runReviewSession: async ({ preset, signal }) => {
           expect(preset).toBe("review-luna");
           resolveSessionStarted();
@@ -10792,7 +10908,7 @@ test("production rejects malformed or unreadable execution config without stale 
         gateway,
         createWorktree: async () => {
           worktreeCreates += 1;
-          return { path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} };
+          return { path: "/reviews/acme-widget-pr7-g1", mergeBaseSha: baseSha, cleanup: async () => {} };
         },
         runReviewSession: async () => {
           sessionLaunches += 1;
@@ -10857,7 +10973,11 @@ test("production keeps queued admission identity stable across a preset-only edi
       },
       seams: {
         gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        createWorktree: async () => ({
+          path: "/reviews/acme-widget-pr7-g1",
+          mergeBaseSha: baseSha,
+          cleanup: async () => {},
+        }),
         runReviewSession: async ({ preset }) => {
           launches += 1;
           expect(preset).toBe("prxy-cdx-eco");
@@ -10936,7 +11056,11 @@ test("production publishes a review when the file names the same GitHub host dif
       },
       seams: {
         gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        createWorktree: async () => ({
+          path: "/reviews/acme-widget-pr7-g1",
+          mergeBaseSha: baseSha,
+          cleanup: async () => {},
+        }),
         runReviewSession: async () => {
           // Edited while the model runs: the same host, spelled out with a trailing slash.
           await writeFile(configPath, configText("https://api.github.com/"));
@@ -11002,7 +11126,11 @@ test("production rejects exact-head drift after long-running analysis", async ()
       },
       seams: {
         gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        createWorktree: async () => ({
+          path: "/reviews/acme-widget-pr7-g1",
+          mergeBaseSha: baseSha,
+          cleanup: async () => {},
+        }),
         runReviewSession: async () => {
           await new Promise((resolve) => setTimeout(resolve, 25));
           return { stdout: analysisOutput(), stderr: "" };
@@ -11052,7 +11180,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as cons
               return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
             },
           } as unknown as GhGateway),
-          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
           runReviewSession: async () => {
             launched = true;
             return { stdout: analysisOutput(), stderr: "" };
@@ -11157,6 +11285,13 @@ test("supervised immutable range transport accepts late citations in large blobs
             blocking: false,
             axes: ["A1"],
             evidence: { revision: "head", path: "large.ts", startLine: 4, endLine: 4, quote: "expected later 界" },
+            attribution: {
+              trigger: "The cited late line is treated as the changed code.",
+              before: "The cited line did not exist before the change.",
+              after: "The changed file contains the cited line later in the blob.",
+              causalPath: "The change to large.ts adds the cited line.",
+              anchors: [{ revision: "head", path: "large.ts", startLine: 4, endLine: 4, quote: "expected later 界" }],
+            },
           },
         ],
       }),
@@ -11389,7 +11524,7 @@ for (const scenario of [
               return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
             },
           } as unknown as GhGateway),
-          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
           runReviewSession: async () => ({
             stdout: analysisOutput({
               findings: [
@@ -11407,11 +11542,28 @@ for (const scenario of [
                     endLine: 1,
                     quote: `${scenario === "bom" ? String.fromCodePoint(0xfeff) : ""}expected code`,
                   },
+                  attribution: {
+                    trigger: "The cited code is treated as the changed source.",
+                    before: "The cited line was not present before this change.",
+                    after: "The changed source contains the cited code.",
+                    causalPath: "The change to src/index.ts introduces the cited code.",
+                    anchors: [
+                      {
+                        revision: "head",
+                        path: "src/index.ts",
+                        startLine: 1,
+                        endLine: 1,
+                        quote: "expected code",
+                      },
+                    ],
+                  },
                 },
               ],
             }),
             stderr: "",
           }),
+          validateAttributions: async (_context, findings) =>
+            findings.map(() => ({ kind: "introduced_or_worsened" as const, reason: "fixture decision" })),
         },
       });
       const publishes = scenario === "verified" || scenario === "bom" || scenario === "relocated";
@@ -11435,6 +11587,737 @@ for (const scenario of [
       }
     } finally {
       database.close();
+    }
+  });
+}
+
+const attributionSeamFinding = {
+  severity: "P2" as const,
+  title: "Check",
+  explanation: "Observed behavior.",
+  action: "Correct the code.",
+  blocking: false,
+  axes: ["A1" as const],
+  evidence: {
+    revision: "head" as const,
+    path: "src/index.ts",
+    startLine: 1,
+    endLine: 1,
+    quote: "expected code",
+  },
+  attribution: {
+    trigger: "The cited code is treated as the changed source.",
+    before: "The cited code was not present before this change.",
+    after: "The changed source contains the cited code.",
+    causalPath: "The change to src/index.ts introduces the cited code.",
+    anchors: [{ revision: "head" as const, path: "src/index.ts", startLine: 1, endLine: 1, quote: "expected code" }],
+  },
+};
+
+function enqueueNativeJobAtCommit(
+  repositories: Repositories,
+  input: {
+    readonly headSha: string;
+    readonly baseSha: string;
+    readonly description: ReturnType<typeof createDescriptionObservationV1>;
+    readonly configured?: RepositoryInput;
+  },
+): ReviewJob {
+  const configured: RepositoryInput = input.configured ?? repository;
+  repositories.upsertRepository({ ...configured, githubHost: configured.githubHost ?? "github.com" });
+  repositories.insertOrGetReviewDescriptionSnapshot({
+    repositoryId: configured.id,
+    pullRequestNumber: 7,
+    headSha: input.headSha,
+    baseSha: input.baseSha,
+    observedDescriptionDigest: input.description.observedDescriptionDigest,
+    projectionDigest: input.description.projection.projectionDigest,
+    projection: input.description.projection,
+  });
+  repositories.recordCiSnapshot(configured.id, 7, input.headSha, "PASSED");
+  const queued = repositories.enqueueReviewForPassedHead(
+    configured.id,
+    7,
+    input.headSha,
+    {
+      ...reviewJob(input.description, configured),
+      baseSha: input.baseSha,
+      requestEpoch: new Date().toISOString(),
+    },
+    undefined,
+    true,
+    0,
+    "manual",
+  );
+  if (queued === null) throw new Error("expected a queued review");
+  return queued;
+}
+
+async function attributionSourceFixture(kind: "introduced" | "pre_existing") {
+  const root = await mkdtemp(join(tmpdir(), "parang-attribution-source-"));
+  const source = join(root, "source");
+  await mkdir(join(source, "src"), { recursive: true });
+  await runGit(["init", "--quiet"], source);
+  await runGit(["config", "user.email", "test@example.invalid"], source);
+  await runGit(["config", "user.name", "Test"], source);
+  if (kind === "introduced") {
+    await writeFile(
+      join(source, "src/feature.ts"),
+      'export function load(value: string | null): string {\n  return "safe";\n}\n',
+    );
+    await runGit(["add", "."], source);
+    await runGit(["commit", "--quiet", "-m", "base"], source);
+    const base = await runGit(["rev-parse", "HEAD"], source);
+    await writeFile(
+      join(source, "src/feature.ts"),
+      "export function load(value: string | null): string {\n  return value!.trim();\n}\n",
+    );
+    await runGit(["commit", "--quiet", "-am", "head"], source);
+    const head = await runGit(["rev-parse", "HEAD"], source);
+    return {
+      root,
+      source,
+      base,
+      mergeBase: base,
+      head,
+      evidencePath: "src/feature.ts",
+      evidenceLine: 2,
+      evidenceQuote: "return value!.trim();",
+      anchorRevision: "head" as const,
+      anchorPath: "src/feature.ts",
+      anchorLine: 2,
+      anchorQuote: "return value!.trim();",
+    };
+  }
+  await writeFile(
+    join(source, "src/guard.ts"),
+    'export function itemAt(values: string[] | null, index: number): string {\n  if (!values || index < 0 || index >= values.length) return "";\n  return values[index]!.trim();\n}\n',
+  );
+  await runGit(["add", "."], source);
+  await runGit(["commit", "--quiet", "-m", "merge base"], source);
+  const mergeBase = await runGit(["rev-parse", "HEAD"], source);
+  const withoutGuard =
+    "export function itemAt(values: string[] | null, index: number): string {\n  return values[index]!.trim();\n}\n";
+  await runGit(["checkout", "--quiet", "-b", "admitted-base", mergeBase], source);
+  await writeFile(join(source, "src/guard.ts"), withoutGuard);
+  await runGit(["commit", "--quiet", "-am", "admitted base"], source);
+  const base = await runGit(["rev-parse", "HEAD"], source);
+  await runGit(["checkout", "--quiet", "-b", "pull-request", mergeBase], source);
+  await writeFile(join(source, "src/guard.ts"), withoutGuard);
+  await runGit(["commit", "--quiet", "-am", "head"], source);
+  const head = await runGit(["rev-parse", "HEAD"], source);
+  return {
+    root,
+    source,
+    base,
+    mergeBase,
+    head,
+    evidencePath: "src/guard.ts",
+    evidenceLine: 2,
+    evidenceQuote: "return values[index]!.trim();",
+    anchorRevision: "mergeBase" as const,
+    anchorPath: "src/guard.ts",
+    anchorLine: 2,
+    anchorQuote: 'if (!values || index < 0 || index >= values.length) return "";',
+  };
+}
+
+async function attributionConfirmationSourceFixture() {
+  const root = await mkdtemp(join(tmpdir(), "parang-attribution-confirmation-"));
+  const source = join(root, "source");
+  await mkdir(join(source, "src"), { recursive: true });
+  await runGit(["init", "--quiet"], source);
+  await runGit(["config", "user.email", "test@example.invalid"], source);
+  await runGit(["config", "user.name", "Test"], source);
+  await writeFile(
+    join(source, "src/lib.ts"),
+    "export function read(value: string | null): string {\n  return value!.trim();\n}\n",
+  );
+  await writeFile(
+    join(source, "src/caller.ts"),
+    'import { read } from "./lib.js";\nexport function run(input: string): string {\n  return read(input.trim());\n}\n',
+  );
+  await runGit(["add", "."], source);
+  await runGit(["commit", "--quiet", "-m", "base"], source);
+  const base = await runGit(["rev-parse", "HEAD"], source);
+  await writeFile(
+    join(source, "src/caller.ts"),
+    'import { read } from "./lib.js";\nexport function run(input: string | null): string {\n  return read(input);\n}\n',
+  );
+  await runGit(["commit", "--quiet", "-am", "head"], source);
+  const head = await runGit(["rev-parse", "HEAD"], source);
+  return { root, source, base, mergeBase: base, head };
+}
+
+for (const scenario of ["confirmed", "missing", "forged"] as const) {
+  test(`controller revalidates host-confirmed independent attribution: ${scenario}`, async () => {
+    const fixture = await attributionConfirmationSourceFixture();
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const prView = { ...pullRequest, headRefOid: fixture.head, baseRefOid: fixture.base };
+      const description = createDescriptionObservationV1({ title: prView.title, body: prView.body });
+      enqueueNativeJobAtCommit(repositories, {
+        headSha: fixture.head,
+        baseSha: fixture.base,
+        description,
+      });
+      const job = repositories.claimNextReviewJob();
+      if (!job) throw new Error("expected a claimed review");
+      let posts = 0;
+      const hostConfirmation = [
+        {
+          revision: "head",
+          path: "src/caller.ts",
+          startLine: 3,
+          endLine: 3,
+          quote: scenario === "forged" ? "return read(unsafe);" : "return read(input);",
+        },
+      ];
+      const stdout = analysisOutput({
+        headSha: fixture.head,
+        baseSha: fixture.base,
+        verdict: "CHANGES_REQUESTED",
+        summary: "One finding.",
+        findings: [
+          {
+            severity: "P1",
+            title: "Unsafe dereference",
+            explanation: "A changed caller makes the unchanged failure site reachable.",
+            action: "Guard the value before dereferencing it.",
+            blocking: true,
+            axes: ["A1"],
+            evidence: {
+              revision: "head",
+              path: "src/lib.ts",
+              startLine: 2,
+              endLine: 2,
+              quote: "return value!.trim();",
+            },
+            attribution: {
+              trigger: "A caller passes a null value to read.",
+              before: "The previous caller trimmed its input and never passed null.",
+              after: "The changed caller accepts null and forwards it to read.",
+              causalPath: "The changed caller makes the unchanged dereference at src/lib.ts line 2 reachable.",
+              anchors: [
+                {
+                  revision: "head",
+                  path: "src/caller.ts",
+                  startLine: 3,
+                  endLine: 3,
+                  quote: "return read(input);",
+                },
+              ],
+            },
+            ...(scenario === "missing" ? {} : { hostConfirmation }),
+          },
+        ],
+        axes: Object.fromEntries(
+          ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [
+            axis,
+            { verdict: axis === "A1" ? "CHANGES_REQUESTED" : "APPROVED", coverage: "Reviewed." },
+          ]),
+        ),
+      });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: fixtureWorkspaceRoot,
+        },
+        seams: {
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => prView,
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest: prView,
+              checks: ciRollupChecks(null, []),
+              description,
+            }),
+            getPullRequestReviews: async () => [],
+            run: async (args: readonly string[]) => {
+              if (args.includes("POST")) posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          createWorktree: async () => ({
+            path: fixture.source,
+            mergeBaseSha: fixture.mergeBase,
+            cleanup: async () => {},
+          }),
+          runReviewSession: async (input) => {
+            expect(input.repositoryId).toBe(repository.id);
+            expect(input.headSha).toBe(fixture.head);
+            expect(input.baseSha).toBe(fixture.base);
+            expect(input.mergeBaseSha).toBe(fixture.mergeBase);
+            return { stdout, stderr: "" };
+          },
+        },
+      });
+      const execution = await runtime.executeReview(job);
+      if (scenario === "confirmed") {
+        expect(execution.completion).toMatchObject({ kind: "completed_publication", code: "publication_confirmed" });
+        expect(posts).toBe(1);
+      } else {
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_analysis_failed",
+          retry: "defer",
+        });
+        expect(posts).toBe(0);
+      }
+    } finally {
+      database.close();
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const decision of [
+  "introduced_or_worsened",
+  "pre_existing",
+  "attribution_unproven",
+  "snapshot_error",
+  "cancelled",
+] as const) {
+  test(`controller independently revalidates finding attribution before publication: ${decision}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const job = admitNativeJob(repositories);
+      let posts = 0;
+      const contexts: {
+        cwd: string;
+        repositoryId: string;
+        headSha: string;
+        baseSha: string;
+        mergeBaseSha: string;
+      }[] = [];
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
+        },
+        runner: async () => ({
+          exitCode: 0,
+          stdout: "expected code",
+          stdoutBytes: new TextEncoder().encode("expected code"),
+          stderr: "",
+        }),
+        seams: {
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => pullRequest,
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: ciRollupChecks(null, []),
+              description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+            }),
+            run: async (args: readonly string[]) => {
+              if (args.includes("POST")) posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
+          runReviewSession: async (input) => {
+            expect(input.repositoryId).toBe(repository.id);
+            expect(input.headSha).toBe(headSha);
+            expect(input.baseSha).toBe(baseSha);
+            expect(input.mergeBaseSha).toBe(baseSha);
+            return { stdout: analysisOutput({ findings: [attributionSeamFinding] }), stderr: "" };
+          },
+          validateAttributions: async (context, findings) => {
+            contexts.push({
+              cwd: context.cwd,
+              repositoryId: context.repositoryId,
+              headSha: context.headSha,
+              baseSha: context.baseSha,
+              mergeBaseSha: context.mergeBaseSha,
+            });
+            expect(context.signal).toBeInstanceOf(AbortSignal);
+            expect(findings).toHaveLength(1);
+            expect(findings[0]).toEqual({
+              evidence: attributionSeamFinding.evidence,
+              attribution: attributionSeamFinding.attribution,
+            });
+            if (decision === "snapshot_error")
+              throw new ChangeInventoryError("snapshot_unavailable", "fixture snapshot unavailable");
+            if (decision === "cancelled") throw new ChangeInventoryError("cancelled", "fixture cancelled");
+            const kind =
+              decision === "pre_existing"
+                ? "pre_existing"
+                : decision === "attribution_unproven"
+                  ? "attribution_unproven"
+                  : "introduced_or_worsened";
+            return findings.map(() => ({ kind, reason: "fixture decision" }));
+          },
+        },
+      });
+      const execution = await runtime.executeReview(job);
+      expect(contexts).toEqual([
+        {
+          cwd: "/reviews/pr7",
+          repositoryId: repository.id,
+          headSha,
+          baseSha,
+          mergeBaseSha: baseSha,
+        },
+      ]);
+      if (decision === "introduced_or_worsened") {
+        expect(execution.completion).toMatchObject({ kind: "completed_publication", code: "publication_confirmed" });
+        expect(posts).toBe(1);
+      } else {
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_analysis_failed",
+          retry: "defer",
+        });
+        expect(posts).toBe(0);
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const scenario of ["verified", "missing_lease"] as const) {
+  test(`host publication requires verified graph metadata even without findings: ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const job = admitNativeJob(repositories);
+      let posts = 0;
+      let attributionCalls = 0;
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
+        },
+        seams: {
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => pullRequest,
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: ciRollupChecks(null, []),
+              description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+            }),
+            run: async (args: readonly string[]) => {
+              if (args.includes("POST")) posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          createWorktree: async () =>
+            scenario === "missing_lease"
+              ? ({ path: "/reviews/pr7", cleanup: async () => {} } as unknown as {
+                  path: string;
+                  mergeBaseSha: string;
+                })
+              : { path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} },
+          runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+          validateAttributions: async () => {
+            attributionCalls += 1;
+            throw new Error("no-finding publication must not build an attribution snapshot");
+          },
+        },
+      });
+      const execution = await runtime.executeReview(job);
+      expect(attributionCalls).toBe(0);
+      if (scenario === "verified") {
+        expect(execution.completion).toMatchObject({ kind: "completed_publication", code: "publication_confirmed" });
+        expect(posts).toBe(1);
+      } else {
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_analysis_failed",
+          retry: "defer",
+        });
+        expect(posts).toBe(0);
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const scenario of [
+  "introduced",
+  "unproven",
+  "confirmation_evidence_failure",
+  "snapshot",
+  "cancelled",
+  "cancelled_decision",
+  "missing",
+] as const) {
+  test(`remote controller attribution validates against retained evidence: ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const environment = readyRemoteReviewEnvironment(repositories);
+      admitNativeJob(repositories, repository, new Date().toISOString(), false);
+      const job = repositories.claimNextReviewJob();
+      if (!job?.claimToken || !job.environmentIncarnation || !job.preparationDeadline)
+        throw new Error("Expected a claimed remote preparation");
+      const { claimToken, environmentIncarnation } = job;
+      const descriptorDigest = "d".repeat(64);
+      const graph = { headSha, baseSha, mergeBaseSha: scenario === "missing" ? "" : baseSha };
+      const stdout = scenario === "missing" ? analysisOutput() : analysisOutput({ findings: [attributionSeamFinding] });
+      const result: ReviewAgentResult = {
+        category: "analysis_completed",
+        analysis: stdout,
+        diagnostic: "remote execution drained",
+        sourceDigest: sha256Hex(canonicalizeJson(graph)),
+        synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(stdout, headSha, baseSha)),
+      };
+      const delivery = {
+        attemptId: claimToken,
+        environmentId: environment.id,
+        agentIncarnation: environmentIncarnation,
+        descriptorDigest,
+        resultDigest: reviewAgentResultDigest(result),
+      };
+      let rejections = 0;
+      let acknowledgements = 0;
+      let posts = 0;
+      let attributionCalls = 0;
+      const contexts: { cwd: string; repositoryId: string; mergeBaseSha: string }[] = [];
+      const compute: RemoteReviewCompute = {
+        execute: async (input) => {
+          input.onPreparationStage?.("descriptor");
+          expect(
+            repositories.computeEnvironments.transitionReservation(claimToken, "RESERVED", "DISPATCHING", {
+              agentId: "remote-agent",
+              agentIncarnation: environmentIncarnation,
+              descriptorDigest,
+            }),
+          ).toBeTrue();
+          input.onPreparationDispatched?.(60_000);
+          expect(
+            repositories.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING"),
+          ).toBeTrue();
+          input.onExecutionAdmitted?.(5_000);
+          return {
+            kind: "analysis_completed",
+            stdout,
+            result,
+            delivery,
+            postResultDeadlinePerfNow: performance.now() + 5_000,
+          };
+        },
+        acknowledge: async (accepted) => {
+          acknowledgements += 1;
+          expect(accepted).toEqual(delivery);
+        },
+        reject: async (rejected) => {
+          rejections += 1;
+          expect(rejected).toEqual(delivery);
+        },
+      };
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      const evidenceDir = join(fixtureWorkspaceRoot, ".repository-evidence", claimToken);
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        remoteReviewCompute: compute,
+        runner: async () => ({
+          exitCode: 0,
+          stdout: "expected code",
+          stdoutBytes: new TextEncoder().encode("expected code"),
+          stderr: "",
+        }),
+        environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
+        seams: {
+          gateway: nativeGateway({
+            verifyUser: async () => ({ id: "101", login: "reviewer" }),
+            getPullRequest: async () => pullRequest,
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              description,
+              checks: ciRollupChecks(null, []),
+            }),
+            getPullRequestReviews: async () => [],
+            run: async (args: readonly string[]) => {
+              if (args.includes("POST")) posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          prepareRemoteEvidence: async () => ({
+            attemptId: claimToken,
+            generationId: "test-generation",
+            gitDir: evidenceDir,
+            graph,
+          }),
+          createWorktree: async () => {
+            throw new Error("remote assignment must not create a local checkout");
+          },
+          runReviewSession: async () => {
+            throw new Error("remote assignment must not start local GJC");
+          },
+          validateAttributions: async (context, findings) => {
+            attributionCalls += 1;
+            contexts.push({ cwd: context.cwd, repositoryId: context.repositoryId, mergeBaseSha: context.mergeBaseSha });
+            if (scenario === "snapshot")
+              throw new ChangeInventoryError("snapshot_unavailable", "fixture snapshot unavailable");
+            if (scenario === "cancelled") throw new ChangeInventoryError("cancelled", "fixture cancelled");
+            if (scenario === "cancelled_decision")
+              return findings.map(() => ({ kind: "attribution_unproven" as const, reason: "cancelled" }));
+            if (scenario === "confirmation_evidence_failure")
+              return findings.map(() => ({
+                kind: "attribution_unproven" as const,
+                reason: "independent_confirmation_evidence_unverified",
+              }));
+            if (scenario === "unproven")
+              return findings.map(() => ({ kind: "attribution_unproven" as const, reason: "evidence_quote_mismatch" }));
+            return findings.map(() => ({ kind: "introduced_or_worsened" as const, reason: "fixture decision" }));
+          },
+        },
+      });
+      const execution = await runtime.executeReview(job);
+      expect(contexts).toEqual(
+        scenario === "missing" ? [] : [{ cwd: evidenceDir, repositoryId: repository.id, mergeBaseSha: baseSha }],
+      );
+      expect(attributionCalls).toBe(scenario === "missing" ? 0 : 1);
+      if (scenario === "introduced") {
+        expect(execution.completion).toMatchObject({ kind: "completed_publication", code: "publication_confirmed" });
+        expect(acknowledgements).toBe(1);
+        expect(rejections).toBe(0);
+        expect(posts).toBe(1);
+      } else {
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_analysis_failed",
+          retry: "defer",
+        });
+        expect(acknowledgements).toBe(0);
+        expect(rejections).toBe(scenario === "unproven" || scenario === "confirmation_evidence_failure" ? 1 : 0);
+        expect(posts).toBe(0);
+        expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const kind of ["introduced", "pre_existing"] as const) {
+  test(`controller classifies surviving findings against the verified local Git source: ${kind}`, async () => {
+    const fixture = await attributionSourceFixture(kind);
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const prView = { ...pullRequest, headRefOid: fixture.head, baseRefOid: fixture.base };
+      const description = createDescriptionObservationV1({ title: prView.title, body: prView.body });
+      enqueueNativeJobAtCommit(repositories, {
+        headSha: fixture.head,
+        baseSha: fixture.base,
+        description,
+      });
+      const job = repositories.claimNextReviewJob();
+      if (!job) throw new Error("expected a claimed review");
+      let posts = 0;
+      const stdout = analysisOutput({
+        headSha: fixture.head,
+        baseSha: fixture.base,
+        verdict: "CHANGES_REQUESTED",
+        summary: "One finding.",
+        findings: [
+          {
+            severity: "P1",
+            title: "Unsafe dereference",
+            explanation: "The cited behavior is reachable from the changed code.",
+            action: "Guard the value before dereferencing it.",
+            blocking: true,
+            axes: ["A1"],
+            evidence: {
+              revision: "head",
+              path: fixture.evidencePath,
+              startLine: fixture.evidenceLine,
+              endLine: fixture.evidenceLine,
+              quote: fixture.evidenceQuote,
+            },
+            attribution: {
+              trigger: "A caller reaches the dereference with a null value.",
+              before: "The previous implementation returned a safe value.",
+              after: "The changed implementation dereferences the caller value without a guard.",
+              causalPath: "The change to the feature reaches the cited failure site.",
+              anchors: [
+                {
+                  revision: fixture.anchorRevision,
+                  path: fixture.anchorPath,
+                  startLine: fixture.anchorLine,
+                  endLine: fixture.anchorLine,
+                  quote: fixture.anchorQuote,
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: fixtureWorkspaceRoot,
+        },
+        seams: {
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => prView,
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest: prView,
+              checks: ciRollupChecks(null, []),
+              description,
+            }),
+            getPullRequestReviews: async () => [],
+            run: async (args: readonly string[]) => {
+              if (args.includes("POST")) posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          createWorktree: async () => ({
+            path: fixture.source,
+            mergeBaseSha: fixture.mergeBase,
+            cleanup: async () => {},
+          }),
+          runReviewSession: async (input) => {
+            expect(input.repositoryId).toBe(repository.id);
+            expect(input.headSha).toBe(fixture.head);
+            expect(input.baseSha).toBe(fixture.base);
+            expect(input.mergeBaseSha).toBe(fixture.mergeBase);
+            return { stdout, stderr: "" };
+          },
+        },
+      });
+      const execution = await runtime.executeReview(job);
+      if (kind === "introduced") {
+        expect(execution.completion).toMatchObject({ kind: "completed_publication", code: "publication_confirmed" });
+        expect(posts).toBe(1);
+      } else {
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_analysis_failed",
+          retry: "defer",
+        });
+        expect((execution.detail as unknown as { error?: string }).error).toContain('"attribution":"pre_existing"');
+        expect(posts).toBe(0);
+      }
+    } finally {
+      database.close();
+      await rm(fixture.root, { recursive: true, force: true });
     }
   });
 }
@@ -11476,7 +12359,7 @@ test("review worker rejects durable host drift before reading pull requests or c
         gateway,
         createWorktree: async () => {
           worktrees += 1;
-          return { path: "/reviews/pr7", cleanup: async () => {} };
+          return { path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} };
         },
         runReviewSession: async () => {
           launches += 1;
@@ -11540,7 +12423,7 @@ test("review worker rejects a reloaded provider-host change before GitHub reads"
         gateway,
         createWorktree: async () => {
           worktrees += 1;
-          return { path: "/reviews/pr7", cleanup: async () => {} };
+          return { path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} };
         },
         runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
       },
@@ -14120,7 +15003,7 @@ for (const running of [false, true]) {
             gateway,
             createWorktree: async () => {
               worktrees += 1;
-              return { path: "/reviews/pr7", cleanup: async () => {} };
+              return { path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} };
             },
             runReviewSession: async () => {
               launches += 1;
@@ -14233,7 +15116,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         },
         seams: {
           gateway,
-          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
           runReviewSession: async (input) => {
             expect(input.preset).toBe(preset);
             launched += 1;
@@ -14421,7 +15304,7 @@ test("an abort inside the final PR read terminates its supervised child and star
       seams: {
         reviewSessionTimeoutMs: 60_000,
         remoteObservationIntervalMs: 60_000,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async () => {
           sessionStarted = true;
           return { stdout: analysisOutput(), stderr: "" };
@@ -14529,7 +15412,7 @@ test("a 403 through the review-path gateway blocks the worker startup gate", asy
       },
       seams: {
         remoteObservationIntervalMs: 60_000,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        createWorktree: async () => ({ path: "/reviews/pr7", mergeBaseSha: baseSha, cleanup: async () => {} }),
         runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
       },
     });
@@ -16952,7 +17835,11 @@ async function headFirstReviewHarness(
     },
     seams: {
       gateway,
-      createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-head-first", cleanup: async () => {} }),
+      createWorktree: async () => ({
+        path: "/reviews/acme-widget-pr7-head-first",
+        mergeBaseSha: baseSha,
+        cleanup: async () => {},
+      }),
       runReviewSession: async () => {
         launches += 1;
         await onSession({ control });
@@ -18314,7 +19201,11 @@ async function unresolvedPostHarness(repositories: Repositories, requestedAt: st
     },
     seams: {
       gateway,
-      createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-unresolved", cleanup: async () => {} }),
+      createWorktree: async () => ({
+        path: "/reviews/acme-widget-pr7-unresolved",
+        mergeBaseSha: baseSha,
+        cleanup: async () => {},
+      }),
       runReviewSession: async () => {
         counts.launches += 1;
         return { stdout: analysisOutput({ summary: `Analysis ${counts.launches}.` }), stderr: "" };

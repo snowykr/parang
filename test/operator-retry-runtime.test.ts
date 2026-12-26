@@ -85,7 +85,7 @@ const repository = {
 
 function analysisOutput(headSha: string, baseSha = BASE): string {
   return JSON.stringify({
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha,
     baseSha,
     verdict: "APPROVED",
@@ -94,7 +94,7 @@ function analysisOutput(headSha: string, baseSha = BASE): string {
     verification: ["Inspected immutable source."],
     limitations: [],
     axes: Object.fromEntries(
-      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
+      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
     ),
   });
 }
@@ -570,8 +570,14 @@ async function makeWorld(
                 graph,
               }),
             }),
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-retry", cleanup: async () => {} }),
+        createWorktree: async () => ({
+          path: "/reviews/acme-widget-pr7-retry",
+          mergeBaseSha: BASE,
+          cleanup: async () => {},
+        }),
         runReviewSession: async (input) => {
+          expect(input.repositoryId).toBe(repository.id);
+          expect(input.mergeBaseSha).toBe(BASE);
           counts.launches += 1;
           sessionSignals.push(input.signal);
           const hook = session.hook;
