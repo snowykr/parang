@@ -3780,8 +3780,83 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => {
       const worktrees = this.recoverLocalDrainedWorktreeRequeues(previousClaims);
       const publications = this.settleRecoveredLocalPublicationRequeues(previousClaims);
-      return worktrees + publications + this.recoverLocalPrePublicationRequeues(previousClaims);
+      return (
+        worktrees +
+        publications +
+        this.recoverLocalPrePublicationRequeues(previousClaims) +
+        this.reconcileLocalTerminalReservationsInTransaction(previousClaims)
+      );
     });
+  }
+
+  /** Reconcile exact terminal local attempts from physical drain evidence only.
+   * Incomplete evidence exposes UNRESOLVED occupancy instead of releasing. */
+  reconcileLocalTerminalReservations(previousClaims?: ReadonlySet<string>): number {
+    if (previousClaims?.size === 0) return 0;
+    return this.database.transaction(() => this.reconcileLocalTerminalReservationsInTransaction(previousClaims));
+  }
+
+  reconcileLocalTerminalReservation(jobId: string, claimToken: string): boolean {
+    return this.database.transaction(() => this.reconcileLocalTerminalReservationExact(jobId, claimToken));
+  }
+
+  private reconcileLocalTerminalReservationsInTransaction(previousClaims?: ReadonlySet<string>): number {
+    const candidates = this.database.sqlite
+      .query<{ claim_token: string; job_id: string }, []>(`SELECT r.claim_token,r.job_id
+        FROM compute_environment_reservations r
+        JOIN review_runs run ON run.id=r.claim_token AND run.job_id=r.job_id
+        JOIN review_jobs j ON j.id=r.job_id
+        WHERE r.environment_id='local' AND r.state<>'RELEASED'
+          AND run.state IN ('COMPLETED','FAILED','CANCELLED')
+          AND NOT (j.state='RUNNING' AND j.claim_token=r.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM environment_requeue_items i WHERE i.claim_token=r.claim_token)`)
+      .all();
+    let reconciled = 0;
+    for (const candidate of candidates) {
+      if (previousClaims && !previousClaims.has(candidate.claim_token)) continue;
+      if (this.reconcileLocalTerminalReservationExact(candidate.job_id, candidate.claim_token)) reconciled += 1;
+    }
+    return reconciled;
+  }
+
+  private reconcileLocalTerminalReservationExact(jobId: string, claimToken: string): boolean {
+    const target = this.database.sqlite
+      .query<{ state: string }, [string, string]>(`SELECT r.state
+        FROM compute_environment_reservations r
+        JOIN review_runs run ON run.id=r.claim_token AND run.job_id=r.job_id
+        JOIN review_jobs j ON j.id=r.job_id
+        WHERE r.claim_token=? AND r.job_id=? AND r.environment_id='local' AND r.state<>'RELEASED'
+          AND run.state IN ('COMPLETED','FAILED','CANCELLED')
+          AND NOT (j.state='RUNNING' AND j.claim_token=r.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM environment_requeue_items i WHERE i.claim_token=r.claim_token)`)
+      .get(claimToken, jobId);
+    if (!target) return false;
+    if (this.isLocalCommandCustodyDrained(jobId, claimToken) && this.isLocalWorktreeDrainProven(jobId, claimToken))
+      return this.computeEnvironments.releaseReservation(claimToken, "drained");
+    if (target.state === "UNRESOLVED") return false;
+    return (
+      this.database.sqlite
+        .query(`UPDATE compute_environment_reservations SET state='UNRESOLVED',updated_at=?
+          WHERE claim_token=? AND job_id=? AND environment_id='local' AND state<>'RELEASED' AND state<>'UNRESOLVED'`)
+        .run(now(), claimToken, jobId).changes === 1
+    );
+  }
+
+  private isLocalWorktreeDrainProven(jobId: string, claimToken: string): boolean {
+    return (
+      this.database.sqlite
+        .query(`SELECT 1 FROM controller_worktree_custody_v1 c
+          WHERE (c.claim_token=?1 OR (c.job_id=?2 AND c.claim_token IS NULL))
+            AND (c.execution_protocol<>1
+              OR NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e
+                WHERE e.workspace_root=c.workspace_root AND e.checkout_name=c.checkout_name
+                  AND e.claim_token=c.claim_token AND e.state='DRAINED')
+              OR EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e
+                WHERE e.workspace_root=c.workspace_root AND e.checkout_name=c.checkout_name
+                  AND (e.claim_token<>c.claim_token OR e.state NOT IN ('DRAINED','NOT_STARTED'))))
+          LIMIT 1`)
+        .get(claimToken, jobId) === null
+    );
   }
 
   /** Reacquired worker authority closes admission only after both physical ledgers drain. */

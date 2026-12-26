@@ -31,6 +31,13 @@ import { type ReviewSourceFailure, ReviewSourceFetchError } from "./review-sourc
 
 /** Total resident hold from the original soft deadline while the controller decides once. */
 const PROGRESS_DECISION_WINDOW_MS = 15_000;
+/**
+ * A healthy controller reconciles at least every 10 s. A socket whose SSH pipe
+ * lost its controller without EOF receives no frames; reap only that attachment
+ * after this bounded idle interval. Attachment lifetime is independent of
+ * execution authorization, so closing an idle socket never cancels or drains work.
+ */
+const ATTACHMENT_IDLE_TIMEOUT_MS = 5 * 60_000;
 
 export async function ensurePrivateAgentRoot(
   path: string,
@@ -163,6 +170,7 @@ export class ResidentReviewAgent {
   private server: Server | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private readonly sockets = new Set<Socket>();
+  private readonly attachmentActivity = new Map<Socket, number>();
   private readonly running = new Map<string, Running>();
   private readonly lanes = new Map<string, Promise<void>>();
   private readonly stoppedPendingLanes = new Set<string>();
@@ -275,6 +283,7 @@ export class ResidentReviewAgent {
   }
   private attach(socket: Socket): void {
     this.sockets.add(socket);
+    this.attachmentActivity.set(socket, this.now());
     const {
       environmentId,
       agentId,
@@ -306,7 +315,9 @@ export class ResidentReviewAgent {
     let pending = 0;
     socket.on("data", (bytes) => {
       try {
-        for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+        const messages = decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes);
+        if (messages.length > 0) this.attachmentActivity.set(socket, this.now());
+        for (const message of messages) {
           switch (message.type) {
             case "direct_prepare":
             case "direct_start": {
@@ -355,6 +366,7 @@ export class ResidentReviewAgent {
     socket.on("error", () => {});
     socket.on("close", () => {
       this.sockets.delete(socket);
+      this.attachmentActivity.delete(socket);
     });
   }
   private fenceQueuedPreparation(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null {
@@ -1292,6 +1304,7 @@ export class ResidentReviewAgent {
     }
   }
   tick(): void {
+    this.reapIdleAttachments();
     this.publishCustody(undefined, true);
     for (const [attemptId, run] of this.running) {
       const attempt = this.journal.get(attemptId)!;
@@ -1327,6 +1340,13 @@ export class ResidentReviewAgent {
         }
         this.broadcast(heartbeat);
       }
+    }
+  }
+  private reapIdleAttachments(): void {
+    const now = this.now();
+    for (const socket of this.sockets) {
+      const lastActivity = this.attachmentActivity.get(socket);
+      if (lastActivity !== undefined && now - lastActivity >= ATTACHMENT_IDLE_TIMEOUT_MS) socket.destroy();
     }
   }
   private closeRecoveredPreparation(attempt: ReviewAgentAttempt): boolean {

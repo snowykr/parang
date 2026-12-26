@@ -16073,3 +16073,161 @@ test("#438: manual operator retry of a rotated assignment job reuses the job id 
     database.close();
   }
 });
+
+for (const mode of ["delayed-drain", "one-open-command"] as const)
+  test(`#458 a published COMPLETED local attempt does not leave a RUNNING reservation after ${mode} and restart`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "parang-published-local-"));
+    const databasePath = join(directory, "state.sqlite");
+    const database = new ParangDatabase(databasePath);
+    let restartedDb: ParangDatabase | undefined;
+    try {
+      const repositories = new Repositories(database);
+      setLocalLaneLimit(repositories, 2);
+      repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+      const headSha = "a".repeat(40);
+      const baseSha = "b".repeat(40);
+      const description = createDescriptionObservationV1({
+        title: "Published local review",
+        body: "Completed publication",
+      });
+      const jobIdentity = {
+        baseSha,
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      };
+      const snapshot = {
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: jobIdentity.observedDescriptionDigest,
+        projectionDigest: jobIdentity.projectionDigest,
+        projection: description.projection,
+      };
+      repositories.insertOrGetReviewDescriptionSnapshot(snapshot);
+      if (!repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, jobIdentity))
+        throw new Error("expected published local job");
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken || !claimed.evidenceEpoch) throw new Error("expected local publication claim");
+      const token = claimed.claimToken;
+      expect(repositories.reserveLocalExecution(claimed.id, token, "e".repeat(64))).toBeTrue();
+      expect(repositories.openLocalResultHandoff(claimed.id, token)).toBeTrue();
+      const commands = Array.from({ length: 33 }, () => repositories.beginLocalCommandCustody(claimed.id, token));
+      for (const command of mode === "one-open-command" ? commands.slice(0, 32) : commands)
+        database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
+      expect(repositories.recordLocalResult(claimed.id, token)).toBeTrue();
+      expect(repositories.closeLocalCommandCustody(claimed.id, token)).toBeTrue();
+      const publication: PublicationIntentV2Identity = {
+        baseSha,
+        reviewConfigId: jobIdentity.reviewConfigId,
+        policyDigest: jobIdentity.policyDigest,
+        observedDescriptionDigest: jobIdentity.observedDescriptionDigest,
+        projectionDigest: jobIdentity.projectionDigest,
+        channel: "review",
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        verdict: "APPROVED",
+        evidenceEpoch: claimed.evidenceEpoch,
+        ...(claimed.requestEpoch === undefined ? {} : { requestEpoch: claimed.requestEpoch }),
+        ...(claimed.ciFingerprint === undefined ? {} : { ciFingerprint: claimed.ciFingerprint }),
+        descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
+      };
+      const body = `Published local review\n${publicationMarkerV2(publication)}`;
+      const action = repositories.materializePublicationIntentV2({
+        ...publication,
+        ...publisherIdentity,
+        body,
+        nativeAuthority: {
+          jobId: claimed.id,
+          jobClaimToken: token,
+          sourceSnapshotDigest: "2".repeat(64),
+          acceptedSynthesisDigest: "3".repeat(64),
+          bodyDigest: publicationBodyDigestV2(body),
+        },
+      });
+      const publicationClaim = repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
+        jobId: claimed.id,
+        jobEpoch: claimed.evidenceEpoch,
+        jobClaimToken: token,
+      });
+      expect(publicationClaim).not.toBeNull();
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          ...publisherIdentity,
+          actionKey: publicationActionKeyV2(publication),
+          bodyDigest: publicationBodyDigestV2(body),
+          claimToken: publicationClaim!.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      expect(
+        repositories.confirmPublicationPostV2({
+          ...action,
+          publicationTarget: "formal_review",
+          review: {
+            reviewId: 9001,
+            reviewHeadSha: headSha,
+            reviewState: "APPROVED",
+            submittedAt: new Date().toISOString(),
+          },
+        }),
+      ).toBeTrue();
+      expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(claimed.id)).toEqual(
+        {
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+        },
+      );
+      expect(
+        database.sqlite.query("SELECT state,outcome_kind,outcome_code FROM review_runs WHERE id=?").get(token),
+      ).toEqual({
+        state: "COMPLETED",
+        outcome_kind: "completed_publication",
+        outcome_code: "publication_confirmed",
+      });
+      repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, jobIdentity);
+      const live = repositories.claimNextReviewJob();
+      if (!live?.claimToken) throw new Error("expected live local claim");
+      expect(repositories.reserveLocalExecution(live.id, live.claimToken, "f".repeat(64))).toBeTrue();
+      expect(repositories.openLocalResultHandoff(live.id, live.claimToken)).toBeTrue();
+      repositories.beginLocalCommandCustody(live.id, live.claimToken);
+      restartedDb = new ParangDatabase(databasePath);
+      const restarted = new Repositories(restartedDb);
+      const previousClaims = restarted.capturePreviousLocalClaims();
+      expect(previousClaims.has(token)).toBeTrue();
+      expect(previousClaims.has(live.claimToken)).toBeTrue();
+      restarted.recoverLocalPublicationRequeues(previousClaims);
+      const states = new Map(
+        restartedDb.sqlite
+          .query<{ claim_token: string; state: string }, []>(
+            "SELECT claim_token,state FROM compute_environment_reservations",
+          )
+          .all()
+          .map((row) => [row.claim_token, row.state] as const),
+      );
+      expect(states.get(token)).toBe(mode === "delayed-drain" ? "RELEASED" : "UNRESOLVED");
+      expect(states.get(live.claimToken)).toBe("RUNNING");
+      expect(restarted.computeEnvironments.get("local")).toMatchObject(
+        mode === "delayed-drain"
+          ? { running: 1, reserved: 0, unresolved: 0, availableLanes: 1 }
+          : { running: 1, reserved: 0, unresolved: 1, availableLanes: 0 },
+      );
+      expect(restartedDb.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(claimed.id)).toEqual({
+        state: "COMPLETED",
+      });
+      expect(restartedDb.sqlite.query("SELECT state FROM action_reservations WHERE id=?").get(action.actionId)).toEqual(
+        { state: "CONFIRMED" },
+      );
+      expect(
+        restartedDb.sqlite.query("SELECT state FROM review_publication_intents WHERE id=?").get(action.intentId),
+      ).toEqual({ state: "CONFIRMED" });
+    } finally {
+      restartedDb?.close();
+      database.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });

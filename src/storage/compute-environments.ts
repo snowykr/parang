@@ -1219,7 +1219,17 @@ export class ComputeEnvironmentStore {
       return true;
     });
   }
-  listReservations(environmentId?: string): readonly ComputeReservation[] {
+  listReservations(environmentId?: string, claimToken?: string): readonly ComputeReservation[] {
+    const predicates: string[] = [];
+    const parameters: string[] = [];
+    if (environmentId !== undefined) {
+      predicates.push("environment_id=?");
+      parameters.push(environmentId);
+    }
+    if (claimToken !== undefined) {
+      predicates.push("claim_token=?");
+      parameters.push(claimToken);
+    }
     return this.database.sqlite
       .query<
         {
@@ -1240,11 +1250,11 @@ export class ComputeEnvironmentStore {
           reserved_at: string;
           updated_at: string;
         },
-        [string | null, string | null]
+        string[]
       >(
-        "SELECT * FROM compute_environment_reservations WHERE (? IS NULL OR environment_id=?) ORDER BY reserved_at,claim_token",
+        `SELECT * FROM compute_environment_reservations${predicates.length === 0 ? "" : ` WHERE ${predicates.join(" AND ")}`} ORDER BY reserved_at,claim_token`,
       )
-      .all(environmentId ?? null, environmentId ?? null)
+      .all(...parameters)
       .map((row) => ({
         claimToken: row.claim_token,
         jobId: row.job_id,

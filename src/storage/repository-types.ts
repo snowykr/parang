@@ -600,6 +600,26 @@ export interface PublicationIntentV2Identity {
 
 export type PublicationTarget = "formal_review" | "pr_comment";
 
+export type PublicationFenceRejectionCode = "head_changed" | "claim_revoked" | "required_ci" | "duplicate" | "rejected";
+
+export interface PublicationFenceRejection {
+  readonly code: PublicationFenceRejectionCode;
+  readonly reason: string;
+}
+
+export interface PublicationFenceInputV2 {
+  readonly intentId: string;
+  readonly actionId: string;
+  readonly identityDigest: string;
+  readonly actionKey: string;
+  readonly bodyDigest: string;
+  readonly claimToken: string;
+  readonly target: PublicationTarget;
+  readonly publisherUserId: string;
+  readonly publisherHost: string;
+  readonly ciSnapshotCursor?: string | null;
+}
+
 export class PublicationIdentityConflictError extends Error {
   constructor() {
     super("publication identity conflicts with durable payload provenance");
@@ -648,18 +668,10 @@ export interface PublicationStoreV2 {
     owner?: { readonly jobId: string; readonly jobEpoch: string; readonly jobClaimToken: string },
   ): { readonly claimToken: string } | null;
   publicationActionIsActiveV2(intentId: string, actionId: string): boolean;
+  captureCiObservationCursor(repositoryId: string, pullRequestNumber: number): string | null;
   withPublicationFenceLock<T>(operation: () => T): T;
-  fencePublicationV2(input: {
-    readonly intentId: string;
-    readonly actionId: string;
-    readonly identityDigest: string;
-    readonly actionKey: string;
-    readonly bodyDigest: string;
-    readonly claimToken: string;
-    readonly target: PublicationTarget;
-    readonly publisherUserId: string;
-    readonly publisherHost: string;
-  }): boolean;
+  fencePublicationV2(input: PublicationFenceInputV2): boolean;
+  publicationFenceRejectionReasonV2(input: PublicationFenceInputV2): PublicationFenceRejection;
   deferPublicationReservationV2(
     intentId: string,
     actionId: string,

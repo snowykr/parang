@@ -10,6 +10,7 @@ import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.j
 import type { HeadPullRequestRef, Verdict } from "../github-user/types.js";
 import {
   type PublicationDescriptionIdentityInput,
+  type PublicationFenceRejection,
   PublicationIdentityConflictError,
   type PublicationIntentV2Identity,
   type PublicationStoreV2,
@@ -55,7 +56,15 @@ export type PublicationOutcome =
       readonly detail?: JsonValue;
     };
 
-class PublicationMutationDisabledError extends Error {}
+type StaleCode = Extract<PublicationOutcome, { readonly kind: "stale" }>["code"];
+
+class PublicationMutationDisabledError extends PublicationFailure {
+  constructor() {
+    super("preflight", "Publication stopped because the review was aborted", {
+      rejection: { code: "rejected", reason: "Publication stopped because the review was aborted" },
+    });
+  }
+}
 
 interface PublicationDependenciesBase {
   readonly repositories: PublicationStoreV2;
@@ -148,29 +157,62 @@ function transientFailure(error: unknown): boolean {
   );
 }
 
-async function staleCode(
-  dependencies: PublicationDependencies,
-  fallback: Extract<PublicationOutcome, { readonly kind: "stale" }>["code"],
-): Promise<Extract<PublicationOutcome, { readonly kind: "stale" }>["code"]> {
+async function staleCode(dependencies: PublicationDependencies, fallback: StaleCode): Promise<StaleCode> {
   try {
     return (await dependencies.currentDisposition?.()) ?? fallback;
   } catch {
     return fallback;
   }
 }
-function preflightStaleCode(
+
+const PREFLIGHT_REASON_STALE_CODES = new Map<string, StaleCode>([
+  ["head changed", "head_changed"],
+  ["base changed", "base_changed"],
+  ["request no longer active", "request_not_active"],
+  ["pull request closed", "pull_request_closed"],
+  ["pull request is a draft", "pull_request_draft"],
+  ["configuration changed", "review_config_changed"],
+  ["policy changed", "controller_policy_changed"],
+]);
+
+const FENCE_REJECTION_REASONS: Readonly<Record<PublicationFenceRejection["code"], string>> = {
+  head_changed: "head changed",
+  claim_revoked: "publication claim is no longer live",
+  required_ci: "required CI evidence is no longer current",
+  duplicate: "duplicate same-head publication is already fenced",
+  rejected: "Publication POST fence rejected",
+};
+
+function fenceRejectionFailure(rejection: PublicationFenceRejection): PublicationFailure {
+  const reason = FENCE_REJECTION_REASONS[rejection.code];
+  return new PublicationFailure("preflight", reason, { rejection: { code: rejection.code, reason } });
+}
+
+function rejectionStaleCode(rejection: PublicationFenceRejection): StaleCode | undefined {
+  switch (rejection.code) {
+    case "head_changed":
+      return "head_changed";
+    case "claim_revoked":
+      return "request_not_active";
+    default:
+      return undefined;
+  }
+}
+
+async function preflightStaleCode(
+  dependencies: PublicationDependencies,
   error: unknown,
-): Extract<PublicationOutcome, { readonly kind: "stale" }>["code"] | undefined {
+): Promise<StaleCode | undefined> {
   if (!(error instanceof PublicationFailure) || error.phase !== "preflight" || transientFailure(error))
     return undefined;
-  const message = error.message;
-  if (/base(?:\s|$)/i.test(message)) return "base_changed";
-  if (/request|no longer active|claim is no longer live/i.test(message)) return "request_not_active";
-  if (/configuration changed/i.test(message)) return "review_config_changed";
-  if (/policy changed/i.test(message)) return "controller_policy_changed";
-  return /pull request changed|changed before|mutation target|\bclosed\b|\bdraft\b|\bhead(?:\s|$)/i.test(message)
-    ? "head_changed"
-    : undefined;
+  if (error.rejection !== undefined) return rejectionStaleCode(error.rejection);
+  try {
+    const disposition = await dependencies.currentDisposition?.();
+    if (disposition !== undefined) return disposition;
+  } catch {
+    // A failed disposition read falls back to the fixed classification map.
+  }
+  return PREFLIGHT_REASON_STALE_CODES.get(error.message);
 }
 
 /**
@@ -361,29 +403,31 @@ export async function publishReview(
   const actionKey = publicationActionKeyV2(identity);
   const effectiveBody = action.body ?? dependencies.body;
   const bodyDigest = publicationBodyDigestV2(effectiveBody);
+  const ciSnapshotCursor =
+    dependencies.channel === "review"
+      ? store.captureCiObservationCursor(dependencies.repositoryId, dependencies.pr.number)
+      : undefined;
   let fencedTarget: PublicationTarget | undefined;
   const beforePost = (target: PublicationTarget): void => {
-    if (dependencies.mutationAllowed?.() === false)
-      throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
+    if (dependencies.mutationAllowed?.() === false) throw new PublicationMutationDisabledError();
+    const fenceInput = {
+      intentId: action.intentId,
+      actionId: action.actionId,
+      identityDigest: action.identityDigest,
+      actionKey,
+      bodyDigest,
+      claimToken: reservation.claimToken,
+      publisherUserId,
+      publisherHost,
+      target,
+      ...(ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor }),
+    };
     const fenced = store.withPublicationFenceLock(() => {
-      if (dependencies.mutationAllowed?.() === false)
-        throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
-      if (
-        !store.fencePublicationV2({
-          intentId: action.intentId,
-          actionId: action.actionId,
-          identityDigest: action.identityDigest,
-          actionKey,
-          bodyDigest,
-          claimToken: reservation.claimToken,
-          publisherUserId,
-          publisherHost,
-          target,
-        })
-      )
-        throw new Error("Publication POST fence rejected");
-      if (dependencies.mutationAllowed?.() === false)
-        throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
+      if (dependencies.mutationAllowed?.() === false) throw new PublicationMutationDisabledError();
+      if (!store.fencePublicationV2(fenceInput)) {
+        throw fenceRejectionFailure(store.publicationFenceRejectionReasonV2(fenceInput));
+      }
+      if (dependencies.mutationAllowed?.() === false) throw new PublicationMutationDisabledError();
       return target;
     });
     // Only a successful outer COMMIT confirms the durable POST fence. A failed
@@ -428,10 +472,7 @@ export async function publishReview(
       store.markPublicationPostAmbiguousV2(action.intentId, action.actionId, fencedTarget, detail);
       return { kind: "ambiguous", error, code: "publication_ambiguous", detail };
     }
-    if (
-      error instanceof PublicationMutationDisabledError ||
-      (error instanceof PublicationFailure && error.cause instanceof PublicationMutationDisabledError)
-    ) {
+    if (error instanceof PublicationMutationDisabledError) {
       store.deferPublicationReservationV2(
         action.intentId,
         action.actionId,
@@ -454,7 +495,7 @@ export async function publishReview(
         detail: { phase: "publication", code: "request_not_active" },
       };
     }
-    const stale = preflightStaleCode(error);
+    const stale = await preflightStaleCode(dependencies, error);
     if (stale !== undefined) {
       store.releasePublicationReservationV2(action.intentId, action.actionId, reservation.claimToken);
       return { kind: "stale", code: stale, detail: { phase: "publication", code: stale, error: boundedError(error) } };

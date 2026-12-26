@@ -1,5 +1,5 @@
 import { redactCredentialMaterial } from "../review/renderer.js";
-import type { PublicationReviewResult } from "../storage/repository-types.js";
+import type { PublicationFenceRejection, PublicationReviewResult } from "../storage/repository-types.js";
 import type { GhGateway } from "./gh-gateway.js";
 import { parseGitHubUserJson } from "./gh-gateway-json.js";
 import { assertHeadSha, assertPullRequestRef, type HeadPullRequestRef, repositorySlug, type Verdict } from "./types.js";
@@ -41,12 +41,18 @@ export type PublicationMarker = `<!-- parang:${string} -->`;
 export class PublicationFailure extends Error {
   readonly phase: "preflight" | "post";
   readonly cause: unknown;
+  readonly rejection: PublicationFenceRejection | undefined;
 
-  constructor(phase: "preflight" | "post", message: string, options?: { readonly cause?: unknown }) {
-    super(message, options);
+  constructor(
+    phase: "preflight" | "post",
+    message: string,
+    options?: { readonly cause?: unknown; readonly rejection?: PublicationFenceRejection },
+  ) {
+    super(message, options === undefined ? undefined : { cause: options.cause });
     this.name = "PublicationFailure";
     this.phase = phase;
     this.cause = options?.cause;
+    this.rejection = options?.rejection;
   }
 }
 
@@ -469,7 +475,10 @@ export async function publishVerdict(
   try {
     beforePost(target);
   } catch (error) {
-    throw new PublicationFailure("preflight", "POST fence rejected publication", { cause: error });
+    if (error instanceof PublicationFailure && error.rejection !== undefined) throw error;
+    throw new PublicationFailure("preflight", "POST fence rejected publication", {
+      rejection: { code: "rejected", reason: "POST fence rejected publication" },
+    });
   }
   try {
     const result = await postNativeReview(

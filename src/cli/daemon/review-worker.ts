@@ -231,7 +231,20 @@ export function startReviewWorkerLifecycle(
                           repositories.computeEnvironments.releaseLocalReservationUnlessChecking(job.claimToken);
                       }
                     },
-                    runtime.afterReviewSettlement,
+                    (settledJob) => {
+                      if (
+                        settledJob.environmentId === "local" &&
+                        settledJob.claimToken &&
+                        !settledJob.publicationOnly
+                      ) {
+                        try {
+                          repositories.reconcileLocalTerminalReservation(settledJob.id, settledJob.claimToken);
+                        } catch (error) {
+                          diagnose("review-worker", error);
+                        }
+                      }
+                      runtime.afterReviewSettlement?.(settledJob);
+                    },
                     runtime.beforeReviewDefer,
                   );
                   reportClaim(worked);
@@ -301,9 +314,14 @@ export function startReviewWorkerLifecycle(
   }, runtime.reviewPollIntervalMs ?? 1_000);
   const leaseReconciliationTimer = setInterval(() => {
     reconcileLeases("poll");
-    if (stopped || !ready || !runtime.recoverPreviousLocalRequeues) return;
+    if (stopped || !ready) return;
     try {
-      runtime.recoverPreviousLocalRequeues();
+      runtime.recoverPreviousLocalRequeues?.();
+    } catch (error) {
+      diagnose("reconciliation", error);
+    }
+    try {
+      repositories.reconcileLocalTerminalReservations();
     } catch (error) {
       diagnose("reconciliation", error);
     }
