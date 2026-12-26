@@ -57,6 +57,20 @@ const projectedRequestEpochAtFenceSql = `(SELECT COALESCE(requests.request_epoch
           AND intents.channel = 'review'
           AND lower(requests.head_sha) = lower(intents.head_sha))`;
 
+// A cleared projection still identifies the admitted head, but can override
+// historical CI only with this PR's preflight cursor. Both fence paths first
+// reject any newer incompatible head via newerMismatchedCiSnapshotAfterCursorV1.
+const ciOffCurrentProjectionSql = `EXISTS (
+  SELECT 1 FROM review_requests AS current_request
+  WHERE current_request.repository_id = intents.repository_id
+    AND current_request.pull_request_number = intents.pull_request_number
+    AND lower(current_request.head_sha) = lower(intents.head_sha)
+    AND (current_request.cleared_at IS NULL OR (intents.channel = 'review' AND jobs.id IS NOT NULL AND EXISTS (
+      SELECT 1 FROM ci_snapshots AS prior WHERE prior.id = ?
+        AND prior.repository_id = intents.repository_id AND prior.pull_request_number = intents.pull_request_number
+    )))
+)`;
+
 /**
  * Rewrites an action detail while carrying the code-owned fence snapshot of the
  * projected request epoch forward. Any value on the supplied detail is dropped;
@@ -1825,7 +1839,7 @@ export class Repositories extends RepositoryWork {
         this.database.sqlite
           .query<
             { id: string },
-            string[]
+            (string | null)[]
           >(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, publication_protocol = 'github_review_v1', post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL,
         detail_json = json_patch(?, json_object('projectedRequestEpochAtFence',
           CASE WHEN action_reservations.owner_job_id IS NOT NULL THEN ${projectedRequestEpochAtFenceSql} END)), updated_at = ?
@@ -1960,20 +1974,11 @@ export class Repositories extends RepositoryWork {
                       )
                       OR (
                         -- CI Off needs neither the claimed snapshot identity nor
-                        -- any CI row. An open exact-head request is the current
-                        -- authenticated head, so a historical compatible snapshot
-                        -- from an older head cannot veto its admitted review.
-                        -- Without an open projection, a compatible snapshot from
-                        -- a different head still fences a stale claim.
+                        -- any CI row. Without exact-head projection evidence,
+                        -- a different compatible CI head still fences the claim.
                         repositories.require_passed_ci = 0
                         AND (
-                          EXISTS (
-                            SELECT 1 FROM review_requests AS current_request
-                            WHERE current_request.repository_id = intents.repository_id
-                              AND current_request.pull_request_number = intents.pull_request_number
-                              AND current_request.cleared_at IS NULL
-                              AND lower(current_request.head_sha) = lower(intents.head_sha)
-                          )
+                          ${ciOffCurrentProjectionSql}
                           OR (
                             NOT EXISTS (
                               SELECT 1 FROM review_requests AS open_request
@@ -2029,6 +2034,7 @@ export class Repositories extends RepositoryWork {
             input.publisherUserId,
             input.publisherHost,
             timestamp,
+            input.ciSnapshotCursor ?? null,
           ) !== null
       );
     });
@@ -2073,9 +2079,11 @@ export class Repositories extends RepositoryWork {
           job_pull_request_number: number | null;
           job_head_sha: string | null;
           job_ci_snapshot_id: string | null;
+          ci_off_current_projection: number;
         },
-        [string, string]
-      >(`SELECT actions.state AS action_state, actions.publication_target, actions.claim_token,
+        [string | null, string, string]
+      >(`SELECT ${ciOffCurrentProjectionSql} AS ci_off_current_projection,
+          actions.state AS action_state, actions.publication_target, actions.claim_token,
           actions.lease_expires_at, actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token,
           intents.channel, intents.repository_id, intents.pull_request_number,
           intents.head_sha AS intent_head_sha,
@@ -2091,7 +2099,7 @@ export class Repositories extends RepositoryWork {
         JOIN repositories ON repositories.id = intents.repository_id
         LEFT JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
         WHERE actions.id = ? AND actions.publication_intent_id = ?`)
-      .get(input.actionId, input.intentId);
+      .get(input.ciSnapshotCursor ?? null, input.actionId, input.intentId);
     if (!row) return generic;
     if (
       row.job_request_authority === "auto_self" &&
@@ -2191,17 +2199,9 @@ export class Repositories extends RepositoryWork {
         if (!claimedCi || !latest || latest.head_sha.toLowerCase() !== row.intent_head_sha.toLowerCase())
           return { code: "required_ci", reason: "required CI evidence is no longer current" };
       }
-      if (row.require_passed_ci === 0) {
-        const open = this.database.sqlite
-          .query<{ head_sha: string }, [string, number]>(`SELECT head_sha FROM review_requests
-            WHERE repository_id = ? AND pull_request_number = ? AND cleared_at IS NULL LIMIT 1`)
-          .get(row.repository_id, row.pull_request_number);
+      if (row.require_passed_ci === 0 && !row.ci_off_current_projection) {
         const latest = latestCompatibleCiHead();
-        if (
-          latest &&
-          latest.head_sha.toLowerCase() !== row.intent_head_sha.toLowerCase() &&
-          (!open || open.head_sha.toLowerCase() !== row.intent_head_sha.toLowerCase())
-        )
+        if (latest && latest.head_sha.toLowerCase() !== row.intent_head_sha.toLowerCase())
           return { code: "head_changed", reason: "head changed" };
       }
     }

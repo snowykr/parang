@@ -2079,6 +2079,46 @@ test("CI-off publication fence rejects a different-head request that arrives dur
   }
 });
 
+function withdrawnAssignmentCiOffFixture() {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "Withdrawn assignment",
+    reviewBodyPrefix: "Current-head native review",
+    event: "COMMENT",
+    reviewId: 570,
+    reviewState: "COMMENTED",
+    authorLogin: "another-user",
+    requestedReviewers: [],
+    target: "pr_comment",
+    allowCommentTarget: true,
+  });
+  fixture.repositories.clearReviewRequest(
+    repository.id,
+    pr.number,
+    "Review request is no longer active",
+    fixture.currentHead,
+    "assignment",
+  );
+  return fixture;
+}
+
+test("#460 #73 CI-off withdrawn assignment posts one COMMENT despite previous-head CI", async () => {
+  const fixture = withdrawnAssignmentCiOffFixture();
+  try {
+    expect(fixture.database.sqlite.query("SELECT head_sha, cleared_at FROM review_requests").get()).toEqual({
+      head_sha: fixture.currentHead,
+      cleared_at: expect.any(String),
+    });
+    expectConfirmedCiOffPublication(fixture, await fixture.publish(), "pr_comment");
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("#460 #73 CI-off withdrawn assignment rejects different-head CI during final preflight", async () => {
+  await expectDifferentHeadCiDuringPreflightRejected(withdrawnAssignmentCiOffFixture(), "pr_comment");
+});
+
 test("CI-off publication rejects a newer different-head CI snapshot recorded during preflight", async () => {
   const fixture = previousHeadCiOffFixture({
     authority: "assignment",
@@ -2091,6 +2131,13 @@ test("CI-off publication rejects a newer different-head CI snapshot recorded dur
     requestedReviewers: ["owner"],
     target: "formal_review",
   });
+  await expectDifferentHeadCiDuringPreflightRejected(fixture, "formal_review");
+});
+
+async function expectDifferentHeadCiDuringPreflightRejected(
+  fixture: ReturnType<typeof previousHeadCiOffFixture>,
+  target: "formal_review" | "pr_comment",
+) {
   try {
     const outcome = await fixture.publish(fixture.job, {
       verifyMutationTarget: async () => {
@@ -2108,7 +2155,7 @@ test("CI-off publication rejects a newer different-head CI snapshot recorded dur
             ...ciProof("SUCCESS", "SATISFIED"),
           },
         );
-        return "formal_review";
+        return target;
       },
     });
     expect(outcome).toMatchObject({
@@ -2124,7 +2171,7 @@ test("CI-off publication rejects a newer different-head CI snapshot recorded dur
   } finally {
     fixture.database.close();
   }
-});
+}
 
 test("CI-off publication preflight CI ordering publishes once when delayed previous-head and current-head snapshots arrive", async () => {
   const fixture = previousHeadCiOffFixture({
