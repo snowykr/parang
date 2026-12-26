@@ -240,6 +240,7 @@ interface Session {
   releaseWork?: Promise<void>;
   releaseWorkDirty?: boolean;
   releaseReconstruct?: boolean;
+  releaseReconcileRetry?: boolean;
   admissionQuarantined?: true;
   quarantineRevalidation?: QuarantineRevalidation;
   readinessVerification?: ActiveReadinessVerification;
@@ -2195,7 +2196,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     ) {
       session.ready = false;
       session.lastReconcile = performance.now();
-      await this.sendReleases(session, { reconstruct: true });
+      await this.sendReleases(session, { reconstruct: true, retryReconcile: true });
       return;
     }
     const previousQuarantine = session.admissionQuarantined;
@@ -2289,7 +2290,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       ready &&
       (published || (session.ready && !session.admissionBlock && !previousQuarantine && !previousIncompatibility));
     session.lastReconcile = performance.now();
-    await this.sendReleases(session, { reconstruct: true });
+    await this.sendReleases(session, { reconstruct: true, retryReconcile: true });
   }
   private async cancelUnknown(
     session: Session,
@@ -3176,6 +3177,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     delete session.releaseWork;
     delete session.releaseWorkDirty;
     delete session.releaseReconstruct;
+    delete session.releaseReconcileRetry;
   }
   private reconstructAutomaticReleases(session: Session): void {
     if (!this.options.custody) return;
@@ -3196,6 +3198,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     session: Session,
     channel: ComputeAgentChannel,
     retryAttempts: ReadonlySet<string>,
+    retryReconcile: boolean,
   ): Promise<void> {
     const hello = session.hello;
     if (!hello || !this.options.custody || session.channel !== channel) return;
@@ -3208,11 +3211,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const current = new Set(releases.map((release) => release.requestId));
     for (const requestId of [...session.releaseDispatched.keys()])
       if (!current.has(requestId)) session.releaseDispatched.delete(requestId);
+    let retriedOnReconcile = false;
     for (const release of releases) {
       if (session.channel !== channel || this.stopped || session.abort.signal.aborted) return;
       const attempts = session.releaseDispatched.get(release.requestId) ?? 0;
       if (attempts < 0 || attempts >= MAX_RELEASE_DISPATCHES_PER_ATTACHMENT) continue;
-      if (attempts > 0 && !retryAttempts.has(release.attemptId)) continue;
+      if (attempts > 0 && !retryAttempts.has(release.attemptId)) {
+        // A healthy periodic reconcile recovers one unacknowledged request at a
+        // time instead of immediately duplicating every pending release.
+        if (!retryReconcile || retriedOnReconcile) continue;
+        retriedOnReconcile = true;
+      }
       session.releaseDispatched.set(release.requestId, attempts + 1);
       try {
         await channel.send(release);
@@ -3227,12 +3236,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   }
   private sendReleases(
     session: Session,
-    options: { readonly retryAttemptId?: string; readonly reconstruct?: boolean } = {},
+    options: {
+      readonly retryAttemptId?: string;
+      readonly reconstruct?: boolean;
+      readonly retryReconcile?: boolean;
+    } = {},
   ): Promise<void> {
     if (!session.channel || !session.hello || !this.options.custody || this.stopped || session.abort.signal.aborted)
       return Promise.resolve();
     if (options.retryAttemptId !== undefined) session.releaseRetryAttempts.add(options.retryAttemptId);
     if (options.reconstruct === true) session.releaseReconstruct = true;
+    if (options.retryReconcile === true) session.releaseReconcileRetry = true;
     if (session.releaseWork !== undefined) {
       session.releaseWorkDirty = true;
       return session.releaseWork;
@@ -3247,10 +3261,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.releaseWorkDirty = false;
           const reconstruct = session.releaseReconstruct === true;
           delete session.releaseReconstruct;
+          const retryReconcile = session.releaseReconcileRetry === true;
+          delete session.releaseReconcileRetry;
           const retryAttempts = new Set(session.releaseRetryAttempts);
           session.releaseRetryAttempts.clear();
           if (reconstruct) this.reconstructAutomaticReleases(session);
-          await this.dispatchPendingReleases(session, channel, retryAttempts);
+          await this.dispatchPendingReleases(session, channel, retryAttempts, retryReconcile);
         } while (session.releaseWorkDirty);
       } finally {
         if (session.releaseWork === work) delete session.releaseWork;

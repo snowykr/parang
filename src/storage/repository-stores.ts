@@ -1762,11 +1762,14 @@ export class Repositories extends RepositoryWork {
             AND COALESCE(jobs.request_authority, '') <> 'manual'
             AND EXISTS (
               SELECT 1 FROM ci_snapshots AS newer
-              WHERE newer.repository_id = intents.repository_id AND newer.pull_request_number = intents.pull_request_number
-                AND newer.rowid > COALESCE((SELECT prior.rowid FROM ci_snapshots AS prior WHERE prior.id = ?), 0)
+              WHERE newer.rowid = (
+                SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
+                WHERE latest.repository_id = intents.repository_id AND latest.pull_request_number = intents.pull_request_number
+                  AND latest.rowid > COALESCE((SELECT prior.rowid FROM ci_snapshots AS prior WHERE prior.id = ?), 0)
+                  AND (repositories.review_config_id IS NULL OR latest.review_config_id IS NULL OR latest.review_config_id = repositories.review_config_id)
+                  AND (repositories.policy_digest IS NULL OR latest.policy_digest IS NULL OR latest.policy_digest = repositories.policy_digest)
+              )
                 AND lower(newer.head_sha) <> lower(intents.head_sha)
-                AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
-                AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest)
             ) LIMIT 1`)
         .get(input.actionId, input.intentId, input.ciSnapshotCursor) !== null
     );

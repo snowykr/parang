@@ -6832,6 +6832,153 @@ test("#459 replayed custody frames do not duplicate pending worktree releases be
   }
 });
 
+test("#459 lost release ACK retries once during periodic reconcile on a healthy attachment and clears on ACK", async () => {
+  const database = new ParangDatabase(":memory:");
+  const { repositories, custody, message } = seedAcceptedRelease(database);
+  const realNow = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+  let emptyReconcileAcks = 0;
+  const f = fixture({
+    options: { ...controllerCallbacks(repositories), custody, livenessTimeoutMs: 100_000 },
+    onMessage: (frame, transport) => {
+      if (frame.type === "reconcile") {
+        emptyReconcileAcks++;
+        transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      }
+    },
+  });
+  const waitFor = ComputeAgentChannel.prototype.waitFor;
+  let reconcileResponses = 0;
+  const releaseFrames = (transport: TransportFixture) =>
+    transport.messages.filter(
+      (frame): frame is Extract<ReviewAgentMessage, { type: "worktree_release" }> => frame.type === "worktree_release",
+    );
+  const reconciles = (transport: TransportFixture) =>
+    transport.messages.filter((frame) => frame.type === "reconcile").length;
+  try {
+    ComputeAgentChannel.prototype.waitFor = function (this: ComputeAgentChannel, matches, timeoutMs) {
+      const response = waitFor.call(this, matches, timeoutMs);
+      response.then(
+        (received) => {
+          if (received.type === "reconcile_ack") reconcileResponses++;
+        },
+        () => {},
+      );
+      return response;
+    };
+    await f.manager.poll();
+    await until(() => f.transports.length === 1 && releaseFrames(f.transports[0]!).length === 1);
+    const transport = f.transports[0]!;
+    const release = releaseFrames(transport)[0]!;
+    expect(release).toMatchObject({
+      version: 1,
+      type: "worktree_release",
+      environmentId: "remote",
+      agentIncarnation: "incarnation",
+      attemptId: "attempt",
+      descriptorDigest,
+      markerDigest: message.markerDigest,
+    });
+    expect(typeof release.requestId).toBe("string");
+    expect(custody.listHeld("remote")).toMatchObject([
+      { attemptId: "attempt", state: "RELEASE_REQUESTED", releaseRequestId: release.requestId, drained: true },
+    ]);
+    expect(custody.pendingReleases("remote", "incarnation", hello.agentId)).toEqual([release]);
+    await until(() => reconcileResponses === 1);
+    for (let tick = 0; tick < 5; tick++) await new Promise<void>((resolve) => setImmediate(resolve));
+    const initialReconciles = reconciles(transport);
+    expect(initialReconciles).toBe(1);
+
+    // The host already reclaimed the worktree and reports no further custody or
+    // heartbeats; only the release ACK was lost. Keep this healthy attachment open.
+    for (let cycle = 1; cycle <= 4; cycle++) {
+      offset += 10_001;
+      await f.manager.poll();
+      for (let attempt = 0; attempt < 100 && reconciles(transport) < initialReconciles + cycle; attempt++) {
+        await Bun.sleep(5);
+        await f.manager.poll();
+      }
+      expect(reconciles(transport)).toBe(initialReconciles + cycle);
+      await until(() => reconcileResponses === initialReconciles + cycle);
+      for (let tick = 0; tick < 5; tick++) await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(f.transports).toHaveLength(1);
+    expect(transport.ended).toBeFalse();
+    expect(emptyReconcileAcks).toBe(initialReconciles + 4);
+    expect(releaseFrames(transport)).toEqual([release, release]);
+    expect(custody.listHeld("remote")).toMatchObject([
+      { state: "RELEASE_REQUESTED", releaseRequestId: release.requestId },
+    ]);
+    expect(custody.pendingReleases("remote", "incarnation", hello.agentId)).toEqual([release]);
+
+    transport.emit({ ...release, type: "worktree_release_ack", outcome: "reclaimed", drained: true });
+    await until(
+      () =>
+        custody.listHeld("remote").length === 0 &&
+        custody.pendingReleases("remote", "incarnation", hello.agentId).length === 0,
+    );
+    offset += 10_001;
+    await f.manager.poll();
+    for (let attempt = 0; attempt < 100 && reconciles(transport) < initialReconciles + 5; attempt++) {
+      await Bun.sleep(5);
+      await f.manager.poll();
+    }
+    expect(reconciles(transport)).toBe(initialReconciles + 5);
+    await until(() => reconcileResponses === initialReconciles + 5);
+    for (let tick = 0; tick < 5; tick++) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(releaseFrames(transport)).toEqual([release, release]);
+  } finally {
+    ComputeAgentChannel.prototype.waitFor = waitFor;
+    await f.manager.stop();
+    clock.mockRestore();
+    database.close();
+  }
+});
+
+test("#459 immediate release ACK keeps exactly one dispatch across healthy periodic reconciles", async () => {
+  const database = new ParangDatabase(":memory:");
+  const { repositories, custody } = seedAcceptedRelease(database);
+  const realNow = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+  const f = fixture({
+    options: { ...controllerCallbacks(repositories), custody, livenessTimeoutMs: 100_000 },
+    onMessage: (frame, transport) => {
+      if (frame.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      else if (frame.type === "worktree_release")
+        transport.emit({ ...frame, type: "worktree_release_ack", outcome: "reclaimed", drained: true });
+    },
+  });
+  const releaseFrames = (transport: TransportFixture) =>
+    transport.messages.filter((frame) => frame.type === "worktree_release");
+  const reconciles = (transport: TransportFixture) =>
+    transport.messages.filter((frame) => frame.type === "reconcile").length;
+  try {
+    await f.manager.poll();
+    await until(() => f.transports.length === 1 && custody.listHeld("remote").length === 0);
+    const transport = f.transports[0]!;
+    expect(releaseFrames(transport)).toHaveLength(1);
+    for (let cycle = 1; cycle <= 2; cycle++) {
+      offset += 10_001;
+      await f.manager.poll();
+      for (let attempt = 0; attempt < 100 && reconciles(transport) < cycle + 1; attempt++) {
+        await Bun.sleep(5);
+        await f.manager.poll();
+      }
+      expect(reconciles(transport)).toBe(cycle + 1);
+      await Bun.sleep(20);
+    }
+    expect(f.transports).toHaveLength(1);
+    expect(releaseFrames(transport)).toHaveLength(1);
+    expect(custody.pendingReleases("remote", "incarnation", hello.agentId)).toEqual([]);
+  } finally {
+    await f.manager.stop();
+    clock.mockRestore();
+    database.close();
+  }
+});
+
 for (const defect of [
   "negative",
   "unaccepted",

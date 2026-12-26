@@ -2126,6 +2126,119 @@ test("CI-off publication rejects a newer different-head CI snapshot recorded dur
   }
 });
 
+test("CI-off publication preflight CI ordering publishes once when delayed previous-head and current-head snapshots arrive", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "Preflight snapshot ordering",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 565,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    const outcome = await fixture.publish(fixture.job, {
+      verifyMutationTarget: async () => {
+        for (const observedHead of [fixture.previousHead, fixture.currentHead]) {
+          fixture.repositories.recordCiSnapshot(
+            repository.id,
+            pr.number,
+            observedHead,
+            "PASSED",
+            undefined,
+            false,
+            ciFingerprint,
+            {
+              reviewConfigId,
+              policyDigest,
+              ...ciProof("SUCCESS", "SATISFIED"),
+            },
+          );
+        }
+        expect(
+          fixture.database.sqlite.query("SELECT head_sha FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+        ).toEqual({ head_sha: fixture.currentHead });
+        expect(
+          fixture.database.sqlite.query("SELECT head_sha FROM review_requests WHERE cleared_at IS NULL").get(),
+        ).toEqual({ head_sha: fixture.currentHead });
+        const current = await fixture.api.getPullRequest(pr);
+        expect(current.headRefOid).toBe(fixture.currentHead);
+        return "formal_review";
+      },
+    });
+    expect(outcome).toMatchObject({
+      kind: "published",
+      code: "publication_confirmed",
+      publication: { publication: "formal_review" },
+    });
+    expect(fixture.posts).toBe(1);
+    expect(
+      fixture.database.sqlite
+        .query("SELECT state, post_fenced_at IS NOT NULL AS fenced FROM action_reservations")
+        .get(),
+    ).toEqual({ state: "CONFIRMED", fenced: 1 });
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 3 });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-off publication preflight CI ordering rejects a flip back to the previous head with no POST", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "Preflight snapshot flip",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 566,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    const outcome = await fixture.publish(fixture.job, {
+      verifyMutationTarget: async () => {
+        for (const observedHead of [fixture.currentHead, fixture.previousHead]) {
+          fixture.repositories.recordCiSnapshot(
+            repository.id,
+            pr.number,
+            observedHead,
+            "PASSED",
+            undefined,
+            false,
+            ciFingerprint,
+            {
+              reviewConfigId,
+              policyDigest,
+              ...ciProof("SUCCESS", "SATISFIED"),
+            },
+          );
+        }
+        expect(
+          fixture.database.sqlite.query("SELECT head_sha FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+        ).toEqual({ head_sha: fixture.previousHead });
+        const current = await fixture.api.getPullRequest(pr);
+        expect(current.headRefOid).toBe(fixture.currentHead);
+        return "formal_review";
+      },
+    });
+    expect(outcome).toMatchObject({
+      kind: "stale",
+      code: "head_changed",
+      detail: { phase: "publication", code: "head_changed", error: "head changed" },
+    });
+    expect(fixture.posts).toBe(0);
+    expect(
+      fixture.database.sqlite.query("SELECT state, publication_target, post_fenced_at FROM action_reservations").get(),
+    ).toEqual({ state: "RELEASED", publication_target: null, post_fenced_at: null });
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 3 });
+  } finally {
+    fixture.database.close();
+  }
+});
+
 test("CI-off publication fence reports a revoked claim with a bounded reason and no POST", async () => {
   const fixture = previousHeadCiOffFixture({
     authority: "assignment",
