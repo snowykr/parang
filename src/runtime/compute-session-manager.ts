@@ -94,6 +94,9 @@ const EXECUTION_DECISION_WINDOW_MS = 15_000;
 const QUARANTINE_REVALIDATION_DIAGNOSTIC = "Executor capability revalidation failed";
 const QUARANTINE_REVALIDATION_BASE_MS = 1_000;
 const QUARANTINE_REVALIDATION_MAX_MS = 60_000;
+// One initial send and one bounded retry per pending request on a healthy attachment.
+const MAX_RELEASE_DISPATCHES_PER_ATTACHMENT = 2;
+const RELEASE_ACKNOWLEDGED = -1;
 
 type Hello = Extract<ReviewAgentMessage, { type: "hello" }>;
 export type ResidentReadinessVerification = (
@@ -232,6 +235,11 @@ interface Session {
   readonly retainedNegativeAcks: Map<string, RemoteReviewDelivery>;
   readonly retainedOrphanAcks: Map<string, RemoteReviewDelivery>;
   readonly pendingOrphanResults: Map<string, RemoteReviewDelivery>;
+  readonly releaseDispatched: Map<string, number>;
+  readonly releaseRetryAttempts: Set<string>;
+  releaseWork?: Promise<void>;
+  releaseWorkDirty?: boolean;
+  releaseReconstruct?: boolean;
   admissionQuarantined?: true;
   quarantineRevalidation?: QuarantineRevalidation;
   readinessVerification?: ActiveReadinessVerification;
@@ -581,6 +589,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         delete session.channel;
         session.ready = false;
         session.journalReconciled = false;
+        this.resetReleaseDispatch(session);
         this.sessions.delete(key);
         session.abort.abort();
         void channel?.close().catch(() => {});
@@ -604,6 +613,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             retainedNegativeAcks: new Map(),
             retainedOrphanAcks: new Map(),
             pendingOrphanResults: new Map(),
+            releaseDispatched: new Map(),
+            releaseRetryAttempts: new Set(),
           };
           const block = this.options.store.readAdmissionBlock(environment.id, environment);
           if (!block && replayOnly.has(key)) continue;
@@ -877,7 +888,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   }
   async execute(input: RemoteReviewComputeInput): Promise<RemoteReviewOutcome> {
     const reservation = this.options.store
-      .listReservations(input.environmentId)
+      .listReservations(input.environmentId, input.attemptId)
       .find((row) => row.claimToken === input.attemptId && row.jobId === input.jobId);
     const dispatched = reservation !== undefined && reservation.descriptorDigest !== null;
     const traceEarlyFailure = (
@@ -1119,7 +1130,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     return `${id}@${computeEnvironmentConfigurationIdentity(configuration)}`;
   }
   private findSession(id: string, attemptId: string): Session | undefined {
-    const reservation = this.options.store.listReservations(id).find((row) => row.claimToken === attemptId);
+    const reservation = this.options.store.listReservations(id, attemptId).find((row) => row.claimToken === attemptId);
     return reservation && this.sessions.get(this.key(id, reservation.configuration));
   }
   private observation(
@@ -1589,6 +1600,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     session.channel = channel;
     session.attachment = ++this.nextAttachment;
     session.attachmentProbeGeneration = probeGeneration;
+    this.resetReleaseDispatch(session);
     if (session.capabilityProbe && session.capabilityProbe.generation === capabilityProbeGeneration)
       session.capabilityProbe.attachment = session.attachment;
     session.seenSequences.clear();
@@ -1717,6 +1729,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         (row) =>
           this.key(row.environmentId, row.configuration) === session.key &&
           (includeReleased || row.state !== "RELEASED"),
+      );
+  }
+  private sessionReservation(session: Session, claimToken: string): ComputeReservation | undefined {
+    return this.options.store
+      .listReservations(session.environment.id, claimToken)
+      .find(
+        (row) =>
+          row.claimToken === claimToken &&
+          this.key(row.environmentId, row.configuration) === session.key &&
+          row.state !== "RELEASED",
       );
   }
   // Physical release does not prove delivery of result_ack. Allow one startup
@@ -1858,7 +1880,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       const reservation =
         original &&
         this.options.store
-          .listReservations(session.environment.id)
+          .listReservations(session.environment.id, original.claimToken)
           .find(
             (row) =>
               this.key(row.environmentId, row.configuration) === session.key &&
@@ -1959,7 +1981,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       if (remote.resultDigest !== null) {
         const retained = this.options.store
-          .listReservations(session.environment.id)
+          .listReservations(session.environment.id, remote.attemptId)
           .find(
             (row) =>
               row.claimToken === remote.attemptId &&
@@ -2173,7 +2195,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     ) {
       session.ready = false;
       session.lastReconcile = performance.now();
-      await this.sendReleases(session);
+      await this.sendReleases(session, { reconstruct: true });
       return;
     }
     const previousQuarantine = session.admissionQuarantined;
@@ -2267,7 +2289,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       ready &&
       (published || (session.ready && !session.admissionBlock && !previousQuarantine && !previousIncompatibility));
     session.lastReconcile = performance.now();
-    await this.sendReleases(session);
+    await this.sendReleases(session, { reconstruct: true });
   }
   private async cancelUnknown(
     session: Session,
@@ -2480,7 +2502,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const channel = session.channel;
     if (!channel || message.type === "hello" || message.type === "reconcile_ack" || !("attemptId" in message)) return;
     const reservation = this.options.store
-      .listReservations(session.environment.id)
+      .listReservations(session.environment.id, message.attemptId)
       .find(
         (row) =>
           this.key(row.environmentId, row.configuration) === session.key &&
@@ -2530,10 +2552,19 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       message.environmentId === session.environment.id &&
       message.agentIncarnation === session.hello.agentIncarnation
     ) {
-      if (this.options.custody?.recordHeld(message, reservation.claimToken, session.hello.agentIncarnation)) {
+      const custody = this.options.custody;
+      const recorded =
+        custody === undefined
+          ? undefined
+          : typeof custody.recordHeldOutcome === "function"
+            ? custody.recordHeldOutcome(message, reservation.claimToken, session.hello.agentIncarnation)
+            : custody.recordHeld(message, reservation.claimToken, session.hello.agentIncarnation)
+              ? "inserted"
+              : "rejected";
+      if (recorded !== undefined && recorded !== "rejected") {
         contact?.();
-        this.queueAutomaticRelease(session, message.attemptId);
-        void this.sendReleases(session).catch(() => {
+        if (recorded !== "unchanged") this.queueAutomaticRelease(session, message.attemptId);
+        void this.sendReleases(session, { retryAttemptId: message.attemptId }).catch(() => {
           if (session.channel === channel)
             return this.detach(
               session,
@@ -2551,8 +2582,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       message.environmentId === session.environment.id &&
       message.agentIncarnation === session.hello.agentIncarnation
     ) {
-      if (this.options.custody?.acknowledgeRelease(message, session.hello.agentIncarnation, session.hello.agentId))
+      if (this.options.custody?.acknowledgeRelease(message, session.hello.agentIncarnation, session.hello.agentId)) {
+        session.releaseDispatched.set(message.requestId, RELEASE_ACKNOWLEDGED);
         contact?.();
+      }
       return;
     }
     if (
@@ -2694,7 +2727,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       const previous = session.seenSequences.get(message.attemptId) ?? -1;
       if (message.supervisorSequence <= previous) return;
       session.seenSequences.set(message.attemptId, message.supervisorSequence);
-      void this.sendReleases(session).catch(() => {
+      void this.sendReleases(session, { retryAttemptId: message.attemptId }).catch(() => {
         if (session.channel === channel)
           return this.detach(
             session,
@@ -3129,7 +3162,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       receipt.agentId === null ||
       receipt.agentId !== session.hello.agentId ||
       !this.options.store
-        .listReservations(session.environment.id)
+        .listReservations(session.environment.id, attemptId)
         .some((row) => row.claimToken === attemptId && this.key(row.environmentId, row.configuration) === session.key)
     )
       return;
@@ -3137,29 +3170,94 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     // custody still requires the original exact acceptance and durable drain.
     this.options.custody?.queueAcceptedRelease(attemptId);
   }
-  private async sendReleases(session: Session): Promise<void> {
-    const channel = session.channel;
-    if (!channel || !session.hello || !this.options.custody) return;
-    const held = this.options.custody.listHeld(session.environment.id);
-    for (const custody of held) {
-      if (this.key(custody.environmentId, custody.configuration) === session.key)
-        this.queueAutomaticRelease(session, custody.attemptId);
-    }
-    for (const release of this.options.custody.pendingReleases(
-      session.environment.id,
-      session.hello.agentIncarnation,
-      session.hello.agentId,
-    )) {
+  private resetReleaseDispatch(session: Session): void {
+    session.releaseDispatched.clear();
+    session.releaseRetryAttempts.clear();
+    delete session.releaseWork;
+    delete session.releaseWorkDirty;
+    delete session.releaseReconstruct;
+  }
+  private reconstructAutomaticReleases(session: Session): void {
+    if (!this.options.custody) return;
+    for (const custody of this.options.custody.listHeld(session.environment.id)) {
       if (
-        !held.some(
-          (row) =>
-            row.attemptId === release.attemptId && this.key(row.environmentId, row.configuration) === session.key,
-        )
+        this.key(custody.environmentId, custody.configuration) !== session.key ||
+        custody.state !== "HELD" ||
+        custody.custodyDisposition !== "normal_success" ||
+        custody.dispositionAmbiguous ||
+        !custody.drained ||
+        custody.releaseRequestId !== null
       )
         continue;
-      if (session.channel !== channel) return;
-      await channel.send(release);
+      this.queueAutomaticRelease(session, custody.attemptId);
     }
+  }
+  private async dispatchPendingReleases(
+    session: Session,
+    channel: ComputeAgentChannel,
+    retryAttempts: ReadonlySet<string>,
+  ): Promise<void> {
+    const hello = session.hello;
+    if (!hello || !this.options.custody || session.channel !== channel) return;
+    const releases = this.options.custody.pendingReleases(
+      session.environment.id,
+      hello.agentIncarnation,
+      hello.agentId,
+      session.environment,
+    );
+    const current = new Set(releases.map((release) => release.requestId));
+    for (const requestId of [...session.releaseDispatched.keys()])
+      if (!current.has(requestId)) session.releaseDispatched.delete(requestId);
+    for (const release of releases) {
+      if (session.channel !== channel || this.stopped || session.abort.signal.aborted) return;
+      const attempts = session.releaseDispatched.get(release.requestId) ?? 0;
+      if (attempts < 0 || attempts >= MAX_RELEASE_DISPATCHES_PER_ATTACHMENT) continue;
+      if (attempts > 0 && !retryAttempts.has(release.attemptId)) continue;
+      session.releaseDispatched.set(release.requestId, attempts + 1);
+      try {
+        await channel.send(release);
+      } catch (error) {
+        if (session.channel === channel && session.releaseDispatched.get(release.requestId) === attempts + 1) {
+          if (attempts === 0) session.releaseDispatched.delete(release.requestId);
+          else session.releaseDispatched.set(release.requestId, attempts);
+        }
+        throw error;
+      }
+    }
+  }
+  private sendReleases(
+    session: Session,
+    options: { readonly retryAttemptId?: string; readonly reconstruct?: boolean } = {},
+  ): Promise<void> {
+    if (!session.channel || !session.hello || !this.options.custody || this.stopped || session.abort.signal.aborted)
+      return Promise.resolve();
+    if (options.retryAttemptId !== undefined) session.releaseRetryAttempts.add(options.retryAttemptId);
+    if (options.reconstruct === true) session.releaseReconstruct = true;
+    if (session.releaseWork !== undefined) {
+      session.releaseWorkDirty = true;
+      return session.releaseWork;
+    }
+    const channel = session.channel;
+    let work!: Promise<void>;
+    work = Promise.resolve().then(async () => {
+      if (session.channel !== channel) return;
+      try {
+        do {
+          if (session.channel !== channel || this.stopped || session.abort.signal.aborted) return;
+          session.releaseWorkDirty = false;
+          const reconstruct = session.releaseReconstruct === true;
+          delete session.releaseReconstruct;
+          const retryAttempts = new Set(session.releaseRetryAttempts);
+          session.releaseRetryAttempts.clear();
+          if (reconstruct) this.reconstructAutomaticReleases(session);
+          await this.dispatchPendingReleases(session, channel, retryAttempts);
+        } while (session.releaseWorkDirty);
+      } finally {
+        if (session.releaseWork === work) delete session.releaseWork;
+      }
+    });
+    session.releaseWork = work;
+    return work;
   }
   private launchDispatch(session: Session, task: Attempt): void {
     const channel = session.channel;
@@ -3208,7 +3306,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       const hello = session.hello;
       if (session.channel !== channel || !hello)
         throw new RemoteReviewPreparationError("assignment_unavailable", { stage: "descriptor" });
-      const reservation = this.reservations(session).find((row) => row.claimToken === task.input.attemptId);
+      const reservation = this.sessionReservation(session, task.input.attemptId);
       if (reservation?.state !== "RESERVED")
         throw new RemoteReviewPreparationError("descriptor_fence_lost", { stage: "descriptor" });
       if (task.input.executionTimeoutMs !== undefined) {
@@ -3414,7 +3512,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       decisionDeadlineAtMs: decision.deadlineAt,
     });
     const reservation = this.options.store
-      .listReservations(task.input.environmentId)
+      .listReservations(task.input.environmentId, task.input.attemptId)
       .find((row) => row.claimToken === task.input.attemptId && row.jobId === task.input.jobId);
     const session = this.findSession(task.input.environmentId, task.input.attemptId);
     const channel = session?.channel;
@@ -3662,7 +3760,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     },
   ): ReviewExtensionRejectionReason | undefined {
     const reservation = this.options.store
-      .listReservations(task.input.environmentId)
+      .listReservations(task.input.environmentId, task.input.attemptId)
       .find((row) => row.claimToken === task.input.attemptId && row.jobId === task.input.jobId);
     const hasCurrentClaim = this.options.hasCurrentClaim(task.input.jobId, task.input.attemptId);
     if (!hasCurrentClaim) return "superseded";
@@ -3979,7 +4077,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
     )
       return false;
-    const reservation = this.reservations(session).find((row) => row.claimToken === task.input.attemptId);
+    const reservation = this.sessionReservation(session, task.input.attemptId);
     // A live ACK can release the reservation before a delayed source ACK
     // resolves. The local task alone no longer permits a start frame.
     return reservation?.state === "DISPATCHING" && this.validationTask(reservation) === task;
@@ -4072,7 +4170,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     reason: "claim_revoked" | "deadline",
     { send = true, local = false }: { send?: boolean; local?: boolean } = {},
   ): Promise<void> {
-    const reservation = this.options.store.listReservations().find((row) => row.claimToken === attemptId);
+    const reservation = this.options.store
+      .listReservations(undefined, attemptId)
+      .find((row) => row.claimToken === attemptId);
     if (!reservation) return;
     if (reservation.state === "RELEASED") {
       // Physical release may precede a late result or controller timeout.
@@ -4133,6 +4233,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     this.cancelReadinessVerification(session, new Error("Compute attachment detached"));
     session.pendingOrphanResults.clear();
     delete session.channel;
+    this.resetReleaseDispatch(session);
     delete session.attachmentProbeGeneration;
     delete session.sshConfig;
     if (session.quarantineRevalidation !== undefined) delete session.quarantineRevalidation.armedAttachment;

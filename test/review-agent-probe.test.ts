@@ -6,10 +6,15 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseReviewAgentArguments, verifyResidentBuild } from "../src/cli/review-agent.js";
-import { COMPUTE_REQUIRED_CAPABILITIES, COMPUTE_SDK_VERSION } from "../src/runtime/compute-agent-channel.js";
+import {
+  COMPUTE_REQUIRED_CAPABILITIES,
+  COMPUTE_SDK_VERSION,
+  computeRuntimeDigest,
+} from "../src/runtime/compute-agent-channel.js";
 import { validateComputeLinuxRoot } from "../src/runtime/compute-wsl.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
 import { encodeReviewAgentFrame, type ReviewAgentMessage } from "../src/runtime/review-agent-protocol.js";
 import { parangRevision, parangVersion } from "../src/version.js";
 
@@ -567,4 +572,80 @@ linuxOnly(
     expectNoUntrustedPayload(result.stdout + result.stderr);
   },
   60_000,
+);
+
+linuxOnly(
+  "#456 attach process exits when the resident reaps its silent socket without stdin EOF",
+  async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    let clock = 0;
+    const resident = new ResidentReviewAgent({
+      runtimeRoot: roots.runtimeRoot,
+      workspaceRoot: join(roots.runtimeRoot, "workspaces"),
+      cacheRoot: join(roots.runtimeRoot, "source-cache"),
+      environmentId: "probe-environment",
+      agentId: "agent-1",
+      agentIncarnation: "boot-1",
+      runtimeVersion: parangVersion(),
+      sdkVersion: COMPUTE_SDK_VERSION,
+      policyDigest: gjcReviewPolicyDigest(),
+      runtimeDigest: computeRuntimeDigest(parangVersion(), COMPUTE_SDK_VERSION),
+      presets: ["review-luna"],
+      capabilities: [...COMPUTE_REQUIRED_CAPABILITIES],
+      laneLimit: 1,
+      now: () => clock,
+      execute: async () => {
+        throw new Error("unexpected execution");
+      },
+    });
+    await resident.listen();
+    cleanups.push(() => resident.close());
+    const child = Bun.spawn(
+      [process.execPath, "--no-env-file", bin, "review-agent", "attach", "--runtime-root", roots.runtimeRoot],
+      { cwd: roots.base, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: roots.env },
+    );
+    const heldStdin = child.stdin as { end?: () => unknown } | undefined;
+    const decoder = new TextDecoder();
+    let stdout = "";
+    const stdoutDone = (async () => {
+      try {
+        for await (const chunk of child.stdout) stdout += decoder.decode(chunk, { stream: true });
+      } catch {}
+    })();
+    const stderrDone = new Response(child.stderr).text();
+    cleanups.push(async () => {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await child.exited.catch(() => {});
+      await stdoutDone;
+      await stderrDone.catch(() => "");
+      try {
+        await heldStdin?.end?.();
+      } catch {}
+    });
+    const sockets = (resident as unknown as { sockets: Set<unknown> }).sockets;
+    const deadline = performance.now() + 5_000;
+    while ((sockets.size === 0 || !stdout.includes('"type":"hello"')) && performance.now() < deadline)
+      await Bun.sleep(10);
+    expect(sockets.size).toBe(1);
+    expect(stdout).toContain('"type":"hello"');
+
+    // Keep stdin open without EOF: only the resident's bounded idle socket
+    // reaping can terminate this attach process.
+    clock = 5 * 60_000;
+    resident.tick();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const exitCode = await Promise.race([
+      child.exited,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 5_000);
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    expect(exitCode).toBe(0);
+    await stdoutDone;
+    expect(stdout).toContain('"type":"hello"');
+    expect(await stderrDone).toBe("");
+  },
+  20_000,
 );

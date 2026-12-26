@@ -3,7 +3,7 @@ import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import * as checkoutPolicyPublisher from "../src/github-user/publisher.js";
-import { publishVerdict, reconcilePublishedVerdict } from "../src/github-user/publisher.js";
+import { PublicationFailure, publishVerdict, reconcilePublishedVerdict } from "../src/github-user/publisher.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -1634,4 +1634,559 @@ test("checkout policy preserves a sealed body at the exact 4096 UTF-8 byte limit
     ),
   ).resolves.toMatchObject({ kind: "inconclusive", error: { phase: "preflight" } });
   expect(tooLarge.posts).toEqual([]);
+});
+
+type CiOffAuthority = "assignment" | "auto_self";
+
+function previousHeadCiOffFixture(options: {
+  readonly authority: CiOffAuthority;
+  readonly title: string;
+  readonly reviewBodyPrefix: string;
+  readonly event: "APPROVE" | "COMMENT";
+  readonly reviewId: number;
+  readonly reviewState: "APPROVED" | "COMMENTED";
+  readonly authorLogin: string;
+  readonly requestedReviewers: readonly string[];
+  readonly target: "formal_review" | "pr_comment";
+  readonly allowCommentTarget?: boolean;
+  readonly authenticatedAuthor?: boolean;
+  readonly previousSnapshot?: boolean;
+}) {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  markLocalReady(repositories);
+  const previousHead = headSha;
+  const currentHead = "e".repeat(40);
+  const epoch =
+    options.authority === "auto_self"
+      ? makeAutoSelfReviewEpoch({
+          host: "github.com",
+          userId: "123",
+          repositoryId: repository.id,
+          pullRequestNumber: pr.number,
+          headSha: currentHead,
+        })
+      : requestEpoch;
+  const principal =
+    options.authority === "auto_self" ? { autoSelfReviewUserId: "123", autoSelfReviewHost: "github.com" } : {};
+  const previousSnapshot = options.previousSnapshot ?? true;
+  repositories.upsertRepository({
+    ...repository,
+    requirePassedCi: false,
+    ...(options.authority === "auto_self" ? { autoSelfReview: true } : {}),
+  });
+  if (previousSnapshot)
+    repositories.recordCiSnapshot(repository.id, pr.number, previousHead, "PASSED", undefined, false, ciFingerprint, {
+      reviewConfigId,
+      policyDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
+  repositories.upsertReviewRequest({
+    requestAuthority: options.authority,
+    repositoryId: repository.id,
+    pullRequestNumber: pr.number,
+    headSha: currentHead,
+    source: "poll",
+    requestedAt: requestEpoch,
+    requestEpoch: epoch,
+    ...principal,
+  });
+  const currentDescription = createDescriptionObservationV1({
+    title: options.title,
+    body: "CI off with only a previous-head snapshot",
+  });
+  const snapshotKey = makeDescriptionSnapshotKey({
+    repositoryId: repository.id,
+    pullRequestNumber: pr.number,
+    headSha: currentHead,
+    baseSha,
+    observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+  });
+  const admitted = processCiObservation(repositories, {
+    repositoryId: repository.id,
+    pullRequestNumber: pr.number,
+    headSha: currentHead,
+    status: "PENDING",
+    running: false,
+    ciObservationKind: "pr-only",
+    baseSha,
+    reviewConfigId,
+    policyDigest,
+    requestAuthority: options.authority,
+    requestEpoch: epoch,
+    ...principal,
+    observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+    projectionDigest: currentDescription.projection.projectionDigest,
+    intentProjection: currentDescription.projection,
+    snapshotKey,
+  });
+  if (!admitted.job) throw new Error(`expected current-head ${options.authority} CI-off admission`);
+  if (options.authority === "auto_self")
+    expect(admitted.job).toMatchObject({ requestAuthority: "auto_self", requestEpoch: epoch });
+  expect(database.sqlite.query("SELECT head_sha FROM ci_snapshots ORDER BY rowid").all()).toEqual(
+    previousSnapshot ? [{ head_sha: previousHead }] : [],
+  );
+  expect(database.sqlite.query("SELECT ci_snapshot_id FROM review_jobs WHERE id = ?").get(admitted.job.id)).toEqual({
+    ci_snapshot_id: null,
+  });
+  const job = repositories.claimNextReviewJob();
+  if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint)
+    throw new Error(`expected current-head ${options.authority} CI-off review claim`);
+  expect(job.headSha).toBe(currentHead);
+  expect(database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({
+    count: previousSnapshot ? 1 : 0,
+  });
+  const identity = {
+    channel: "review" as const,
+    repositoryId: repository.id,
+    pullRequestNumber: pr.number,
+    headSha: currentHead,
+    baseSha,
+    verdict: "APPROVED" as const,
+    evidenceEpoch: job.evidenceEpoch,
+    requestEpoch: job.requestEpoch,
+    ciFingerprint: job.ciFingerprint,
+    reviewConfigId,
+    policyDigest,
+    observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+    projectionDigest: currentDescription.projection.projectionDigest,
+    descriptionSnapshotKey: snapshotKey,
+  };
+  const body = `${options.reviewBodyPrefix}\n${publicationMarkerV2(identity)}`;
+  const sourceSnapshotDigest = "e".repeat(64);
+  const acceptedSynthesisDigest = "f".repeat(64);
+  const github = { headRefOid: currentHead };
+  let posts = 0;
+  const api: GhGateway = {
+    ...gateway(async (args, stdin) => {
+      expect(args).toEqual(["api", "repos/acme/widget/pulls/7/reviews", "--method", "POST", "--input", "-"]);
+      posts += 1;
+      expect(JSON.parse(String(stdin))).toEqual({ event: options.event, body, commit_id: currentHead });
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          id: options.reviewId,
+          commit_id: currentHead,
+          state: options.reviewState,
+          submitted_at: new Date().toISOString(),
+        }),
+        stderr: "",
+      };
+    }),
+    getPullRequest: async () => ({
+      number: pr.number,
+      authorLogin: options.authorLogin,
+      requestedReviewers: [...options.requestedReviewers],
+      headRefOid: github.headRefOid,
+      baseRefOid: baseSha,
+      state: "OPEN" as const,
+      isDraft: false,
+      mergeable: "MERGEABLE" as const,
+    }),
+  };
+  const publish = async (
+    claim: NonNullable<ReturnType<Repositories["claimNextReviewJob"]>> = job,
+    overrides: {
+      readonly mutationAllowed?: () => boolean;
+      readonly isCurrent?: () => Promise<boolean>;
+      readonly verifyMutationTarget?: () => Promise<"formal_review" | "pr_comment">;
+    } = {},
+  ) => {
+    if (!claim.claimToken || !claim.evidenceEpoch || !claim.requestEpoch || !claim.ciFingerprint)
+      throw new Error("expected current-head CI-off review claim");
+    return publishReview("APPROVED", {
+      repositories,
+      repositoryId: repository.id,
+      gateway: api,
+      publisherUserId: "123",
+      publisherHost: "github.com",
+      isCurrent: overrides.isCurrent ?? (async () => repositories.hasLiveReviewClaim(claim.id, claim.claimToken!)),
+      pr: { ...pr, headSha: currentHead },
+      baseSha,
+      body,
+      ...(options.allowCommentTarget === undefined ? {} : { allowCommentTarget: options.allowCommentTarget }),
+      descriptionIdentity: {
+        observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+        projectionDigest: currentDescription.projection.projectionDigest,
+        snapshotKey,
+      },
+      verifyMutationTarget:
+        overrides.verifyMutationTarget ??
+        (async () => {
+          if (options.authenticatedAuthor) {
+            const authenticated = await api.verifyUser();
+            const current = await api.getPullRequest(pr);
+            expect(current.authorLogin).toBe(authenticated.login);
+            expect(current).toMatchObject({
+              state: "OPEN",
+              isDraft: false,
+              headRefOid: currentHead,
+              baseRefOid: baseSha,
+            });
+            return options.target;
+          }
+          const current = await api.getPullRequest(pr);
+          if (current.headRefOid !== currentHead) throw new PublicationFailure("preflight", "head changed");
+          expect(current).toMatchObject({
+            state: "OPEN",
+            isDraft: false,
+            headRefOid: currentHead,
+            baseRefOid: baseSha,
+          });
+          return options.target;
+        }),
+      mutationAllowed: overrides.mutationAllowed ?? (() => true),
+      jobId: claim.id,
+      jobClaimToken: claim.claimToken,
+      evidenceEpoch: claim.evidenceEpoch,
+      requestEpoch: claim.requestEpoch,
+      ciFingerprint: claim.ciFingerprint,
+      reviewConfigId,
+      policyDigest,
+      channel: "review",
+      sourceSnapshotDigest,
+      acceptedSynthesisDigest,
+      nativeAuthority: {
+        jobId: claim.id,
+        jobClaimToken: claim.claimToken,
+        sourceSnapshotDigest,
+        acceptedSynthesisDigest,
+        bodyDigest: publicationBodyDigestV2(body),
+      },
+    });
+  };
+  return {
+    database,
+    repositories,
+    currentHead,
+    previousHead,
+    job,
+    identity,
+    body,
+    api,
+    github,
+    previousSnapshot,
+    get posts() {
+      return posts;
+    },
+    publish,
+  };
+}
+
+function expectConfirmedCiOffPublication(
+  fixture: ReturnType<typeof previousHeadCiOffFixture>,
+  outcome: Awaited<ReturnType<typeof publishReview>>,
+  publication: "formal_review" | "pr_comment",
+) {
+  expect(outcome).toMatchObject({
+    kind: "published",
+    code: "publication_confirmed",
+    publication: { publication },
+  });
+  expect(fixture.posts).toBe(1);
+  expect(
+    fixture.database.sqlite.query("SELECT state, post_fenced_at IS NOT NULL AS fenced FROM action_reservations").get(),
+  ).toEqual({ state: "CONFIRMED", fenced: 1 });
+  expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({
+    count: fixture.previousSnapshot ? 1 : 0,
+  });
+}
+
+test("CI-off assignment publication is not blocked by a CI snapshot from the previous head", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "Current head",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 555,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    const outcome = await fixture.publish();
+    expectConfirmedCiOffPublication(fixture, outcome, "formal_review");
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-off auto-self publication is not blocked by a CI snapshot from the previous head", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "auto_self",
+    title: "Current auto-self head",
+    reviewBodyPrefix: "Current-head auto-self native review",
+    event: "COMMENT",
+    reviewId: 556,
+    reviewState: "COMMENTED",
+    authorLogin: "owner",
+    requestedReviewers: [],
+    target: "pr_comment",
+    allowCommentTarget: true,
+    authenticatedAuthor: true,
+  });
+  try {
+    const outcome = await fixture.publish();
+    expectConfirmedCiOffPublication(fixture, outcome, "pr_comment");
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-off publication without any previous CI snapshot publishes the current head once", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "No prior snapshot",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 557,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+    previousSnapshot: false,
+  });
+  try {
+    const outcome = await fixture.publish();
+    expectConfirmedCiOffPublication(fixture, outcome, "formal_review");
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-off publication-only retry after a previous-head snapshot publishes once without a CI refresh", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "Retry head",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 558,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    const deferred = await fixture.publish(fixture.job, { mutationAllowed: () => false });
+    expect(deferred).toMatchObject({ kind: "deferred", code: "publication_prepost_transient" });
+    expect(fixture.posts).toBe(0);
+    expect(fixture.database.sqlite.query("SELECT state FROM review_publication_intents").get()).toEqual({
+      state: "DEFERRED",
+    });
+    expect(
+      fixture.database.sqlite.query("SELECT state, publication_target, post_fenced_at FROM action_reservations").get(),
+    ).toEqual({ state: "DEFERRED", publication_target: null, post_fenced_at: null });
+    expect(
+      fixture.repositories.deferReviewJob(
+        fixture.job.id,
+        fixture.job.claimToken!,
+        {
+          kind: "retryable_lane_runtime_failure",
+          code: "publication_prepost_transient",
+          detail: { phase: "publication" },
+          retry: "defer",
+          phase: "publication",
+        },
+        "2000-01-01T00:00:00.000Z",
+      ),
+    ).toBeTrue();
+    const retried = fixture.repositories.claimNextReviewJob();
+    if (!retried?.claimToken) throw new Error("expected publication-only retry claim");
+    expect(retried).toMatchObject({
+      id: fixture.job.id,
+      state: "RUNNING",
+      evidenceEpoch: fixture.job.evidenceEpoch,
+      requestEpoch: fixture.job.requestEpoch,
+      ciFingerprint: fixture.job.ciFingerprint,
+    });
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 1 });
+    const outcome = await fixture.publish(retried);
+    expectConfirmedCiOffPublication(fixture, outcome, "formal_review");
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-off publication rejects a genuine head change observed during preflight", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "Preflight head change",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 559,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    fixture.github.headRefOid = "f".repeat(40);
+    const outcome = await fixture.publish();
+    expect(outcome).toMatchObject({ kind: "stale", code: "head_changed" });
+    expect(fixture.posts).toBe(0);
+    expect(
+      fixture.database.sqlite.query("SELECT state, publication_target, post_fenced_at FROM action_reservations").get(),
+    ).toEqual({ state: "RELEASED", publication_target: null, post_fenced_at: null });
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 1 });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-off publication fence rejects a different-head request that arrives during preflight with a bounded reason", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "Fence head change",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 560,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    const nextHead = "f".repeat(40);
+    const outcome = await fixture.publish(fixture.job, {
+      verifyMutationTarget: async () => {
+        fixture.repositories.upsertReviewRequest({
+          requestAuthority: "assignment",
+          repositoryId: repository.id,
+          pullRequestNumber: pr.number,
+          headSha: nextHead,
+          source: "poll",
+          requestedAt: "2026-08-30T00:00:00.000Z",
+          requestEpoch: "2026-08-30T00:00:00.000Z",
+        });
+        return "formal_review";
+      },
+    });
+    expect(outcome).toMatchObject({
+      kind: "stale",
+      code: "head_changed",
+      detail: { phase: "publication", code: "head_changed", error: "head changed" },
+    });
+    expect(fixture.posts).toBe(0);
+    expect(
+      fixture.database.sqlite.query("SELECT state, publication_target, post_fenced_at FROM action_reservations").get(),
+    ).toEqual({ state: "RELEASED", publication_target: null, post_fenced_at: null });
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 1 });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-off publication rejects a newer different-head CI snapshot recorded during preflight", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "CI cursor change",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 562,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    const outcome = await fixture.publish(fixture.job, {
+      verifyMutationTarget: async () => {
+        fixture.repositories.recordCiSnapshot(
+          repository.id,
+          pr.number,
+          "f".repeat(40),
+          "PASSED",
+          undefined,
+          false,
+          ciFingerprint,
+          {
+            reviewConfigId,
+            policyDigest,
+            ...ciProof("SUCCESS", "SATISFIED"),
+          },
+        );
+        return "formal_review";
+      },
+    });
+    expect(outcome).toMatchObject({
+      kind: "stale",
+      code: "head_changed",
+      detail: { phase: "publication", code: "head_changed", error: "head changed" },
+    });
+    expect(fixture.posts).toBe(0);
+    expect(
+      fixture.database.sqlite.query("SELECT state, publication_target, post_fenced_at FROM action_reservations").get(),
+    ).toEqual({ state: "RELEASED", publication_target: null, post_fenced_at: null });
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 2 });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-off publication fence reports a revoked claim with a bounded reason and no POST", async () => {
+  const fixture = previousHeadCiOffFixture({
+    authority: "assignment",
+    title: "Revoked claim",
+    reviewBodyPrefix: "Current-head native review",
+    event: "APPROVE",
+    reviewId: 561,
+    reviewState: "APPROVED",
+    authorLogin: "another-user",
+    requestedReviewers: ["owner"],
+    target: "formal_review",
+  });
+  try {
+    const outcome = await fixture.publish(fixture.job, {
+      verifyMutationTarget: async () => {
+        fixture.database.sqlite
+          .query("UPDATE review_jobs SET claim_token = ? WHERE id = ?")
+          .run("reclaimed-worker-token", fixture.job.id);
+        return "formal_review";
+      },
+    });
+    expect(outcome).toMatchObject({
+      kind: "stale",
+      code: "request_not_active",
+      detail: { phase: "publication", code: "request_not_active", error: "publication claim is no longer live" },
+    });
+    expect(fixture.posts).toBe(0);
+    expect(
+      fixture.database.sqlite.query("SELECT state, publication_target, post_fenced_at FROM action_reservations").get(),
+    ).toEqual({ state: "RELEASED", publication_target: null, post_fenced_at: null });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("CI-on strict publication still rejects a newer compatible CI snapshot from a different head", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = setupPublicationAuthority(repositories);
+    repositories.recordCiSnapshot(repository.id, pr.number, "f".repeat(40), "PASSED", undefined, false, ciFingerprint, {
+      reviewConfigId,
+      policyDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
+    let posts = 0;
+    const api = gateway(async (args) => {
+      if (args.includes("POST")) posts += 1;
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    });
+    const outcome = await publishReview("APPROVED", dependencies(repositories, job, v2Body(job, "APPROVED"), api));
+    expect(outcome).toMatchObject({
+      kind: "deferred",
+      code: "publication_prepost_transient",
+      detail: {
+        phase: "publication",
+        code: "publication_prepost_transient",
+        error: "required CI evidence is no longer current",
+      },
+    });
+    expect(posts).toBe(0);
+  } finally {
+    database.close();
+  }
 });

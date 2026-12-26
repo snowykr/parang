@@ -469,7 +469,19 @@ export async function publishVerdict(
   try {
     beforePost(target);
   } catch (error) {
-    throw new PublicationFailure("preflight", "POST fence rejected publication", { cause: error });
+    if (error instanceof PublicationFailure) throw error;
+    const reason =
+      error instanceof Error
+        ? error.message
+            .replace(/[\u0000-\u001F\u007F]/g, " ")
+            .trim()
+            .slice(0, 300)
+        : "";
+    throw new PublicationFailure(
+      "preflight",
+      reason.length === 0 ? "POST fence rejected publication" : `POST fence rejected publication: ${reason}`,
+      { cause: error },
+    );
   }
   try {
     const result = await postNativeReview(

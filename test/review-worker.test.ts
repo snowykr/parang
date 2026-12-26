@@ -28,7 +28,7 @@ import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
 import { validateConfiguredGjcPreset } from "../src/runtime/gjc-profiles.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import { acquireNativeFileLock, UndrainedCommandError } from "../src/runtime/native-child-process.js";
 import { createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { verifyRemoteCheckoutPolicyBlock } from "../src/runtime/remote-review-compute.js";
@@ -4903,6 +4903,199 @@ for (const authority of ["assignment", "auto_self"] as const)
     } finally {
       f.controlDb.close();
       f.workerDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  });
+
+for (const mode of ["delayed-drain", "one-open-command"] as const)
+  test(`#452 a FAILED local attempt does not leave a RUNNING reservation after ${mode} and restart`, async () => {
+    const f = fixture();
+    setLocalLaneLimit(f.control, 2);
+    enqueue(f.control, 7);
+    const started = Promise.withResolvers<ReviewJob>();
+    const settled = Promise.withResolvers<void>();
+    let commands: string[] = [];
+    const stop = startReviewWorkerLifecycle(f.worker, {
+      executeReview: async (job) => {
+        const token = job.claimToken!;
+        expect(f.worker.openLocalResultHandoff(job.id, token)).toBeTrue();
+        commands = Array.from({ length: 32 }, () => f.worker.beginLocalCommandCustody(job.id, token));
+        started.resolve(job);
+        throw new UndrainedCommandError();
+      },
+      isLocalExecutionDrained: (job) => f.worker.isLocalCommandCustodyDrained(job.id, job.claimToken!),
+      afterReviewSettlement: () => settled.resolve(),
+      diagnose: () => {},
+      reviewPollIntervalMs: 60_000,
+      leaseReconciliationIntervalMs: 60_000,
+    });
+    let restartedDb: ParangDatabase | undefined;
+    try {
+      const job = await barrier(started.promise);
+      await barrier(settled.promise);
+      const token = job.claimToken!;
+      expect(commands).toHaveLength(32);
+      expect(f.controlDb.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+        state: "FAILED",
+        completion_code: "runtime_failure",
+      });
+      expect(
+        f.controlDb.sqlite.query("SELECT state,outcome_kind,outcome_code FROM review_runs WHERE id=?").get(token),
+      ).toEqual({ state: "FAILED", outcome_kind: "runtime_failure", outcome_code: "runtime_failure" });
+      for (const command of mode === "one-open-command" ? commands.slice(0, 31) : commands)
+        f.controlDb.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
+      expect(f.worker.closeLocalCommandCustody(job.id, token)).toBeTrue();
+      expect(f.worker.isLocalCommandCustodyDrained(job.id, token)).toBe(mode === "delayed-drain");
+      await stop();
+      // Existing live work must survive the same restart reconciliation untouched.
+      markLocalReady(f.worker);
+      enqueue(f.control, 8);
+      const live = f.worker.claimNextReviewJob();
+      if (!live?.claimToken) throw new Error("expected live local claim");
+      expect(f.worker.reserveLocalExecution(live.id, live.claimToken, "b".repeat(64))).toBeTrue();
+      expect(f.worker.openLocalResultHandoff(live.id, live.claimToken)).toBeTrue();
+      f.worker.beginLocalCommandCustody(live.id, live.claimToken);
+      restartedDb = new ParangDatabase(f.path);
+      const restarted = new Repositories(restartedDb);
+      const previousClaims = restarted.capturePreviousLocalClaims();
+      expect(previousClaims.has(token)).toBeTrue();
+      expect(previousClaims.has(live.claimToken)).toBeTrue();
+      restarted.recoverLocalPublicationRequeues(previousClaims);
+      const states = new Map(
+        restartedDb.sqlite
+          .query<{ claim_token: string; state: string }, []>(
+            "SELECT claim_token,state FROM compute_environment_reservations",
+          )
+          .all()
+          .map((row) => [row.claim_token, row.state] as const),
+      );
+      expect(states.get(token)).toBe(mode === "delayed-drain" ? "RELEASED" : "UNRESOLVED");
+      expect(states.get(live.claimToken)).toBe("RUNNING");
+      expect(restarted.computeEnvironments.get("local")).toMatchObject(
+        mode === "delayed-drain"
+          ? { running: 1, reserved: 0, unresolved: 0, availableLanes: 1 }
+          : { running: 1, reserved: 0, unresolved: 1, availableLanes: 0 },
+      );
+    } finally {
+      await stop();
+      restartedDb?.close();
+      f.workerDb.close();
+      f.controlDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  });
+
+for (const mode of ["delayed-drain", "one-open-command"] as const)
+  test(`#452 stale local attempt reconciliation preserves a live SSH attempt of the same job after ${mode}`, () => {
+    const f = fixture();
+    let restartedDb: ParangDatabase | undefined;
+    try {
+      setLocalLaneLimit(f.control, 1);
+      enqueue(f.control, 7);
+      const local = f.worker.claimNextReviewJob();
+      if (!local?.claimToken || local.environmentId !== "local") throw new Error("expected initial local claim");
+      expect(f.worker.reserveLocalExecution(local.id, local.claimToken, "a".repeat(64))).toBeTrue();
+      expect(f.worker.openLocalResultHandoff(local.id, local.claimToken)).toBeTrue();
+      const drainedCommand = f.worker.beginLocalCommandCustody(local.id, local.claimToken);
+      const openCommand = f.worker.beginLocalCommandCustody(local.id, local.claimToken);
+      f.worker.failReviewJob(local.id, local.claimToken, "runtime failure");
+      for (const command of mode === "one-open-command" ? [drainedCommand] : [drainedCommand, openCommand])
+        f.controlDb.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
+      expect(f.worker.closeLocalCommandCustody(local.id, local.claimToken)).toBeTrue();
+      expect(f.worker.isLocalCommandCustodyDrained(local.id, local.claimToken)).toBe(mode === "delayed-drain");
+      const remote = readyRemote(f.control, 10, 1);
+      const snapshotId = f.controlDb.sqlite
+        .query<{ id: string }, []>("SELECT id FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")
+        .get()?.id;
+      expect(
+        f.control.retryOperatorReview(local.id, undefined, local.headSha, () =>
+          f.control.enqueueReviewForPassedHead(
+            repository.id,
+            local.pullRequestNumber,
+            local.headSha,
+            { ...identity, requestEpoch: new Date().toISOString() },
+            snapshotId,
+            true,
+            100,
+            "manual",
+          ),
+        ),
+      ).toBe("requeued");
+      const live = f.worker.claimNextReviewJob();
+      if (!live?.claimToken) throw new Error("expected live SSH claim");
+      expect(live).toMatchObject({ id: local.id, environmentId: remote.id, state: "RUNNING" });
+      expect(live.claimToken).not.toBe(local.claimToken);
+      expect(
+        f.worker.computeEnvironments.transitionReservation(live.claimToken, "RESERVED", "DISPATCHING", {
+          descriptorDigest: "b".repeat(64),
+        }),
+      ).toBeTrue();
+      expect(f.worker.computeEnvironments.transitionReservation(live.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+      restartedDb = new ParangDatabase(f.path);
+      const restarted = new Repositories(restartedDb);
+      const previousClaims = restarted.capturePreviousLocalClaims();
+      expect(previousClaims.has(local.claimToken)).toBeTrue();
+      expect(previousClaims.has(live.claimToken)).toBeFalse();
+      const jobBefore = restartedDb.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(local.id);
+      const remoteReservationBefore = restartedDb.sqlite
+        .query("SELECT * FROM compute_environment_reservations WHERE claim_token=?")
+        .get(live.claimToken);
+      const remoteRunBefore = restartedDb.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(live.claimToken);
+      expect(jobBefore).toMatchObject({
+        state: "RUNNING",
+        claim_token: live.claimToken,
+        request_authority: "manual",
+        lease_expires_at: expect.any(String),
+      });
+      restarted.recoverLocalPublicationRequeues(previousClaims);
+      const states = new Map(
+        restartedDb.sqlite
+          .query<{ claim_token: string; state: string }, []>(
+            "SELECT claim_token,state FROM compute_environment_reservations",
+          )
+          .all()
+          .map((row) => [row.claim_token, row.state] as const),
+      );
+      expect(states.get(local.claimToken)).toBe(mode === "delayed-drain" ? "RELEASED" : "UNRESOLVED");
+      expect(states.get(live.claimToken)).toBe("RUNNING");
+      expect(restarted.hasLiveReviewClaim(local.id, live.claimToken)).toBeTrue();
+      expect(restartedDb.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(local.id)).toEqual(jobBefore);
+      expect(
+        restartedDb.sqlite
+          .query("SELECT * FROM compute_environment_reservations WHERE claim_token=?")
+          .get(live.claimToken),
+      ).toEqual(remoteReservationBefore);
+      expect(restartedDb.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(live.claimToken)).toEqual(
+        remoteRunBefore,
+      );
+      expect(restartedDb.sqlite.query("SELECT state FROM review_runs WHERE id=?").get(local.claimToken)).toEqual({
+        state: "FAILED",
+      });
+      expect(
+        restartedDb.sqlite
+          .query<{ state: string }, [string]>("SELECT state FROM local_command_executions_v1 WHERE id=?")
+          .get(mode === "delayed-drain" ? drainedCommand : openCommand),
+      ).toEqual({ state: mode === "delayed-drain" ? "DRAINED" : "OPEN" });
+      expect(
+        restartedDb.sqlite
+          .query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?")
+          .get(local.claimToken),
+      ).toEqual({ state: "CLOSED" });
+      expect(restarted.computeEnvironments.get(remote.id)).toMatchObject({
+        running: 1,
+        reserved: 0,
+        unresolved: 0,
+        availableLanes: 0,
+      });
+      expect(restarted.computeEnvironments.get("local")).toMatchObject(
+        mode === "delayed-drain"
+          ? { running: 0, reserved: 0, unresolved: 0, availableLanes: 1 }
+          : { running: 0, reserved: 0, unresolved: 1, availableLanes: 0 },
+      );
+    } finally {
+      restartedDb?.close();
+      f.workerDb.close();
+      f.controlDb.close();
       rmSync(f.directory, { recursive: true, force: true });
     }
   });

@@ -6,7 +6,11 @@ import {
   type ReviewWorktreeReleaseAck,
   type ReviewWorktreeReleaseMessage,
 } from "../runtime/review-agent-protocol.js";
-import type { ComputeReservation } from "./compute-environments.js";
+import {
+  type ComputeEnvironmentConfiguration,
+  type ComputeReservation,
+  computeEnvironmentConfigurationIdentity,
+} from "./compute-environments.js";
 import type { ParangDatabase } from "./database.js";
 
 export interface HeldRemoteWorktree {
@@ -288,13 +292,23 @@ function cohortEvidence(row: OperatorRow): JsonValue {
 
 const CONFIRMATION = /^[0-9a-f]{64}$/;
 
+export type RemoteCustodyRecordOutcome = "inserted" | "updated" | "unchanged" | "rejected";
+
 /** Controller-side index and durable outbox. It never opens a host workspace path. */
 export class RemoteWorktreeCustody {
   constructor(private readonly database: ParangDatabase) {}
 
   recordHeld(message: ReviewWorktreeCustodyMessage, claimToken: string, expectedIncarnation: string): boolean {
+    return this.recordHeldOutcome(message, claimToken, expectedIncarnation) !== "rejected";
+  }
+
+  recordHeldOutcome(
+    message: ReviewWorktreeCustodyMessage,
+    claimToken: string,
+    expectedIncarnation: string,
+  ): RemoteCustodyRecordOutcome {
     parseReviewAgentMessage(message);
-    if (message.agentIncarnation !== expectedIncarnation) return false;
+    if (message.agentIncarnation !== expectedIncarnation) return "rejected";
     return this.database.transaction(() => {
       const reservation = this.database.sqlite
         .query<
@@ -315,7 +329,7 @@ export class RemoteWorktreeCustody {
         message.attemptId !== claimToken ||
         reservation.descriptor_digest !== message.descriptorDigest
       )
-        return false;
+        return "rejected";
       const old = this.database.sqlite
         .query<Row, [string, string, string]>(
           "SELECT * FROM remote_worktree_custody WHERE environment_id=? AND attempt_id=? AND descriptor_digest=?",
@@ -340,26 +354,34 @@ export class RemoteWorktreeCustody {
           release_request_id=CASE WHEN release_origin='automatic' AND release_dispatched=0 THEN NULL ELSE release_request_id END,
           updated_at=? WHERE custody_id=?`)
           .run(new Date().toISOString(), old.custody_id);
-        return false;
+        return "rejected";
       }
       const now = new Date().toISOString();
       if (old) {
         // Reconcile resends retained custody verbatim. Only new evidence is written, so an identical replay
         // keeps `updated_at` and every operator confirmation bound to it.
-        if (message.resultDigest !== undefined)
-          this.database.sqlite
+        let changed = false;
+        if (message.resultDigest !== undefined) {
+          const result = this.database.sqlite
             .query(
               "UPDATE remote_worktree_custody SET result_digest=?,updated_at=? WHERE custody_id=? AND result_digest IS NULL",
             )
             .run(message.resultDigest, now, old.custody_id);
+          if (result.changes !== 0) changed = true;
+        }
         // Preserve original-owner drain evidence across authenticated restart replay.
-        if (message.drained && (old.drain_receipt_json === null || message.agentIncarnation === old.agent_incarnation))
-          this.database.sqlite
+        if (
+          message.drained &&
+          (old.drain_receipt_json === null || message.agentIncarnation === old.agent_incarnation)
+        ) {
+          const drain = this.database.sqlite
             .query(
               "UPDATE remote_worktree_custody SET drain_receipt_json=?,updated_at=? WHERE custody_id=? AND state<>'RECLAIMED' AND drain_receipt_json IS NOT ?",
             )
             .run(json(message), now, old.custody_id, json(message));
-        return true;
+          if (drain.changes !== 0) changed = true;
+        }
+        return changed ? "updated" : "unchanged";
       }
       this.database.sqlite
         .query(`INSERT INTO remote_worktree_custody
@@ -383,7 +405,7 @@ export class RemoteWorktreeCustody {
           now,
           now,
         );
-      return true;
+      return "inserted";
     });
   }
 
@@ -547,7 +569,12 @@ export class RemoteWorktreeCustody {
    * Replay the same request after disconnect; bind each transmission to the reconciled incarnation.
    * Only the reservation's stable owner receives it, and ownership is decided before dispatch is recorded.
    */
-  pendingReleases(environmentId: string, agentIncarnation: string, agentId: string): ReviewWorktreeReleaseMessage[] {
+  pendingReleases(
+    environmentId: string,
+    agentIncarnation: string,
+    agentId: string,
+    configuration?: Pick<ComputeEnvironmentConfiguration, "connection" | "pinnedHostKey">,
+  ): ReviewWorktreeReleaseMessage[] {
     if (!agentId) return [];
     return this.database.transaction(() => {
       const rows = this.database.sqlite
@@ -560,11 +587,18 @@ export class RemoteWorktreeCustody {
           ORDER BY custody.created_at,custody.custody_id`,
         )
         .all(environmentId, agentId);
-      for (const row of rows)
+      const identity = configuration === undefined ? null : computeEnvironmentConfigurationIdentity(configuration);
+      const selected =
+        identity === null
+          ? rows
+          : rows.filter(
+              (row) => computeEnvironmentConfigurationIdentity(JSON.parse(row.configuration_json)) === identity,
+            );
+      for (const row of selected)
         this.database.sqlite
-          .query("UPDATE remote_worktree_custody SET release_dispatched=1 WHERE custody_id=?")
+          .query("UPDATE remote_worktree_custody SET release_dispatched=1 WHERE custody_id=? AND release_dispatched=0")
           .run(row.custody_id);
-      return rows.map((row) => ({
+      return selected.map((row) => ({
         version: 1,
         type: "worktree_release",
         environmentId,

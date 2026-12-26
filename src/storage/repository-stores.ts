@@ -1743,6 +1743,33 @@ export class Repositories extends RepositoryWork {
       .run(timestamp, actionId, intentId);
   }
 
+  private newerMismatchedCiSnapshotAfterCursorV1(input: {
+    readonly intentId: string;
+    readonly actionId: string;
+    readonly ciSnapshotCursor?: string | null;
+  }): boolean {
+    if (input.ciSnapshotCursor === undefined) return false;
+    return (
+      this.database.sqlite
+        .query<{ present: number }, [string, string, string | null]>(`SELECT 1 AS present
+          FROM review_publication_intents AS intents
+          JOIN repositories ON repositories.id = intents.repository_id
+          JOIN action_reservations AS actions ON actions.publication_intent_id = intents.id AND actions.id = ?
+          LEFT JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
+          WHERE intents.id = ? AND intents.channel = 'review' AND repositories.require_passed_ci = 0
+            AND COALESCE(jobs.request_authority, '') <> 'manual'
+            AND EXISTS (
+              SELECT 1 FROM ci_snapshots AS newer
+              WHERE newer.repository_id = intents.repository_id AND newer.pull_request_number = intents.pull_request_number
+                AND newer.rowid > COALESCE((SELECT prior.rowid FROM ci_snapshots AS prior WHERE prior.id = ?), 0)
+                AND lower(newer.head_sha) <> lower(intents.head_sha)
+                AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
+                AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest)
+            ) LIMIT 1`)
+        .get(input.actionId, input.intentId, input.ciSnapshotCursor) !== null
+    );
+  }
+
   fencePublicationV2(input: {
     readonly intentId: string;
     readonly actionId: string;
@@ -1753,6 +1780,7 @@ export class Repositories extends RepositoryWork {
     readonly target: PublicationTarget;
     readonly publisherUserId: string;
     readonly publisherHost: string;
+    readonly ciSnapshotCursor?: string | null;
   }): boolean {
     assertPublisherIdHost(input.publisherUserId, input.publisherHost);
     const timestamp = now();
@@ -1793,6 +1821,7 @@ export class Repositories extends RepositoryWork {
         )
           return false;
       }
+      if (this.newerMismatchedCiSnapshotAfterCursorV1(input)) return false;
       const fenceDetail = canonicalizeJson({
         event: "post-fenced",
         actionId: input.actionId,
@@ -1937,21 +1966,41 @@ export class Repositories extends RepositoryWork {
                       )
                       OR (
                         -- CI Off needs neither the claimed snapshot identity nor
-                        -- any CI row, but a newer compatible observation of a
-                        -- different head still fences a stale claim.
+                        -- any CI row. An open exact-head request is the current
+                        -- authenticated head, so a historical compatible snapshot
+                        -- from an older head cannot veto its admitted review.
+                        -- Without an open projection, a compatible snapshot from
+                        -- a different head still fences a stale claim.
                         repositories.require_passed_ci = 0
-                        AND NOT EXISTS (
-                          SELECT 1 FROM ci_snapshots AS latest_compatible
-                          WHERE latest_compatible.repository_id = intents.repository_id
-                            AND latest_compatible.pull_request_number = intents.pull_request_number
-                            AND latest_compatible.rowid = (
-                              SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
-                              WHERE latest.repository_id = intents.repository_id
-                                AND latest.pull_request_number = intents.pull_request_number
-                                AND (repositories.review_config_id IS NULL OR latest.review_config_id IS NULL OR latest.review_config_id = repositories.review_config_id)
-                                AND (repositories.policy_digest IS NULL OR latest.policy_digest IS NULL OR latest.policy_digest = repositories.policy_digest)
+                        AND (
+                          EXISTS (
+                            SELECT 1 FROM review_requests AS current_request
+                            WHERE current_request.repository_id = intents.repository_id
+                              AND current_request.pull_request_number = intents.pull_request_number
+                              AND current_request.cleared_at IS NULL
+                              AND lower(current_request.head_sha) = lower(intents.head_sha)
+                          )
+                          OR (
+                            NOT EXISTS (
+                              SELECT 1 FROM review_requests AS open_request
+                              WHERE open_request.repository_id = intents.repository_id
+                                AND open_request.pull_request_number = intents.pull_request_number
+                                AND open_request.cleared_at IS NULL
                             )
-                            AND lower(latest_compatible.head_sha) <> lower(intents.head_sha)
+                            AND NOT EXISTS (
+                              SELECT 1 FROM ci_snapshots AS latest_compatible
+                              WHERE latest_compatible.repository_id = intents.repository_id
+                                AND latest_compatible.pull_request_number = intents.pull_request_number
+                                AND latest_compatible.rowid = (
+                                  SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
+                                  WHERE latest.repository_id = intents.repository_id
+                                    AND latest.pull_request_number = intents.pull_request_number
+                                    AND (repositories.review_config_id IS NULL OR latest.review_config_id IS NULL OR latest.review_config_id = repositories.review_config_id)
+                                    AND (repositories.policy_digest IS NULL OR latest.policy_digest IS NULL OR latest.policy_digest = repositories.policy_digest)
+                                )
+                                AND lower(latest_compatible.head_sha) <> lower(intents.head_sha)
+                            )
+                          )
                         )
                       )
                     )
@@ -1989,6 +2038,297 @@ export class Repositories extends RepositoryWork {
           ) !== null
       );
     });
+  }
+
+  /**
+   * Bounded read-only reason for a rejected final publication fence. It is a
+   * diagnostic for the existing rejection only; it never grants authority or
+   * changes the fence decision.
+   */
+  publicationFenceRejectionReasonV2(input: {
+    readonly intentId: string;
+    readonly actionId: string;
+    readonly identityDigest: string;
+    readonly actionKey: string;
+    readonly bodyDigest: string;
+    readonly claimToken: string;
+    readonly target: PublicationTarget;
+    readonly publisherUserId: string;
+    readonly publisherHost: string;
+    readonly ciSnapshotCursor?: string | null;
+  }): string {
+    if (!this.publicationSourceProvenanceCurrentV1(input.intentId))
+      return "publication source provenance is no longer current";
+    const timestamp = now();
+    const row = this.database.sqlite
+      .query<
+        {
+          action_state: string;
+          publication_target: string | null;
+          claim_token: string | null;
+          lease_expires_at: string | null;
+          identity_digest: string;
+          action_key: string;
+          owner_job_id: string | null;
+          owner_job_epoch: string | null;
+          owner_claim_token: string | null;
+          intent_state: string;
+          channel: string;
+          repository_id: string;
+          pull_request_number: number;
+          intent_head_sha: string;
+          base_sha: string;
+          evidence_epoch: string;
+          request_epoch: string | null;
+          ci_fingerprint: string | null;
+          body_digest: string;
+          intent_review_config_id: string;
+          intent_policy_digest: string | null;
+          intent_observed_description_digest: string | null;
+          intent_projection_digest: string | null;
+          description_snapshot_key: string;
+          repository_review_config_id: string | null;
+          repository_policy_digest: string | null;
+          require_passed_ci: number | null;
+          job_state: string | null;
+          job_claim_token: string | null;
+          job_lease_expires_at: string | null;
+          job_evidence_epoch: string | null;
+          job_request_epoch: string | null;
+          job_ci_fingerprint: string | null;
+          job_request_authority: string | null;
+          job_repository_id: string | null;
+          job_pull_request_number: number | null;
+          job_head_sha: string | null;
+          job_base_sha: string | null;
+          job_review_config_id: string | null;
+          job_policy_digest: string | null;
+          job_observed_description_digest: string | null;
+          job_projection_digest: string | null;
+          job_ci_snapshot_id: string | null;
+        },
+        [string, string]
+      >(`SELECT actions.state AS action_state, actions.publication_target, actions.claim_token,
+          actions.lease_expires_at, actions.identity_digest, actions.action_key, actions.owner_job_id,
+          actions.owner_job_epoch, actions.owner_claim_token,
+          intents.state AS intent_state, intents.channel, intents.repository_id, intents.pull_request_number,
+          intents.head_sha AS intent_head_sha, intents.base_sha, intents.evidence_epoch, intents.request_epoch,
+          intents.ci_fingerprint, intents.body_digest, intents.review_config_id AS intent_review_config_id,
+          intents.policy_digest AS intent_policy_digest,
+          intents.observed_description_digest AS intent_observed_description_digest,
+          intents.projection_digest AS intent_projection_digest, intents.description_snapshot_key,
+          repositories.review_config_id AS repository_review_config_id,
+          repositories.policy_digest AS repository_policy_digest, repositories.require_passed_ci,
+          jobs.state AS job_state, jobs.claim_token AS job_claim_token,
+          jobs.lease_expires_at AS job_lease_expires_at, jobs.evidence_epoch AS job_evidence_epoch,
+          jobs.request_epoch AS job_request_epoch, jobs.ci_fingerprint AS job_ci_fingerprint,
+          jobs.request_authority AS job_request_authority, jobs.repository_id AS job_repository_id,
+          jobs.pull_request_number AS job_pull_request_number, jobs.head_sha AS job_head_sha,
+          jobs.base_sha AS job_base_sha, jobs.review_config_id AS job_review_config_id,
+          jobs.policy_digest AS job_policy_digest,
+          jobs.observed_description_digest AS job_observed_description_digest,
+          jobs.projection_digest AS job_projection_digest, jobs.ci_snapshot_id AS job_ci_snapshot_id
+        FROM action_reservations AS actions
+        JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
+        JOIN repositories ON repositories.id = intents.repository_id
+        LEFT JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
+        WHERE actions.id = ? AND actions.publication_intent_id = ?`)
+      .get(input.actionId, input.intentId);
+    if (!row) return "publication reservation is no longer active";
+    if (
+      row.job_request_authority === "auto_self" &&
+      row.job_repository_id !== null &&
+      row.job_pull_request_number !== null &&
+      row.job_head_sha !== null
+    ) {
+      if (input.target !== "pr_comment") return "auto-self publication target is no longer active";
+      if (
+        row.job_request_epoch !==
+          makeAutoSelfReviewEpoch({
+            host: input.publisherHost,
+            userId: input.publisherUserId,
+            repositoryId: row.job_repository_id,
+            pullRequestNumber: row.job_pull_request_number,
+            headSha: row.job_head_sha,
+          }) ||
+        this.hasAutoSelfReviewCoverage(row.job_repository_id, row.job_pull_request_number, row.job_head_sha, {
+          host: input.publisherHost,
+          userId: input.publisherUserId,
+        })
+      )
+        return "auto-self review request is no longer active";
+    }
+    if (row.action_state !== "RESERVED" || row.publication_target !== null) {
+      if (["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED"].includes(row.action_state))
+        return "duplicate publication is already fenced";
+      return "publication reservation is no longer active";
+    }
+    if (row.claim_token !== input.claimToken || row.lease_expires_at === null || row.lease_expires_at <= timestamp)
+      return "publication claim is no longer live";
+    if (
+      row.identity_digest !== input.identityDigest ||
+      row.action_key !== input.actionKey ||
+      row.body_digest !== input.bodyDigest
+    )
+      return "publication identity is no longer current";
+    if (row.intent_state !== "ACTIVE") return "publication intent is no longer active";
+    const observedDescriptionDigest = row.intent_observed_description_digest;
+    const projectionDigest = row.intent_projection_digest;
+    if (observedDescriptionDigest === null || projectionDigest === null)
+      return "publication description authority changed";
+    if (
+      row.description_snapshot_key !==
+        `${row.repository_id}:${row.pull_request_number}:${row.intent_head_sha}:${row.base_sha}:${observedDescriptionDigest}` ||
+      this.database.sqlite
+        .query<{ present: number }, [string, number, string, string, string, string]>(`
+          SELECT 1 AS present FROM review_description_snapshots
+          WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ?
+            AND observed_description_digest = ? AND projection_digest = ? LIMIT 1`)
+        .get(
+          row.repository_id,
+          row.pull_request_number,
+          row.intent_head_sha,
+          row.base_sha,
+          observedDescriptionDigest,
+          projectionDigest,
+        ) === null
+    )
+      return "publication description authority changed";
+    if (
+      row.channel === "review" &&
+      this.database.sqlite
+        .query<{ present: number }, [string, string, number, string]>(`SELECT 1 AS present
+          FROM action_reservations AS unresolved
+          JOIN review_publication_intents AS unresolved_intents
+            ON unresolved_intents.id = unresolved.publication_intent_id
+          WHERE unresolved.id <> ? AND unresolved.repository_id = ? AND unresolved.pull_request_number = ?
+            AND lower(unresolved.head_sha) = lower(?) AND unresolved.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+            AND unresolved_intents.channel = 'review' LIMIT 1`)
+        .get(input.actionId, row.repository_id, row.pull_request_number, row.intent_head_sha) !== null
+    )
+      return "duplicate same-head publication is already fenced";
+    if (
+      this.database.sqlite
+        .query<{ present: number }, [string, number, string]>(`SELECT 1 AS present FROM review_requests
+          WHERE repository_id = ? AND pull_request_number = ? AND cleared_at IS NULL
+            AND lower(head_sha) <> lower(?) LIMIT 1`)
+        .get(row.repository_id, row.pull_request_number, row.intent_head_sha) !== null
+    )
+      return "head changed";
+    if (this.newerMismatchedCiSnapshotAfterCursorV1(input)) return "head changed";
+    if (row.owner_job_id === null) {
+      if (row.channel !== "ci_failure") return "publication authority is no longer current";
+      if (
+        this.database.sqlite
+          .query<{ present: number }, [string, number, string, string]>(`SELECT 1 AS present
+            FROM review_requests WHERE repository_id = ? AND pull_request_number = ?
+              AND head_sha = ? AND cleared_at IS NULL
+              AND COALESCE(request_epoch, requested_at, observed_at) = ? LIMIT 1`)
+          .get(row.repository_id, row.pull_request_number, row.intent_head_sha, row.request_epoch ?? "") === null
+      )
+        return "review request is no longer active";
+      return "required CI evidence is no longer current";
+    }
+    if (
+      row.job_state !== "RUNNING" ||
+      row.job_claim_token === null ||
+      row.job_claim_token !== row.owner_claim_token ||
+      row.job_lease_expires_at === null ||
+      row.job_lease_expires_at <= timestamp
+    )
+      return "publication claim is no longer live";
+    if (row.job_evidence_epoch !== row.owner_job_epoch || row.job_evidence_epoch !== row.evidence_epoch)
+      return "publication claim is no longer live (evidence epoch mismatch)";
+    if (
+      row.job_repository_id !== row.repository_id ||
+      row.job_pull_request_number !== row.pull_request_number ||
+      row.job_head_sha !== row.intent_head_sha ||
+      row.job_base_sha !== row.base_sha ||
+      row.job_review_config_id !== row.intent_review_config_id ||
+      row.job_policy_digest !== row.intent_policy_digest ||
+      row.job_observed_description_digest !== row.intent_observed_description_digest ||
+      row.job_projection_digest !== row.intent_projection_digest
+    )
+      return "publication identity is no longer current";
+    if (
+      row.channel === "review" &&
+      (row.job_request_epoch !== row.request_epoch || row.job_ci_fingerprint !== row.ci_fingerprint)
+    )
+      return "publication claim is no longer live (request evidence changed)";
+    const latestCompatibleCiHead = () =>
+      this.database.sqlite
+        .query<
+          { head_sha: string },
+          [
+            string,
+            number,
+            string | null,
+            string | null,
+            string | null,
+            string | null,
+            string | null,
+            string | null,
+            string | null,
+            string | null,
+          ]
+        >(`SELECT ci.head_sha FROM ci_snapshots AS ci
+          WHERE ci.repository_id = ? AND ci.pull_request_number = ?
+            AND (? IS NULL OR ci.review_config_id IS NULL OR ci.review_config_id = ?)
+            AND (? IS NULL OR ci.policy_digest IS NULL OR ci.policy_digest = ?)
+            AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer
+              WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number
+                AND newer.rowid > ci.rowid
+                AND (? IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = ?)
+                AND (? IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = ?))
+          ORDER BY ci.rowid DESC LIMIT 1`)
+        .get(
+          row.repository_id,
+          row.pull_request_number,
+          row.repository_review_config_id,
+          row.repository_review_config_id,
+          row.repository_policy_digest,
+          row.repository_policy_digest,
+          row.repository_review_config_id,
+          row.repository_review_config_id,
+          row.repository_policy_digest,
+          row.repository_policy_digest,
+        );
+    if (row.job_request_authority !== "manual") {
+      if (row.require_passed_ci === 1) {
+        const ciSnapshotId = row.job_ci_snapshot_id;
+        const claimedCi =
+          ciSnapshotId !== null &&
+          this.database.sqlite
+            .query<{ present: number }, [string, string, number, string, string | null, string | null]>(`
+              SELECT 1 AS present FROM ci_snapshots
+              WHERE id = ? AND repository_id = ? AND pull_request_number = ? AND head_sha = ?
+                AND review_config_id = ? AND policy_digest = ? LIMIT 1`)
+            .get(
+              ciSnapshotId,
+              row.repository_id,
+              row.pull_request_number,
+              row.intent_head_sha,
+              row.repository_review_config_id,
+              row.repository_policy_digest,
+            ) !== null;
+        const latest = latestCompatibleCiHead();
+        if (!claimedCi || !latest || latest.head_sha.toLowerCase() !== row.intent_head_sha.toLowerCase())
+          return "required CI evidence is no longer current";
+      } else if (row.require_passed_ci === 0) {
+        const open = this.database.sqlite
+          .query<{ head_sha: string }, [string, number]>(`SELECT head_sha FROM review_requests
+            WHERE repository_id = ? AND pull_request_number = ? AND cleared_at IS NULL LIMIT 1`)
+          .get(row.repository_id, row.pull_request_number);
+        const latest = latestCompatibleCiHead();
+        if (
+          latest &&
+          latest.head_sha.toLowerCase() !== row.intent_head_sha.toLowerCase() &&
+          (!open || open.head_sha.toLowerCase() !== row.intent_head_sha.toLowerCase())
+        )
+          return "head changed";
+      }
+    }
+    return "publication authority is no longer current";
   }
 
   deferPublicationReservationV2(

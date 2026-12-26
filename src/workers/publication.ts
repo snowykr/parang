@@ -361,27 +361,50 @@ export async function publishReview(
   const actionKey = publicationActionKeyV2(identity);
   const effectiveBody = action.body ?? dependencies.body;
   const bodyDigest = publicationBodyDigestV2(effectiveBody);
+  const captureCiObservationCursor = (
+    store as PublicationStoreV2 & {
+      captureCiObservationCursor?: (repositoryId: string, pullRequestNumber: number) => string | null;
+    }
+  ).captureCiObservationCursor;
+  const ciSnapshotCursor =
+    dependencies.channel === "review" && typeof captureCiObservationCursor === "function"
+      ? captureCiObservationCursor.call(store, dependencies.repositoryId, dependencies.pr.number)
+      : undefined;
   let fencedTarget: PublicationTarget | undefined;
   const beforePost = (target: PublicationTarget): void => {
     if (dependencies.mutationAllowed?.() === false)
       throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
+    const fenceInput = {
+      intentId: action.intentId,
+      actionId: action.actionId,
+      identityDigest: action.identityDigest,
+      actionKey,
+      bodyDigest,
+      claimToken: reservation.claimToken,
+      publisherUserId,
+      publisherHost,
+      target,
+      ...(ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor }),
+    };
     const fenced = store.withPublicationFenceLock(() => {
       if (dependencies.mutationAllowed?.() === false)
         throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
-      if (
-        !store.fencePublicationV2({
-          intentId: action.intentId,
-          actionId: action.actionId,
-          identityDigest: action.identityDigest,
-          actionKey,
-          bodyDigest,
-          claimToken: reservation.claimToken,
-          publisherUserId,
-          publisherHost,
-          target,
-        })
-      )
-        throw new Error("Publication POST fence rejected");
+      if (!store.fencePublicationV2(fenceInput)) {
+        const reason = (
+          store as PublicationStoreV2 & {
+            publicationFenceRejectionReasonV2?: (input: typeof fenceInput) => string;
+          }
+        ).publicationFenceRejectionReasonV2?.(fenceInput);
+        throw new PublicationFailure(
+          "preflight",
+          reason === undefined
+            ? "Publication POST fence rejected"
+            : reason
+                .replace(/[\u0000-\u001F\u007F]/g, " ")
+                .trim()
+                .slice(0, 300) || "Publication POST fence rejected",
+        );
+      }
       if (dependencies.mutationAllowed?.() === false)
         throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
       return target;

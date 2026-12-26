@@ -243,8 +243,11 @@ class RegistryFixture {
   pendingProbes() {
     return this.probes;
   }
-  listReservations(environmentId?: string) {
-    return this.reservations.filter((row) => !environmentId || row.environmentId === environmentId);
+  listReservations(environmentId?: string, claimToken?: string) {
+    return this.reservations.filter(
+      (row) =>
+        (!environmentId || row.environmentId === environmentId) && (!claimToken || row.claimToken === claimToken),
+    );
   }
   recordHostKeyCandidate(_id: string, _revision: number, candidate: ComputeEnvironment["pinnedHostKey"]) {
     this.environment = { ...this.environment, hostKeyCandidate: candidate };
@@ -6684,6 +6687,150 @@ for (const replayResult of [false, true]) {
     }
   });
 }
+
+test("#459 replayed custody frames do not duplicate pending worktree releases before ACK", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, true, "agent");
+  const custody = new RemoteWorktreeCustody(database);
+  const at = new Date().toISOString();
+  const configJson = JSON.stringify({ connection: environments.connection, pinnedHostKey: environments.pinnedHostKey });
+  database.sqlite
+    .query("UPDATE compute_environment_reservations SET state='RELEASED' WHERE claim_token='attempt'")
+    .run();
+  const retained: Extract<ReviewAgentMessage, { type: "worktree_custody" }>[] = [];
+  for (let index = 0; index < 20; index++) {
+    const attemptId = index === 0 ? "attempt" : `attempt-${index}`;
+    if (index > 0)
+      database.sqlite
+        .query(
+          `INSERT INTO compute_environment_reservations
+          (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,descriptor_digest,started_at,reserved_at,updated_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          attemptId,
+          "job",
+          "remote",
+          2,
+          configJson,
+          "RELEASED",
+          "agent",
+          "incarnation",
+          descriptorDigest,
+          at,
+          at,
+          at,
+        );
+    const message: Extract<ReviewAgentMessage, { type: "worktree_custody" }> = {
+      version: 1,
+      type: "worktree_custody",
+      environmentId: "remote",
+      agentIncarnation: "incarnation",
+      attemptId,
+      descriptorDigest,
+      markerDigest: createHash("sha256").update(`marker:${attemptId}`).digest("hex"),
+      workspaceRoot: "/host-only/workspaces",
+      checkoutName: attemptId,
+      drained: false,
+    };
+    expect(custody.recordHeld(message, attemptId, "incarnation")).toBeTrue();
+    retained.push(message);
+  }
+  const pendingReleaseRows = custody
+    .listHeld("remote")
+    .filter((row) => ["attempt", "attempt-1", "attempt-2"].includes(row.attemptId));
+  expect(pendingReleaseRows).toHaveLength(3);
+  const pendingOperatorReleases = pendingReleaseRows.map((row) => ({
+    row,
+    request: custody.requestRelease("remote", row.custodyId)!,
+  }));
+  let acceptedReads = 0;
+  const f = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      custody,
+      readAcceptedResult: (token) => {
+        acceptedReads++;
+        return repositories.readAcceptedComputeResult(token);
+      },
+    },
+    onMessage: (frame, transport) => {
+      if (frame.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+    },
+  });
+  const releaseFrames = (transport: TransportFixture) =>
+    transport.messages.filter(
+      (message): message is Extract<ReviewAgentMessage, { type: "worktree_release" }> =>
+        message.type === "worktree_release",
+    );
+  try {
+    await f.manager.poll();
+    await until(() => f.transports.length === 1 && releaseFrames(f.transports[0]!).length === 3);
+    const transport = f.transports[0]!;
+    expect(
+      releaseFrames(transport)
+        .map((frame) => frame.requestId)
+        .sort(),
+    ).toEqual(pendingOperatorReleases.map(({ request }) => request.requestId).sort());
+
+    const readsBeforeReplay = acceptedReads;
+    const replayFrames = retained.slice(3, 15);
+    expect(replayFrames).toHaveLength(12);
+    transport.emitBatch(replayFrames);
+    await Bun.sleep(50);
+    for (const { request } of pendingOperatorReleases)
+      expect(releaseFrames(transport).filter((frame) => frame.requestId === request.requestId)).toHaveLength(1);
+    expect(acceptedReads - readsBeforeReplay).toBeLessThanOrEqual(retained.length * 2);
+
+    const newRow = custody.listHeld("remote").find((row) => row.state === "HELD")!;
+    const newRequest = custody.requestRelease("remote", newRow.custodyId)!;
+    transport.emit(replayFrames[0]!);
+    await until(() => releaseFrames(transport).some((frame) => frame.requestId === newRequest.requestId));
+    await Bun.sleep(20);
+    for (const { request } of pendingOperatorReleases)
+      expect(releaseFrames(transport).filter((frame) => frame.requestId === request.requestId)).toHaveLength(1);
+    expect(releaseFrames(transport).filter((frame) => frame.requestId === newRequest.requestId)).toHaveLength(1);
+
+    await transport.close();
+    await Bun.sleep(10);
+    await f.manager.poll();
+    await until(() => f.transports.length === 2);
+    const replacement = f.transports[1]!;
+    const expectedReleases = [
+      ...pendingOperatorReleases.map(({ row, request }) => ({ row, requestId: request.requestId })),
+      { row: newRow, requestId: newRequest.requestId },
+    ];
+    await until(() => releaseFrames(replacement).length === expectedReleases.length);
+    await Bun.sleep(20);
+    for (const { row, requestId } of expectedReleases) {
+      const frames = releaseFrames(replacement).filter((frame) => frame.requestId === requestId);
+      expect(frames).toHaveLength(1);
+      expect(frames[0]).toMatchObject({
+        type: "worktree_release",
+        environmentId: "remote",
+        agentIncarnation: "incarnation",
+        attemptId: row.attemptId,
+        descriptorDigest,
+        markerDigest: row.markerDigest,
+        requestId,
+      });
+    }
+
+    replacement.emitBatch(
+      releaseFrames(replacement).map((frame) => ({
+        ...frame,
+        type: "worktree_release_ack" as const,
+        outcome: "reclaimed" as const,
+        drained: true,
+      })),
+    );
+    await until(() => custody.pendingReleases("remote", "incarnation", hello.agentId).length === 0);
+    expect(custody.listHeld("remote")).toHaveLength(retained.length - expectedReleases.length);
+  } finally {
+    await f.manager.stop();
+    database.close();
+  }
+});
 
 for (const defect of [
   "negative",
@@ -14736,5 +14883,174 @@ test("#310 late successful periodic reconcile from a removed session cannot repu
     await manager.stop();
     clock.mockRestore();
     database.close();
+  }
+});
+
+test("single-attempt frame bursts avoid full reservation scans while observation and authorization keep advancing", async () => {
+  const active = new Set(Array.from({ length: 10 }, (_, index) => `attempt-${index}`));
+  const retainedCount = 2_000;
+  const custodyCalls: string[] = [];
+  const custody = {
+    recordHeldOutcome(message: Extract<ReviewAgentMessage, { type: "worktree_custody" }>, claimToken: string) {
+      custodyCalls.push(
+        `${message.environmentId}:${message.agentIncarnation}:${claimToken}:${message.descriptorDigest}`,
+      );
+      return "rejected" as const;
+    },
+    listHeld: () => [],
+    pendingReleases: () => [],
+    acknowledgeRelease: () => false,
+    queueAcceptedRelease: () => {},
+  } as unknown as NonNullable<ComputeSessionManagerOptions["custody"]>;
+  const f = fixture({
+    options: {
+      custody,
+      livenessTimeoutMs: 100_000,
+      responseTimeoutMs: 2_000,
+      hasLiveClaim: (_jobId, claimToken) => active.has(claimToken),
+    },
+  });
+  const abort = new AbortController();
+  const completions: Promise<unknown>[] = [];
+  try {
+    await f.manager.poll();
+    await until(() => f.registry.environment.status === "ready");
+    const source: RetainedRepositoryEvidence = {
+      attemptId: "source",
+      generationId: "generation",
+      gitDir: "/not-used",
+      graph: { headSha: "1".repeat(40), baseSha: "2".repeat(40), mergeBaseSha: "1".repeat(40) },
+    };
+    for (const attemptId of active) {
+      f.registry.reserve(attemptId, "RESERVED");
+      const completion = f.manager.execute({ ...computeInput(source, abort.signal), attemptId });
+      void completion.catch(() => {});
+      completions.push(completion);
+    }
+    await until(
+      () =>
+        f.registry.reservations
+          .filter((row) => active.has(row.claimToken))
+          .every((row) => row.state === "DISPATCHING") &&
+        f.transports[0]!.messages.filter((message) => message.type === "direct_prepare").length === active.size,
+    );
+    for (let index = 0; index < retainedCount; index += 1)
+      f.registry.reserve(`retained-${index}`, "RELEASED", descriptorDigest);
+    const activeDigest = new Map(
+      f.registry.reservations
+        .filter((row) => active.has(row.claimToken))
+        .map((row) => [row.claimToken, row.descriptorDigest!] as const),
+    );
+    let fullHistoryScans = 0;
+    const originalListReservations = f.registry.listReservations.bind(f.registry) as (
+      environmentId?: string,
+      claimToken?: string,
+    ) => readonly ComputeReservation[];
+    f.registry.listReservations = ((environmentId?: string, ...scope: unknown[]) => {
+      const rows = originalListReservations(environmentId, scope[0] as string | undefined);
+      if (scope[0] === undefined && rows.length >= retainedCount) fullHistoryScans += 1;
+      return rows;
+    }) as typeof f.registry.listReservations;
+    const custodyFrame = (
+      attemptId: string,
+      overrides: Partial<{
+        environmentId: string;
+        agentIncarnation: string;
+        descriptorDigest: string;
+        checkoutName: string;
+      }> = {},
+    ): Extract<ReviewAgentMessage, { type: "worktree_custody" }> => ({
+      version: 1,
+      type: "worktree_custody",
+      environmentId: "remote",
+      agentIncarnation: "incarnation",
+      attemptId,
+      descriptorDigest: activeDigest.get(attemptId) ?? descriptorDigest,
+      markerDigest: "c".repeat(64),
+      workspaceRoot: "/authenticated/workspaces",
+      checkoutName: `checkout-${attemptId}`,
+      drained: false,
+      ...overrides,
+    });
+    const heartbeatFrame = (
+      attemptId: string,
+      supervisorSequence: number,
+      overrides: Partial<{ descriptorDigest: string; agentIncarnation: string }> = {},
+    ): Extract<ReviewAgentMessage, { type: "heartbeat" }> => ({
+      version: 1,
+      type: "heartbeat",
+      attemptId,
+      descriptorDigest: activeDigest.get(attemptId) ?? descriptorDigest,
+      agentIncarnation: "incarnation",
+      supervisorSequence,
+      authorizationRemainingMs: 30_000,
+      ...overrides,
+    });
+    const burst: ReviewAgentMessage[] = [
+      custodyFrame("missing-claim"),
+      custodyFrame("attempt-0", { descriptorDigest: "f".repeat(64) }),
+      custodyFrame("attempt-1", { environmentId: "other" }),
+      custodyFrame("attempt-2", { agentIncarnation: "other-incarnation" }),
+    ];
+    for (let index = 0; index < 200; index += 1)
+      burst.push(custodyFrame(`attempt-${index % active.size}`, { checkoutName: `checkout-${index}` }));
+    for (const attemptId of active) burst.push(heartbeatFrame(attemptId, 1));
+    burst.push(
+      heartbeatFrame("attempt-0", 1),
+      heartbeatFrame("attempt-1", 1, { descriptorDigest: "f".repeat(64) }),
+      heartbeatFrame("attempt-2", 1, { agentIncarnation: "other-incarnation" }),
+      heartbeatFrame("missing-claim", 1),
+    );
+    f.transports[0]!.emitBatch(burst);
+    const authorizations = () =>
+      f.transports[0]!.messages.filter(
+        (message): message is Extract<ReviewAgentMessage, { type: "authorize" }> => message.type === "authorize",
+      );
+    await until(
+      () => custodyCalls.length >= 200 && f.heartbeats.length >= active.size && authorizations().length >= active.size,
+    );
+    expect(fullHistoryScans).toBe(0);
+    expect(custodyCalls).toHaveLength(200);
+    expect(custodyCalls.every((entry) => active.has(entry.split(":")[2]!))).toBeTrue();
+    expect([...f.heartbeats].sort()).toEqual([...active].sort());
+    expect(authorizations()).toHaveLength(active.size);
+    expect(
+      authorizations().every(
+        (message) =>
+          active.has(message.attemptId) &&
+          message.supervisorSequence === 1 &&
+          message.authorizationMs === REVIEW_AGENT_MAX_AUTHORIZATION_MS,
+      ),
+    ).toBeTrue();
+
+    const readyObservations = () => f.registry.observations.filter((observation) => observation.status === "ready");
+    const beforeObservation = readyObservations().at(-1);
+    if (!beforeObservation) throw new Error("Expected a ready SSH observation");
+    await Bun.sleep(5);
+    await f.manager.poll();
+    const afterObservation = readyObservations().at(-1);
+    expect(afterObservation).toBeDefined();
+    expect(Date.parse(afterObservation!.heartbeatAt)).toBeGreaterThan(Date.parse(beforeObservation.heartbeatAt));
+    expect(f.registry.environment.status).toBe("ready");
+
+    const priorHeartbeats = f.heartbeats.length;
+    const priorAuthorizations = authorizations().length;
+    fullHistoryScans = 0;
+    f.transports[0]!.emitBatch([...active].map((attemptId) => heartbeatFrame(attemptId, 2)));
+    await until(
+      () =>
+        f.heartbeats.length === priorHeartbeats + active.size &&
+        authorizations().length === priorAuthorizations + active.size,
+    );
+    expect(fullHistoryScans).toBe(0);
+    expect(
+      authorizations()
+        .slice(-active.size)
+        .every((message) => message.supervisorSequence === 2),
+    ).toBeTrue();
+  } finally {
+    abort.abort();
+    await f.manager.stop();
+    await Promise.allSettled(completions);
   }
 });

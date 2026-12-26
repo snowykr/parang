@@ -518,12 +518,19 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     }
     await new Promise<void>((resolve) => {
       const bridge = socket!;
+      const closeBridge = (): void => {
+        bridge.destroy();
+      };
+      process.stdin.on("error", closeBridge);
+      process.stdout.on("error", closeBridge);
       process.stdin.pipe(bridge);
       bridge.pipe(process.stdout);
-      bridge.on("error", () => bridge.destroy());
+      bridge.on("error", closeBridge);
       bridge.on("close", () => {
         process.stdin.unpipe(bridge);
         process.stdin.pause();
+        process.stdin.destroy();
+        bridge.unpipe(process.stdout);
         resolve();
       });
     });

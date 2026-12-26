@@ -7416,3 +7416,109 @@ test("an upgraded resident drops the old bundle spool and still replays a retain
     journal.close();
   }
 });
+
+test("#456 pipe-held past attachment is reaped without disturbing a live successor or its running attempt", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  let executionSignal: AbortSignal | undefined;
+  const { resident, peer: orphan } = await fixture(
+    async ({ signal }) => {
+      executionSignal = signal;
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async () => {},
+    },
+  );
+  try {
+    // The controller that owned this attachment is gone, but a stale SSH pipe
+    // still holds the attach process's stdio open. No EOF or close ever reaches
+    // the resident, so its socket stays open and silent after the last frame.
+    orphan.send({ version: 1, type: "reconcile", attempts: [] });
+    await orphan.next("reconcile_ack");
+
+    // A later controller attaches normally, authenticates, and starts work.
+    const active = new Peer(resident.socketPath);
+    await active.next("hello");
+    const base = directDescriptor("orphan-successor");
+    const d: ReviewAttemptDescriptor = {
+      ...base,
+      deadlineMs: Date.now() + 1_200_000,
+      limits: { ...base.limits, timeoutMs: 900_000, authorizationMs: 300_000 },
+    };
+    const identity = {
+      attemptId: d.attemptId,
+      descriptorDigest: reviewAttemptDescriptorDigest(d),
+    };
+    const sync = async () => {
+      active.send({ version: 1, type: "reconcile", attempts: [identity] });
+      expect((await active.next("reconcile_ack")).attempts[0]).toMatchObject({
+        ...identity,
+        state: "running",
+      });
+    };
+    active.send({
+      version: 1,
+      type: "direct_prepare",
+      descriptor: d,
+      descriptorDigest: identity.descriptorDigest,
+    });
+    expect(await active.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    active.send({
+      version: 1,
+      type: "direct_start",
+      descriptor: d,
+      descriptorDigest: identity.descriptorDigest,
+    });
+    expect(await active.next("start_ack")).toMatchObject({ ...identity, state: "running" });
+    await sync();
+
+    // A healthy controller reconciles at least every 10 s and extends its
+    // authority lease while the attempt runs. Ten minutes without any frame
+    // is far beyond the controller's liveness contract yet bounded.
+    const orphanReapBoundMs = 600_000;
+    for (let elapsed = 10_000; elapsed <= orphanReapBoundMs && !orphan.socket.destroyed; elapsed += 10_000) {
+      clock = elapsed;
+      await sync();
+      resident.tick();
+      if (orphan.socket.destroyed) break;
+      const heartbeat = await active.next("heartbeat");
+      active.send({
+        version: 1,
+        type: "authorize",
+        ...identity,
+        agentIncarnation: d.agentIncarnation,
+        authorizationMs: 300_000,
+        supervisorSequence: heartbeat.supervisorSequence,
+      });
+      await sync();
+    }
+    const orphanClosed = orphan.socket.destroyed
+      ? true
+      : await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(orphan.socket.destroyed), 500);
+          orphan.socket.once("close", () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
+        });
+
+    expect(executionSignal?.aborted).toBe(false);
+    expect(active.socket.destroyed).toBe(false);
+    expect(orphanClosed).toBe(true);
+    expect(
+      active.received.some((message) => message.type === "cancel_ack" && message.attemptId === identity.attemptId),
+    ).toBe(false);
+
+    finish.resolve();
+    const result = await active.next("result");
+    expect(result).toMatchObject(identity);
+    expect(active.socket.destroyed).toBe(false);
+  } finally {
+    finish.resolve();
+  }
+}, 20_000);
