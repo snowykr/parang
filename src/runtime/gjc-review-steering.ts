@@ -248,7 +248,7 @@ export const steeringMessages = {
       })
       .join(
         " ",
-      )} Re-read the file at that admitted revision and quote it exactly, or correct the path or revision. Change only those findings' evidence and return the full JSON object as your final message.`,
+      )} Re-read the file at that admitted revision and quote it exactly, or correct the path or revision. Change only the listed findings' evidence and corresponding attribution witnesses. Keep every claim, disposition and other finding intact; do not withdraw findings. Return the full JSON object as your final message.`,
   adjudication: (candidates: readonly string[], dispositions: readonly ReviewCandidateDisposition[] = []): string =>
     `${HOST} Consequential critic candidate(s) ${candidates.join(
       ", ",
@@ -262,5 +262,5 @@ export const steeringMessages = {
   restoration: (confirmed: readonly ReviewCandidateDisposition[]): string =>
     `${HOST} Your corrected result changed the findings or verdict beyond the permitted restoration. ${restorationInstructions(confirmed)} Return the full JSON object as your final message.`,
   substance: (baseline: ReviewSubstance): string =>
-    `${HOST} Your corrected result changed the findings or verdict of your earlier result (${baseline.count} findings, ${baseline.blocking} blocking${baseline.checked && baseline.verdict ? `, verdict ${baseline.verdict}` : ""}). Restore every earlier finding with its severity, blocking and axes${baseline.checked ? " and the earlier verdict" : ""}, keep only the requested corrections, and return the full JSON object as your final message.`,
+    `${HOST} Your corrected result changed the findings or verdict of your earlier result (${baseline.count} findings, ${baseline.blocking} blocking${baseline.checked && baseline.verdict ? `, verdict ${baseline.verdict}` : ""}). Restore every earlier finding with its severity, blocking and axes${baseline.checked ? " and the earlier verdict, preserving each original claim and every witness not targeted for repair" : ""}, keep only the requested corrections, and return the full JSON object as your final message.`,
 };

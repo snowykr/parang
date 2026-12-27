@@ -496,17 +496,18 @@ export async function runReviewProcess(
             mergeBaseSha: attributionMetadata.mergeBaseSha,
             signal: evidenceAborter.signal,
           };
-    // A repair may change only what it was asked to fix: the findings' count and
-    // dispositions and the verdict stay those of the first result that passed the
-    // result check. Before one does, only the finding count of the first readable
-    // JSON is kept, unless the rule that failed was that list's own bound.
+    // Before the first checked analysis, only rawSubstance's floors apply.
+    // Format retries never reset the pending checked repair or its permissions.
     let baseline: ReviewSubstance | undefined;
-    // Attribution repair is narrower than the generic result/citation repair:
-    // each failed candidate gets one chance to replace its witness or withdraw.
+    let pendingEvidenceCorrection:
+      | { readonly previous: NativeReviewAnalysis; readonly failedIndices: readonly number[] }
+      | undefined;
+    // A corrected site may survive as a new defect. Its later removal cannot
+    // prove the original consequential finding pre-existing. Carry indices
+    // through accepted permutations, witness changes and restorations only.
+    let movedConsequential = new Set<number>();
     const attributionSteered = new Set<string>();
     let attributionNarrativeRebuild = false;
-    // A correction can establish a new defect at another site, but cannot
-    // refute the original unproven consequential finding by replacing it.
     let attributionUnprovenWithdrawn = false;
     let pendingAttributionCorrection:
       | {
@@ -614,28 +615,30 @@ export async function runReviewProcess(
           fail: failWith("Review analysis result failed the host result check"),
         };
       }
+      const nextMoved = new Set<number>();
+      const carryMoved = (before: number, after: number): void => {
+        if (movedConsequential.has(before)) nextMoved.add(after);
+      };
       if (pendingAttributionCorrection !== undefined) {
-        const changedSites = new Set<number>();
+        const unproven = new Set(pendingAttributionCorrection.unprovenConsequentialIndices);
         const correction = matchAttributionCorrection(
           pendingAttributionCorrection.previous,
           checked.analysis,
           pendingAttributionCorrection.failedIndices,
-          (index) => changedSites.add(index),
+          (before, after, changed) => {
+            carryMoved(before, after);
+            if (changed && unproven.has(before)) nextMoved.add(after);
+          },
         );
-        if (
-          correction.ok &&
-          pendingAttributionCorrection.unprovenConsequentialIndices.some(
-            (index) => correction.withdrawnIndices.includes(index) || changedSites.has(index),
-          )
-        )
-          attributionUnprovenWithdrawn = true;
         if (!correction.ok) {
           if (attributionUnprovenWithdrawn && checked.analysis.verdict === "APPROVED") failUnprovenApproval();
           steering.unresolved = "attribution";
           throw new Error("Review attribution correction changed an unrelated finding or added a finding");
         }
-        if (checked.analysis.findings.length < pendingAttributionCorrection.previous.findings.length)
-          attributionNarrativeRebuild = true;
+        if (correction.withdrawnIndices.some((index) => unproven.has(index) || movedConsequential.has(index)))
+          attributionUnprovenWithdrawn = true;
+        movedConsequential = nextMoved;
+        if (correction.withdrawnIndices.length > 0) attributionNarrativeRebuild = true;
         pendingAttributionCorrection = undefined;
         baseline = analysisSubstance(checked.analysis);
       }
@@ -662,8 +665,10 @@ export async function runReviewProcess(
             pendingRestoration.requested,
             confirmed,
             pendingRestoration.matches,
+            carryMoved,
           )
         ) {
+          movedConsequential = nextMoved;
           pendingAdjudicationRestoration = undefined;
           baseline = analysisSubstance(checked.analysis);
         } else {
@@ -671,6 +676,20 @@ export async function runReviewProcess(
           // when every requested candidate was refuted.
           invalidRestoration = baseline ?? analysisSubstance(pendingRestoration.previous);
         }
+      }
+      const evidenceRepair = pendingEvidenceCorrection;
+      if (evidenceRepair !== undefined) {
+        const correction = matchAttributionCorrection(
+          evidenceRepair.previous,
+          checked.analysis,
+          evidenceRepair.failedIndices,
+          (before, after, changed) => {
+            carryMoved(before, after);
+            if (changed && consequentialFinding(evidenceRepair.previous.findings[before]!)) nextMoved.add(after);
+          },
+        );
+        if (!correction.ok || correction.withdrawnIndices.length > 0)
+          invalidRestoration = analysisSubstance(evidenceRepair.previous);
       }
       const substance = analysisSubstance(checked.analysis);
       const changedBaseline =
@@ -696,14 +715,20 @@ export async function runReviewProcess(
           : steeringMessages.substance(changedBaseline);
         return { reason: "substance", message, fail };
       }
+      if (evidenceRepair !== undefined) {
+        movedConsequential = nextMoved;
+        pendingEvidenceCorrection = undefined;
+      }
       if (!baseline?.checked) baseline = substance;
       const rejected = await rejectedEvidence(checked.analysis, readEvidence);
-      if (rejected.length > 0)
+      if (rejected.length > 0) {
+        pendingEvidenceCorrection = { previous: checked.analysis, failedIndices: rejected };
         return {
           reason: "evidence",
           message: steeringMessages.evidence(checked.analysis, rejected),
           fail: failWith("Review analysis finding evidence does not match the admitted source"),
         };
+      }
       const adjudication = criticEvidence.adjudicationStatus(checked.analysis);
       const requireCounterchecks = (missing: readonly string[]): Step => {
         if (missing.length > 0 && steering.byReason.adjudication === 0) {
@@ -857,7 +882,11 @@ export async function runReviewProcess(
           "regenerated_result_invalid",
           "Filtered review analysis was not serialized for handoff",
         );
-      if (attributionUnprovenWithdrawn && finalized.analysis.verdict === "APPROVED") failUnprovenApproval();
+      if (
+        finalized.analysis.verdict === "APPROVED" &&
+        (attributionUnprovenWithdrawn || classification.failures.some(({ index }) => movedConsequential.has(index)))
+      )
+        failUnprovenApproval();
       return { text: finalized.text };
     };
     lastAssistant = undefined;

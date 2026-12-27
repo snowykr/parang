@@ -389,7 +389,7 @@ export function matchAttributionCorrection(
   previous: NativeReviewAnalysis,
   next: NativeReviewAnalysis,
   failedIndices: readonly number[],
-  onSiteChange?: (previousIndex: number) => void,
+  onMatch?: (previousIndex: number, nextIndex: number, siteChanged: boolean) => void,
 ): AttributionCorrectionMatch {
   if (previous.headSha !== next.headSha || previous.baseSha !== next.baseSha)
     return { ok: false, reason: "unrelated_finding_changed" };
@@ -416,7 +416,7 @@ export function matchAttributionCorrection(
   }
   const nextExact = next.findings.map((finding) => canonicalizeJson(finding as unknown as JsonValue));
   const matchedNext = new Array<boolean>(next.findings.length).fill(false);
-  const usedPrevious = new Set<number>();
+  const matchedPrevious = new Map<number, number>();
   const consumeExact = (pool: Map<string, number[]>): void => {
     for (const [index, exact] of nextExact.entries()) {
       if (matchedNext[index]) continue;
@@ -424,7 +424,7 @@ export function matchAttributionCorrection(
       const previousIndex = indexes?.shift();
       if (previousIndex === undefined) continue;
       matchedNext[index] = true;
-      usedPrevious.add(previousIndex);
+      matchedPrevious.set(previousIndex, index);
     }
   };
   consumeExact(exactNonEligible);
@@ -448,9 +448,9 @@ export function matchAttributionCorrection(
   }
   const previousGroups = new Map<string, number[]>();
   for (const [index, key] of previousKeys.entries()) {
-    if (!usedPrevious.has(index)) appendIndex(previousGroups, key, index);
+    if (!matchedPrevious.has(index)) appendIndex(previousGroups, key, index);
   }
-  const changedSites: number[] = [];
+  const changedSites = new Set<number>();
   for (const [key, remainingNext] of nextGroups) {
     const remainingPrevious = previousGroups.get(key) ?? [];
     if (remainingPrevious.length === 0)
@@ -478,16 +478,16 @@ export function matchAttributionCorrection(
       before.endLine !== after.endLine ||
       before.quote !== after.quote
     )
-      changedSites.push(previousIndex);
-    usedPrevious.add(previousIndex);
+      changedSites.add(previousIndex);
+    matchedPrevious.set(previousIndex, remainingNext[0]!);
   }
   const withdrawnIndices: number[] = [];
   for (let index = 0; index < previous.findings.length; index += 1) {
-    if (usedPrevious.has(index)) continue;
+    if (matchedPrevious.has(index)) continue;
     if (!eligible.has(index)) return { ok: false, reason: "unrelated_finding_withdrawn" };
     withdrawnIndices.push(index);
   }
-  for (const index of changedSites) onSiteChange?.(index);
+  for (const [before, after] of matchedPrevious) onMatch?.(before, after, changedSites.has(before));
   return { ok: true, withdrawnIndices };
 }
 
@@ -513,6 +513,7 @@ export function checkAdjudicationRestoration(
   requested: readonly string[],
   confirmedRestorations: readonly AdjudicationCandidateMatch[],
   previousMatches: readonly AdjudicationCandidateMatch[],
+  onMatch?: (previousIndex: number, nextIndex: number) => void,
 ): boolean {
   if (previous.headSha !== next.headSha || previous.baseSha !== next.baseSha) return false;
   const requestedKeys = new Set(requested);
@@ -549,7 +550,7 @@ export function checkAdjudicationRestoration(
     if (indexes) indexes.push(match.findingIndex);
     else previousByCandidate.set(match.candidate, [match.findingIndex]);
   }
-  const previousRemoved = new Set<number>();
+  const previousRemoved = new Map<number, number>();
   for (const candidate of restoredCandidates) {
     const indexes = previousByCandidate.get(candidate) ?? [];
     // Absent is a dismissed candidate; one is a downgraded candidate. Ambiguous
@@ -557,20 +558,26 @@ export function checkAdjudicationRestoration(
     if (indexes.length > 1) return false;
     if (indexes.length === 1) {
       if (previousRemoved.has(indexes[0]!)) return false;
-      previousRemoved.add(indexes[0]!);
+      const restored = confirmedRestorations.find((match) => match.candidate === candidate)!;
+      previousRemoved.set(indexes[0]!, restored.findingIndex);
     }
   }
   const canonical = (finding: NativeReviewAnalysis["findings"][number]) =>
     canonicalizeJson(finding as unknown as JsonValue);
-  const before = previous.findings
-    .filter((_, index) => !previousRemoved.has(index))
-    .map(canonical)
-    .sort();
-  const after = next.findings
-    .filter((_, index) => !nextRemoved.has(index))
-    .map(canonical)
-    .sort();
-  return before.length === after.length && before.every((value, index) => value === after[index]);
+  const remaining = new Map<string, number[]>();
+  for (const [index, finding] of next.findings.entries()) {
+    if (!nextRemoved.has(index)) appendIndex(remaining, canonical(finding), index);
+  }
+  if (previous.findings.length - previousRemoved.size !== next.findings.length - nextRemoved.size) return false;
+  const matches = new Map(previousRemoved);
+  for (const [index, finding] of previous.findings.entries()) {
+    if (previousRemoved.has(index)) continue;
+    const matched = remaining.get(canonical(finding))?.shift();
+    if (matched === undefined) return false;
+    matches.set(index, matched);
+  }
+  for (const [before, after] of matches) onMatch?.(before, after);
+  return true;
 }
 
 function boundedText(value: string, maximum: number): string {

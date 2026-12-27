@@ -2849,6 +2849,59 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+function runUnrelatedEvidenceCorrection(retryBlocker: Finding) {
+  const upgraded = movedSiteNewCandidate();
+  const candidate: Finding = { ...upgraded, severity: "P2", blocking: false };
+  const corrected = finding("  return a - b;", { severity: "P2", blocking: false });
+  const misquoted = { ...corrected, evidence: { ...corrected.evidence, quote: "  return a + b;" } };
+  const retry = { text: analysis([retryBlocker, corrected]) };
+  return runRealReview(
+    [initialTask, awaitCritics, { text: analysis([upgraded, misquoted]) }, retry, retry],
+    (axis, toolResults, call, user) =>
+      axis === "A6"
+        ? toolResults.length === 0
+          ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+          : submitted
+        : yieldingCritic(axis, toolResults, call, user),
+    undefined,
+    undefined,
+    {
+      fixtureFiles: {
+        ...PROVEN_MOVE_FIXTURE,
+        head: { ...PROVEN_MOVE_FIXTURE.head, "src/new.ts": MOVED_SITE_NEW },
+      },
+    },
+  );
+}
+
+test.concurrent(
+  "#272 evidence correction: fixing a P2 quote cannot replace a valid upgraded P1 with a pre-existing move",
+  async () => {
+    const result = await runUnrelatedEvidenceCorrection(movedSiteLibFinding("A6"));
+    const messages = steeringSent(result);
+    expect(messages[0]).toContain("findings[1] quotes text not present in src/app.ts at head");
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered(messages.length === 1 ? { evidence: 1 } : { evidence: 1, substance: 1 }, "substance"),
+    );
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272 evidence correction: correcting only the P2 quote preserves the valid upgraded P1",
+  async () => {
+    const upgraded = movedSiteNewCandidate();
+    const result = await runUnrelatedEvidenceCorrection(upgraded);
+    const corrected = finding("  return a - b;", { severity: "P2", blocking: false });
+    expectAdmitted(result, 0, null, failures(), steered({ evidence: 1 }), analysis([upgraded, corrected]));
+    expect(steeringSent(result)[0]).toContain("findings[1] quotes text not present in src/app.ts at head");
+  },
+  RUN_TIMEOUT,
+);
+
 function runUpgradedSiteTransfer(retry: Finding) {
   const upgraded = movedSiteNewCandidate();
   // Only the anchor is wrong; the coordinator's P1 still cites a valid new failure site.
