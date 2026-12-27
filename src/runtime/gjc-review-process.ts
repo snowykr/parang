@@ -3,7 +3,7 @@
 import "./review-process-hardening.js";
 import { closeSync, ftruncateSync, openSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "@gajae-code/ai/core";
+import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore, type Tool } from "@gajae-code/ai/core";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { setProjectDir } from "@gajae-code/utils/dirs";
@@ -43,7 +43,11 @@ import {
   ReviewCriticEvidence,
   ReviewCriticEvidenceError,
 } from "./gjc-review-evidence.js";
-import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
+import {
+  GJC_REVIEW_EXECUTION_POLICY,
+  INITIAL_CRITIC_TASK_POLICY,
+  REVIEW_CONFIG_EXIT_CODE,
+} from "./gjc-review-policy.js";
 import {
   REVIEW_CREDENTIAL_HEADER,
   type ReviewCredentialSnapshot,
@@ -229,6 +233,38 @@ function attributionCheckSteeringMessage(targets: readonly AttributionConfirmati
     )}. In ONE task call, launch a fresh independent critic attribution check for each listed witness digest only: agent critic, a distinct task id per digest, explicit inheritContext none, and an assignment whose first line is exactly one of those \`attribution-check <64-character hex witnessDigest>\` lines. After that first line, include only that candidate's current evidence and attribution witness as inspection instructions so the fresh critic can investigate it independently. Do not resume or steer an earlier critic. Keep the current analysis completely unchanged: do not add, remove, or edit any finding, evidence, attribution, narrative or verdict, and do not submit hostConfirmation. Await every check, ${RETURN}`;
 }
 
+// Agent-core normalizes the SDK's task Zod schema to JSON Schema before streamFn.
+// Copy only the advertised paths, never the execution schema or returned arguments.
+function advertiseIndependentCritics(tool: Tool): Tool {
+  if (tool.name !== "task") return tool;
+  const parameters = tool.parameters as {
+    properties: { context?: unknown; tasks: { items: { properties: Record<string, unknown>; required: string[] } } };
+    required: string[];
+  };
+  const properties = { ...parameters.properties };
+  const { description, omittedTopLevelField, requiredTaskField, inheritContext } = INITIAL_CRITIC_TASK_POLICY;
+  delete properties[omittedTopLevelField];
+  const { tasks } = properties;
+  const { items } = tasks;
+  properties.tasks = {
+    ...tasks,
+    items: {
+      ...items,
+      properties: { ...items.properties, [requiredTaskField]: { type: "string", enum: [inheritContext] } },
+      required: [...new Set([...items.required, requiredTaskField])],
+    },
+  };
+  return {
+    ...tool,
+    description,
+    parameters: {
+      ...parameters,
+      properties,
+      required: parameters.required.filter((key) => key !== omittedTopLevelField),
+    },
+  };
+}
+
 export async function runReviewProcess(
   preset: string,
   prompt: string,
@@ -319,6 +355,12 @@ export async function runReviewProcess(
     () => session.getSubagentLifecycleStatuses(),
     (axes) => diagnostics?.observeAcceptedAxes(axes),
   );
+  const priorStream = session.agent.streamFn;
+  const reviewStream: typeof priorStream = (model, context, options) => {
+    if (!criticEvidence.initialCohortPending() || !context.tools) return priorStream(model, context, options);
+    return priorStream(model, { ...context, tools: context.tools.map(advertiseIndependentCritics) }, options);
+  };
+  session.agent.streamFn = reviewStream;
   // Across the whole review, steer/resume/pause/cancel are forbidden for the coordinator:
   // before the initial required-axis cohort qualifies they would interfere with initial
   // critics, and afterwards they could manipulate an independent check child. A
@@ -944,6 +986,7 @@ export async function runReviewProcess(
     if (checkpointTimer) clearInterval(checkpointTimer);
     if (watchdogTimer) clearInterval(watchdogTimer);
     for (const unsubscribe of unsubscribers) unsubscribe();
+    if (session.agent.streamFn === reviewStream) session.agent.streamFn = priorStream;
     if (session.agent.beforeToolCall === vetoSubagentControl) {
       if (priorBeforeToolCall) session.agent.beforeToolCall = priorBeforeToolCall;
       else delete session.agent.beforeToolCall;

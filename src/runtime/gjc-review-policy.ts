@@ -1,3 +1,5 @@
+import { REVIEW_AXES } from "../review/axes.js";
+
 /** SDK-enforced tool policy shared by the host policy identity and analysis subprocess. */
 export const GJC_REVIEW_EXECUTION_POLICY = Object.freeze({
   spawns: "critic",
@@ -15,6 +17,17 @@ export const GJC_REVIEW_EXECUTION_POLICY = Object.freeze({
   contextFiles: [],
   promptTemplates: [],
   slashCommands: [],
+});
+
+/** Model-facing task contract until the initial cohort succeeds, not SDK session options. */
+export const INITIAL_CRITIC_TASK_POLICY = Object.freeze({
+  description: `Launch independent review critics with agent "critic". Initially use ONE batch with task IDs exactly ${REVIEW_AXES.join(", ")}, one critic per axis.
+If the initial call scheduled nothing, correct it and resubmit the full batch. Once scheduled, relaunch only missing axes with no running critic or accepted submission, including failed starts, in one batch. Use fresh critics with the same axis IDs (at most two replacements per axis).
+Set inheritContext to "none" on every task. Omit top-level context entirely. Give each critic a separate, self-contained assignment with the original review facts and its axis scope, never another critic's conclusions. Require yield.result.data.
+For more than 4 tasks include spawnPlan with whyParallel, whyNotLocal, independence, expectedReceiptShape and maxInlineTokens. Use subagent await for running critics until all settle.`,
+  omittedTopLevelField: "context",
+  requiredTaskField: "inheritContext",
+  inheritContext: "none",
 });
 
 /**

@@ -285,6 +285,44 @@ function codexEvents(turn: Turn, options: { reasoning?: string; delta?: number }
 const codexResponse = (events: CodexEvent[]) =>
   new Response(events.map(sse).join(""), { headers: { "content-type": "text/event-stream" } });
 
+type WireSchema = {
+  properties?: Record<string, WireSchema>;
+  required?: string[];
+  items?: WireSchema;
+  type?: string | string[];
+  enum?: unknown[];
+  const?: unknown;
+  anyOf?: WireSchema[];
+};
+
+/** Keep only fixed observations, never the provider's tool definitions. */
+function taskWire(tools: unknown) {
+  const list = Array.isArray(tools) ? tools : [];
+  const matches = list.filter((tool) => tool.type === "function" && tool.name === "task");
+  const task = matches.length === 1 ? matches[0] : undefined;
+  const root = task?.parameters as WireSchema | undefined;
+  const fields = root?.properties;
+  const item = fields?.tasks?.items;
+  const inherit = item?.properties?.inheritContext;
+  const required = item?.required?.includes("inheritContext") ?? false;
+  const noneOnly = (schema: WireSchema): boolean => {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (types.some((type) => type !== undefined && type !== "string")) return false;
+    if (schema.anyOf) return schema.anyOf.length > 0 && schema.anyOf.every(noneOnly);
+    const choices = schema.enum ?? [schema.const];
+    return choices.length > 0 && choices.every((choice) => choice === "none");
+  };
+  return {
+    launch: Boolean(
+      fields?.agent && fields.spawnPlan && fields.tasks?.type === "array" && item?.properties?.assignment,
+    ),
+    context: Object.hasOwn(fields ?? {}, "context"),
+    requiresContext: root?.required?.includes("context") ?? false,
+    sharedInstructions: /`context`|<context-fmt>/i.test(task?.description ?? ""),
+    independent: inherit === undefined ? !required : required && noneOnly(inherit),
+  };
+}
+
 /** The parts of a request the script reads, from either protocol's body. */
 function scriptedRequest(protocol: Protocol, body: Record<string, unknown>) {
   if (protocol === "codex") {
@@ -324,6 +362,7 @@ function startScriptedModel(
 ) {
   const requests: Array<{
     critic: boolean;
+    task?: ReturnType<typeof taskWire>;
     axis?: Axis;
     system: string;
     users: string[];
@@ -340,16 +379,23 @@ function startScriptedModel(
       const path = new URL(request.url).pathname;
       if (!path.endsWith(protocol === "codex" ? "/responses" : "/chat/completions"))
         return new Response("{}", { status: 404 });
-      const { system, users, toolResults } = scriptedRequest(
-        protocol,
-        (await request.json()) as Record<string, unknown>,
-      );
+      const body = (await request.json()) as Record<string, unknown>;
+      const { system, users, toolResults } = scriptedRequest(protocol, body);
       const isCritic = system.includes("You are Critic");
       const user = users.join("\n");
       const axis = isCritic ? AXES.find((id) => user.includes(`Review axis ${id}.`)) : undefined;
       // Follow-up user messages the review process sent this coordinator.
       const steering = isCritic ? [] : users.filter((value) => value.startsWith("[Parang review host]"));
-      requests.push({ critic: isCritic, ...(axis && { axis }), system, users, toolResults, steering });
+      const task = !isCritic && protocol === "codex" ? taskWire(body.tools) : undefined;
+      requests.push({
+        critic: isCritic,
+        ...(axis && { axis }),
+        ...(task && { task }),
+        system,
+        users,
+        toolResults,
+        steering,
+      });
       if (isCritic && !axis) throw new Error("Critic request without its axis");
       let turn: CriticReply;
       if (axis) {
@@ -799,6 +845,48 @@ test.concurrent(
     });
     expect(steeringSent(result)).toEqual([]);
     expectAdmitted(result, 0);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#453 wire: coordinator task advertises independent launches until the initial cohort completes",
+  async () => {
+    const result = await runRealReview([initialTask, awaitCritics, final], yieldingCritic, undefined, undefined, {
+      protocol: "codex",
+    });
+    expectAdmitted(result, 0);
+    const coordinator = result.requests.filter((request) => !request.critic);
+    expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2]);
+    expect(coordinator[2]?.task?.context).toBe(true);
+    // Before the last critic even requests its turn, qualification is impossible.
+    const lastCritic = result.requests.map((request) => request.critic).lastIndexOf(true);
+    const pending = result.requests.slice(0, lastCritic);
+    expect(pending.includes(coordinator[0]!)).toBe(true);
+    for (const request of pending) {
+      if (request.critic) continue;
+      expect(request.task).toEqual({
+        launch: true,
+        context: false,
+        requiresContext: false,
+        sharedInstructions: false,
+        independent: true,
+      });
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#453 wire: shared context in an otherwise valid initial Codex batch is rejected before any critic runs",
+  async () => {
+    const args = { agent: "critic", tasks, spawnPlan: SPAWN_PLAN, context: "Shared background." };
+    const launch: Turn = { tools: [{ name: "task", arguments: args }] };
+    const result = await runRealReview([launch, awaitCritics, final], yieldingCritic, undefined, undefined, {
+      protocol: "codex",
+    });
+    expectRejected(result, "task_context", 0);
+    expect(result.requests.filter((request) => request.critic).length).toBe(0);
   },
   RUN_TIMEOUT,
 );

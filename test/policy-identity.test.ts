@@ -34,7 +34,17 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
   expect(binding.protocol).toBe("gjc-analysis-only-v3");
   expect(binding.promptDigest).toBe(GJC_REVIEW_PROMPT_DIGEST);
   expect(binding.executionPolicy.spawns).toBe("critic");
-  expect(Object.keys(binding).sort()).toEqual(["executionPolicy", "promptDigest", "protocol"]);
+  expect(binding.initialCriticTaskPolicy).toMatchObject({
+    omittedTopLevelField: "context",
+    requiredTaskField: "inheritContext",
+    inheritContext: "none",
+  });
+  expect(Object.keys(binding).sort()).toEqual([
+    "executionPolicy",
+    "initialCriticTaskPolicy",
+    "promptDigest",
+    "protocol",
+  ]);
   const canonicalPolicy = canonicalizeJson({
     repository: {
       ...repository,

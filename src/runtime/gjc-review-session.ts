@@ -19,7 +19,11 @@ import {
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import { REVIEW_ADJUDICATION_ERROR, ReviewAdjudicationError } from "./gjc-review-adjudication.js";
 import { REVIEW_CRITIC_EVIDENCE_ERROR } from "./gjc-review-evidence.js";
-import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
+import {
+  GJC_REVIEW_EXECUTION_POLICY,
+  INITIAL_CRITIC_TASK_POLICY,
+  REVIEW_CONFIG_EXIT_CODE,
+} from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
 import { CommandNotStartedError, DrainedReviewAbortError, DrainedReviewBudgetError } from "./production-command.js";
@@ -117,6 +121,7 @@ export function gjcReviewPolicyBinding() {
     protocol: GJC_REVIEW_PROTOCOL,
     promptDigest: GJC_REVIEW_PROMPT_DIGEST,
     executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
+    initialCriticTaskPolicy: INITIAL_CRITIC_TASK_POLICY,
   });
 }
 export function gjcReviewPolicyDigest(): string {
