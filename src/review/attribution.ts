@@ -458,13 +458,13 @@ function sequenceIndexAtSpan(
   return undefined;
 }
 
-function relocationContextMatches(
+function relocatedHeadSpan(
   removed: readonly ChangedLineContent[],
   removedStart: number,
   added: readonly ChangedLineContent[],
   addedStart: number,
   length: number,
-): boolean {
+): { startLine: number; endLine: number } | undefined {
   let left = 0;
   while (
     removedStart - left - 1 >= 0 &&
@@ -483,9 +483,13 @@ function relocationContextMatches(
   const addedLeft = addedStart > 0;
   const removedRight = removedStart + length < removed.length;
   const addedRight = addedStart + length < added.length;
-  if (removedLeft && addedLeft && left === 0) return false;
-  if (removedRight && addedRight && right === 0) return false;
-  return left + right >= 1;
+  if (removedLeft && addedLeft && left === 0) return undefined;
+  if (removedRight && addedRight && right === 0) return undefined;
+  if (left + right === 0) return undefined;
+  return {
+    startLine: added[addedStart - left]!.lineNumber,
+    endLine: added[addedStart + length + right - 1]!.lineNumber,
+  };
 }
 
 /**
@@ -1119,6 +1123,7 @@ interface EvidenceSite {
   readonly basePath: string;
   readonly mergeBaseHunksForHead: readonly ChangedHunk[];
   readonly evidenceHeadHunk: ChangedHunk | undefined;
+  readonly headSiteSpan: { readonly startLine: number; readonly endLine: number } | undefined;
   readonly mergeBaseSiteSpan: { readonly startLine: number; readonly endLine: number } | undefined;
   readonly preExisting: boolean;
   readonly baseDivergent: boolean;
@@ -1147,6 +1152,7 @@ async function resolveEvidenceSite(
       basePath: evidence.path,
       mergeBaseHunksForHead: [],
       evidenceHeadHunk: undefined,
+      headSiteSpan: undefined,
       mergeBaseSiteSpan: undefined,
       preExisting: true,
       baseDivergent: false,
@@ -1180,19 +1186,20 @@ async function resolveEvidenceSite(
     evidenceHeadHunk === undefined
       ? undefined
       : sequenceIndexAtSpan(evidenceHeadHunk.addedLines, withinRange, expectedLineSequence);
-  const movedUnchanged =
-    !mergeBaseSitePresent &&
-    evidenceHeadHunk !== undefined &&
-    addedOccurrenceIndex !== undefined &&
-    removedOccurrences.some((occurrence) =>
-      relocationContextMatches(
+  let movedSpan: EvidenceSite["headSiteSpan"];
+  if (!mergeBaseSitePresent && evidenceHeadHunk !== undefined && addedOccurrenceIndex !== undefined) {
+    for (const occurrence of removedOccurrences) {
+      movedSpan = relocatedHeadSpan(
         occurrence.hunk.removedLines,
         occurrence.startIndex,
         evidenceHeadHunk.addedLines,
         addedOccurrenceIndex,
         expectedLineSequence.length,
-      ),
-    );
+      );
+      if (movedSpan !== undefined) break;
+    }
+  }
+  const movedUnchanged = movedSpan !== undefined;
   const relocationAmbiguous = !mergeBaseSitePresent && removedOccurrences.length > 0 && !movedUnchanged;
 
   const baseHunks = await inventory.baseToHeadHunks();
@@ -1271,6 +1278,7 @@ async function resolveEvidenceSite(
     basePath,
     mergeBaseHunksForHead: mergeBaseHunks,
     evidenceHeadHunk,
+    headSiteSpan: movedSpan ?? withinRange,
     mergeBaseSiteSpan,
     preExisting,
     baseDivergent,
@@ -1296,11 +1304,28 @@ async function classifyAnchor(
       return lines !== undefined && sameLineQuote(lines, anchor.quote);
     });
     if (covering === undefined) return "non_substantive";
-    const atSite =
-      headPath === evidenceSite.headPath &&
-      evidenceSite.evidenceHeadHunk !== undefined &&
-      sameHunk(covering, evidenceSite.evidenceHeadHunk);
-    return atSite ? "site" : "external";
+    const site = evidenceSite.headSiteSpan;
+    if (
+      headPath !== evidenceSite.headPath ||
+      site === undefined ||
+      evidenceSite.evidenceHeadHunk === undefined ||
+      !sameHunk(covering, evidenceSite.evidenceHeadHunk)
+    )
+      return "external";
+    if (!evidenceSite.preExisting) return spansOverlap(span, site) ? "site" : "external";
+    // A single insertion can contain both an unchanged move and new code.
+    // Only lines outside the move that also differ from the admitted base count.
+    if (span.startLine >= site.startLine && span.endLine <= site.endLine) return "site";
+    const baseHunks = baseHeadHunksForHead(await inventory.baseToHeadHunks(), headPath, evidenceSite.basePath);
+    const addedOutsideSite = baseHunks.some((hunk) =>
+      hunk.addedLines.some(
+        ({ lineNumber }) =>
+          lineNumber >= span.startLine &&
+          lineNumber <= span.endLine &&
+          (lineNumber < site.startLine || lineNumber > site.endLine),
+      ),
+    );
+    return addedOutsideSite ? "external" : "site";
   }
 
   const mergeBasePath = anchor.path;

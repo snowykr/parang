@@ -5,6 +5,7 @@ import { chmod, lstat, mkdtemp, readdir, readFile, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { redactCredentialMaterial } from "../review/renderer.js";
 import { ensurePrivateComputeDirectory } from "./compute-wsl.js";
@@ -418,8 +419,29 @@ export function scrubProviderConfig(value: unknown): unknown {
   return applyViewField(REVIEW_MODELS_VIEW_FIELDS, value);
 }
 
-/** Check identities before the view can overwrite colliding keys or discard headers. */
-function excludedDiscoveryProviderKeys(modelsConfig: unknown): ReadonlySet<string> {
+/** Compare the SDK's discovery inputs before URL normalization or defaulting can hide a rewrite. */
+function unchangedDiscoverySource(original: unknown, visible: unknown): boolean {
+  if (!isRecord(original) || !isRecord(visible)) return false;
+  if (Object.hasOwn(original, "headers") || Object.hasOwn(original, "openaiCompat")) return false;
+  for (const key of ["baseUrl", "api", "auth"]) {
+    if (ownField(original, key) !== ownField(visible, key)) return false;
+  }
+  if (
+    original.api === undefined &&
+    dominantOpenAIFamilyModelApi(original.models) !== dominantOpenAIFamilyModelApi(visible.models)
+  ) {
+    return false;
+  }
+  const discovery = ownField(original, "discovery");
+  const mounted = ownField(visible, "discovery");
+  if (!isRecord(discovery) || !isRecord(mounted)) return discovery === mounted;
+  return ["type", "apiByModelPrefix", "modelsDevProvider", "outputModalities", "inputModalities"].every((key) =>
+    isDeepStrictEqual(ownField(discovery, key), ownField(mounted, key)),
+  );
+}
+
+/** Check every original key, including entries overwritten by a collision in the view. */
+function excludedDiscoveryProviderKeys(modelsConfig: unknown, scrubbed: unknown): ReadonlySet<string> {
   const excluded = new Set<string>();
   if (!isRecord(modelsConfig) || !isRecord(modelsConfig.providers)) return excluded;
   const seen = new Set<string>();
@@ -428,7 +450,8 @@ function excludedDiscoveryProviderKeys(modelsConfig: unknown): ReadonlySet<strin
     if (!visible) continue;
     // Selectors can match case-insensitively, but the cache belongs to the exact host name.
     const key = visible.toLowerCase();
-    if (visible !== name || seen.has(key) || (isRecord(provider) && Object.hasOwn(provider, "headers"))) {
+    const mounted = ownField(ownField(scrubbed, "providers"), visible);
+    if (visible !== name || seen.has(key) || !unchangedDiscoverySource(provider, mounted)) {
       excluded.add(key);
     }
     seen.add(key);
@@ -499,9 +522,23 @@ function collectSelectorValues(value: unknown, original: unknown, selectors: str
   for (const [index, entry] of value.entries()) collectSelectorValues(entry, original[index], selectors);
 }
 
+// Even an unchanged selector path is ambiguous when another key scrubs to that path.
+function rewrittenKeys(original: unknown): ReadonlySet<string> {
+  const keys = new Set<string>();
+  if (!isRecord(original)) return keys;
+  for (const key of Object.keys(original)) {
+    const visible = scrubConfigString(key);
+    if (visible && visible !== key) keys.add(visible);
+  }
+  return keys;
+}
+
 function collectModelRoleSelectors(roles: unknown, original: unknown, selectors: string[]): void {
   if (!isRecord(roles)) return;
-  for (const [key, value] of Object.entries(roles)) collectSelectorValues(value, ownField(original, key), selectors);
+  const excluded = rewrittenKeys(original);
+  for (const [key, value] of Object.entries(roles)) {
+    if (!excluded.has(key)) collectSelectorValues(value, ownField(original, key), selectors);
+  }
 }
 
 function collectModelConfigSelectors(modelsConfig: unknown, original: unknown, selectors: string[]): void {
@@ -513,7 +550,9 @@ function collectModelConfigSelectors(modelsConfig: unknown, original: unknown, s
   const profiles = ownField(modelsConfig, "profiles");
   if (!isRecord(profiles)) return;
   const originalProfiles = ownField(original, "profiles");
+  const excluded = rewrittenKeys(originalProfiles);
   for (const [name, profile] of Object.entries(profiles)) {
+    if (excluded.has(name)) continue;
     collectModelRoleSelectors(
       ownField(profile, "model_mapping"),
       ownField(ownField(originalProfiles, name), "model_mapping"),
@@ -1156,8 +1195,8 @@ export async function buildGjcReviewProviderView(
       if (entry.isSymbolicLink() || !entry.isFile()) throw new Error("Unsafe review sandbox provider content entry");
       const parsed = await readVisibleFile(join(agentDir, entry.name));
       if (parsed === undefined) continue;
-      if (entry.name === "models.yml") excludedProviderKeys = excludedDiscoveryProviderKeys(parsed);
       const scrubbed = entry.name === "models.yml" ? scrubProviderConfig(parsed) : scrubProviderSettings(parsed);
+      if (entry.name === "models.yml") excludedProviderKeys = excludedDiscoveryProviderKeys(parsed, scrubbed);
       const selectors: string[] = [];
       if (entry.name === "models.yml") collectModelConfigSelectors(scrubbed, parsed, selectors);
       else collectModelRoleSelectors(ownField(scrubbed, "modelRoles"), ownField(parsed, "modelRoles"), selectors);

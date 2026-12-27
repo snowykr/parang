@@ -1073,7 +1073,7 @@ function mutateCachedProviderProvenance(
 }
 
 /** Issue #454 fixture: a synthetic host cache declares a fallback only by discovery plus modelOverrides. */
-async function writeDiscoveryOnlyFixture(): Promise<void> {
+async function writeDiscoveryOnlyFixture(baseUrl = "https://fixture.invalid/v1"): Promise<void> {
   await writeFile(
     join(agentDir, "config.yml"),
     [
@@ -1091,7 +1091,7 @@ async function writeDiscoveryOnlyFixture(): Promise<void> {
       "providers:",
       "  fixture:",
       "    api: openai-completions",
-      "    baseUrl: https://fixture.invalid/v1",
+      `    baseUrl: ${baseUrl}`,
       "    auth: none",
       "    discovery:",
       "      type: openai-models-list",
@@ -1141,6 +1141,7 @@ async function writeSuffixCollisionFixture(): Promise<void> {
 /** Runs the pinned SDK resolution from the fallback chain configured in config.yml. */
 async function writeDiscoveryOnlyProbe(
   discoveredIds: readonly string[] = ["fixture-fallback", "fixture-unselected"],
+  baseUrl = "https://fixture.invalid/v1",
 ): Promise<(mode: "host" | "cached" | "view", dir: string) => Promise<DiscoveryOnlyProbeResult>> {
   const script = join(root, "review-discovery-cache-probe.ts");
   await writeFile(
@@ -1151,7 +1152,7 @@ const agentDir = process.env.AGENT_DIR;
 const mode = process.env.PROBE_MODE;
 globalThis.fetch = async (input) => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-  if (mode === "host" && url === "https://fixture.invalid/v1/models") {
+  if (mode === "host" && url === ${JSON.stringify(`${baseUrl}/models`)}) {
     return new Response(
       JSON.stringify({ object: "list", data: ${JSON.stringify(discoveredIds.map((id) => ({ id })))} }),
       { status: 200, headers: { "content-type": "application/json" } },
@@ -1505,6 +1506,35 @@ test("#454 selector-only U+200B removal does not materialize a cached fallback",
   const view = await buildView();
   try {
     await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("#454 endpoint-only U+200B removal does not materialize a cached fallback", async () => {
+  const baseUrl = "https://fixture.invalid/tenant/v1";
+  await writeDiscoveryOnlyFixture(baseUrl);
+  const runProbe = await writeDiscoveryOnlyProbe(undefined, baseUrl);
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  const control = await buildView();
+  try {
+    expect(await runProbe("view", control.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  } finally {
+    await control.cleanup();
+  }
+
+  // The SDK fingerprints /ten%E2%80%8Bant/v1, but scrubbing restores the cached /tenant/v1.
+  const changed = baseUrl.replace("tenant", `ten${String.fromCodePoint(0x200b)}ant`);
+  const modelsPath = join(agentDir, "models.yml");
+  const models = await readFile(modelsPath, "utf8");
+  await writeFile(modelsPath, models.replace(baseUrl, changed));
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    expect(await runProbe("cached", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
     const mounted = await readMountedProviderModels(view.directory);
     expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
     expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);

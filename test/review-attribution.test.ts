@@ -1338,6 +1338,62 @@ test("retains an introduced change on an export default regex character class li
   expectDecision(decision, "introduced_or_worsened");
 });
 
+async function movedFunctionFixture(addCaller: boolean) {
+  const path = "src/moved.js";
+  const body = ["function f(x) {", "  return x.id;", "}"];
+  const unchanged = Array.from({ length: 12 }, (_, i) => `export const value${i} = ${i};`);
+  const added = addCaller ? [...body, "f(null);"] : body;
+  const fixture = await createFixture({
+    base: { [path]: [...body, ...unchanged, ""].join("\n") },
+    headCommits: [
+      {
+        message: addCaller ? "move f and invoke it with null" : "move f only",
+        changes: [{ kind: "write", path, content: [...unchanged, ...added, ""].join("\n") }],
+      },
+    ],
+  });
+  expect(fixture.mergeBaseSha).toBe(fixture.baseSha);
+  const diff = await git(fixture.cwd, "diff", "-U0", fixture.mergeBaseSha, fixture.headSha, "--", path);
+  expect(diff.match(/^@@ [^@]+ @@/gm)).toEqual(["@@ -1,3 +0,0 @@", `@@ -15,0 +13,${added.length} @@`]);
+  expect(diff.endsWith(added.map((line) => `+${line}`).join("\n"))).toBe(true);
+  const evidence = headEvidence(path, 14, "  return x.id;");
+  expect(await fixture.readRange(fixture.baseSha, path, 2, 2)).toBe(evidence.quote);
+  await assertExistingCitationCheckAccepts(fixture, evidence);
+  const anchor = addCaller ? headAnchor(path, 16, "f(null);") : headAnchor(path, 14, evidence.quote);
+  expect(await fixture.readRange(fixture.headSha, path, anchor.startLine, anchor.endLine)).toBe(anchor.quote);
+  return { context: contextFor(fixture), evidence, anchor };
+}
+
+test("#272 same-hunk: moving the function alone leaves the dereference pre-existing", async () => {
+  const { context, evidence, anchor } = await movedFunctionFixture(false);
+  const witness = candidate(
+    evidence,
+    statement("f receives null", "f dereferenced x.", "f still dereferences x.", "Only f's position changed.", [
+      anchor,
+    ]),
+  );
+  expectDecision(await classify(context, witness), "pre_existing");
+});
+
+test("#272 same-hunk: a new caller outside the moved failure citation requires independent confirmation", async () => {
+  const { context, evidence, anchor } = await movedFunctionFixture(true);
+  const witness = candidate(
+    evidence,
+    statement(
+      "The module loads.",
+      "Nothing called f.",
+      "Module initialization calls f(null).",
+      "The new call passes null to the moved dereference of x.id.",
+      [anchor],
+    ),
+  );
+  const decision = await classify(context, witness);
+  expectDecision(decision, "attribution_unproven");
+  expect(decision.reason).toBe("independent_confirmation_required");
+  const confirmed = await classifyWithIndependentConfirmation(context, witness, "confirmed", [citationOf(anchor)]);
+  expectDecision(confirmed, "introduced_or_worsened");
+});
+
 test("suppresses a pre-existing defect whose line was moved within a touched file", async () => {
   const fixture = await createFixture({
     base: {
