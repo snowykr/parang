@@ -1339,6 +1339,54 @@ test("confirmed restoration site transfer: later correction evaluate keeps a con
   expect(() => f.gate.assertAdjudicated(moved)).toThrow(REVIEW_ADJUDICATION_ERROR);
 });
 
+test("#272 raw quote: same claim and range retain independent reports by exact quoted text", () => {
+  const evidence = { ...baseFinding.evidence, endLine: 5 };
+  const first = finding({ evidence });
+  const second = finding({ evidence: { ...evidence, quote: "  return  a - b;" } });
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+
+  const reversed = analysis([second, first]);
+  expect(f.gate.candidateMatches(reversed)).toEqual([
+    { candidate: "A2:1", findingIndex: 1 },
+    { candidate: "A2:2", findingIndex: 0 },
+  ]);
+  expect(f.gate.unrefutedSiteTransfers(reversed)).toEqual([]);
+  expect(f.gate.adjudicationStatus(analysis([second])).missingCounterchecks).toEqual(["A2:1"]);
+});
+
+test("#272 raw quote: unique logical corrections transfer sites but cannot restore a confirmed candidate", () => {
+  const candidate = finding();
+  const f = fixture({ A2: [candidate] });
+  f.complete();
+  const match = [{ candidate: "A2:1", findingIndex: 0 }];
+  const exact = analysis([finding({ evidence: { ...candidate.evidence, path: "././src/app.ts" } })]);
+  const corrections = [
+    { quote: "  return  a - b;" },
+    { quote: "return a - b;" },
+    { path: " src/app.ts" },
+    { path: "src/app.ts " },
+  ].map((change) => analysis([finding({ evidence: { ...candidate.evidence, ...change } })]));
+
+  expect(f.gate.unrefutedSiteTransfers(exact)).toEqual([]);
+  for (const corrected of corrections) {
+    expect(f.gate.candidateMatches(corrected)).toEqual(match);
+    expect(f.gate.unrefutedSiteTransfers(corrected)).toEqual(match);
+  }
+
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:1", "confirmed"),
+  });
+  expect(f.gate.confirmedRestorations(exact)).toEqual(match);
+  for (const corrected of corrections) {
+    expect(f.gate.candidateMatches(corrected)).toEqual([]);
+    expect(f.gate.confirmedRestorations(corrected)).toEqual([]);
+    expect(f.gate.adjudicationStatus(corrected).missingCounterchecks).toEqual(["A2:1"]);
+  }
+});
+
 test("merged revision confirmation", () => {
   const headReport = finding({
     axes: ["A2"],

@@ -3440,6 +3440,59 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+const READ2_QUOTE = "  return  value!.trim();";
+
+function runRawQuoteRefutation(criticQuote: string) {
+  // Both quotes occur in head lines 2–5. Only the single-space quote at line 2 is checked.
+  const lib = `${UNTOUCHED_SITE}export function read2(value: string | null): string {\n${READ2_QUOTE}\n}\n`;
+  const site = untouchedCallerCandidate();
+  const coordinator = {
+    ...site,
+    title: "Nullable input reaches an unguarded trim",
+    explanation: "Calling trim on null throws.",
+    action: "Guard the input before trimming.",
+    evidence: { ...site.evidence, endLine: 5 },
+  };
+  const candidate = { ...coordinator, evidence: { ...coordinator.evidence, quote: criticQuote } };
+  const digest = attributionWitnessDigest(coordinator);
+  return runRealReview(
+    attributionCheckRun(analysis([coordinator]), digest),
+    untouchedCallerCritic(candidate, attributionCheckYield({ witnessDigest: digest, outcome: "refuted" })),
+    undefined,
+    undefined,
+    { fixtureFiles: { ...UNTOUCHED_FIXTURE, base: { ...UNTOUCHED_FIXTURE.base, "src/lib.ts": lib } } },
+  );
+}
+
+test.concurrent(
+  "#272 raw quote: refuting line 2 cannot approve an unrefuted line 5 blocker in the same range",
+  async () => {
+    const result = await runRawQuoteRefutation(READ2_QUOTE);
+    expect(result.terminalResults).toEqual([]);
+    expect(result.stdout).toBe("");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.snapshot.outcome).toBe("error");
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(steeringSent(result).join("\n")).toContain("A2:1");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272 raw quote: refuting the identical line 2 quote in the same range permits approval",
+  async () => {
+    const result = await runRawQuoteRefutation(UNTOUCHED_QUOTE);
+    expect(result.exitCode).toBe(0);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ attribution: 1 }));
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.terminalResults).toEqual([result.stdout]);
+    expect(JSON.parse(result.stdout)).toMatchObject({ verdict: "APPROVED", findings: [] });
+  },
+  RUN_TIMEOUT,
+);
+
 test.concurrent(
   "duplicate witness transfer is rejected regardless of axes order",
   async () => {

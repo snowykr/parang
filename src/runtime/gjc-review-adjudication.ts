@@ -315,8 +315,7 @@ function submissionRecord(data: unknown): Record<string, unknown> | undefined {
   }
 }
 
-function normalizePath(value: string): string {
-  let path = value.trim();
+function stripLeadingDotSlashes(path: string): string {
   while (path.startsWith("./")) path = path.slice(2);
   return path;
 }
@@ -336,7 +335,7 @@ function findingKeys(value: unknown): Set<string> {
   if (typeof item.title === "string" && item.title.trim()) keys.add(hashTuple("title", [normalizeText(item.title)]));
   const evidence = record(item.evidence);
   if (evidence) {
-    const path = typeof evidence.path === "string" ? normalizePath(evidence.path) : "";
+    const path = typeof evidence.path === "string" ? stripLeadingDotSlashes(evidence.path.trim()) : "";
     const quote = typeof evidence.quote === "string" ? evidence.quote : "";
     if (path && quote) keys.add(hashTuple("citation", [path, quote]));
   }
@@ -377,18 +376,15 @@ interface FindingIdentities {
   readonly site: string;
 }
 
-function normalizeQuote(value: string): string {
-  return value.trim().replace(/\s+/g, " ");
-}
-
+// Attribution matches literal quotes within the range; whitespace can select a different line.
 function citationLocation(evidence: Record<string, unknown>): string {
   const startLine = Number.isSafeInteger(evidence.startLine) ? (evidence.startLine as number) : "";
   const endLine = Number.isSafeInteger(evidence.endLine) ? (evidence.endLine as number) : "";
   return hashTuple("citation-location", [
-    normalizePath(evidence.path as string),
+    stripLeadingDotSlashes(evidence.path as string),
     startLine,
     endLine,
-    normalizeQuote(typeof evidence.quote === "string" ? evidence.quote : ""),
+    typeof evidence.quote === "string" ? evidence.quote : "",
   ]);
 }
 
@@ -694,8 +690,7 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
 
 function normalizedIndependentPath(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  let path = value;
-  while (path.startsWith("./")) path = path.slice(2);
+  const path = stripLeadingDotSlashes(value);
   if (
     path.length === 0 ||
     path.length > MAX_ATTRIBUTION_PATH_LENGTH ||
