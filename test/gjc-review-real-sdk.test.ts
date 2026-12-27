@@ -2755,6 +2755,20 @@ const MOVED_SITE_NEW = [
   "}",
   "",
 ].join("\n");
+// Only literal const bindings may be crossed by a mechanically proven function move.
+const INERT_BINDINGS = [
+  'export const alpha = "alpha";',
+  'export const beta = "beta";',
+  'export const gamma = "gamma";',
+  'export const delta = "delta";',
+  'export const epsilon = "epsilon";',
+  'export const zeta = "zeta";',
+  "",
+].join("\n");
+const PROVEN_MOVE_FIXTURE: NonNullable<RunOptions["fixtureFiles"]> = {
+  base: { "src/lib.ts": MOVED_SITE_NEW + INERT_BINDINGS },
+  head: { "src/lib.ts": INERT_BINDINGS + MOVED_SITE_NEW },
+};
 const MOVED_SITE_FIXTURE: NonNullable<RunOptions["fixtureFiles"]> = {
   base: { "src/lib.ts": MOVED_SITE_BASE },
   head: { "src/lib.ts": MOVED_SITE_HEAD },
@@ -2797,24 +2811,40 @@ const movedSiteNewCandidate = (): Finding =>
     },
   });
 
+function runDuplicateKeyWithdrawal(fixtureFiles: NonNullable<RunOptions["fixtureFiles"]>) {
+  // The cited range misses the quote, so attribution mechanically fails as unproven.
+  const unproven = finding("  return a - b;", {
+    ...movedSiteShared("A2"),
+    evidence: { revision: "head", path: "src/app.ts", startLine: 1, endLine: 1, quote: "  return a - b;" },
+  });
+  const moved = movedSiteLibFinding("A2");
+  return runRealReview(
+    [initialTask, awaitCritics, { text: analysis([unproven, moved]) }, { text: analysis([moved]) }],
+    undefined,
+    undefined,
+    undefined,
+    { fixtureFiles },
+  );
+}
+
+test.concurrent(
+  "#97-red: duplicate-key withdrawal during independent confirmation of an ambiguous move fails closed",
+  async () => {
+    const result = await runDuplicateKeyWithdrawal(MOVED_SITE_FIXTURE);
+    expectFailed(
+      result,
+      "Review analysis changed while independent attribution confirmation was requested",
+      steered({ attribution: 1 }, "attribution"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
+  },
+  RUN_TIMEOUT,
+);
+
 test.concurrent(
   "#97-red: duplicate-key withdrawal of an unproven serious candidate cannot approve",
   async () => {
-    const shared = movedSiteShared("A2");
-    // The cited range misses the quote, so attribution mechanically fails as unproven.
-    const unproven = finding("  return a - b;", {
-      ...shared,
-      evidence: { revision: "head", path: "src/app.ts", startLine: 1, endLine: 1, quote: "  return a - b;" },
-    });
-    // The unchanged site moved between commits; the result schema requires a non-empty anchor.
-    const preExisting = movedSiteLibFinding("A2");
-    const result = await runRealReview(
-      [initialTask, awaitCritics, { text: analysis([unproven, preExisting]) }, { text: analysis([preExisting]) }],
-      undefined,
-      undefined,
-      undefined,
-      { fixtureFiles: MOVED_SITE_FIXTURE },
-    );
+    const result = await runDuplicateKeyWithdrawal(PROVEN_MOVE_FIXTURE);
     expectFailed(
       result,
       "Unproven consequential finding cannot be filtered into an approval",
