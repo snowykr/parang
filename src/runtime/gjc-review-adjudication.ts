@@ -1444,6 +1444,22 @@ export class ReviewAdjudicationLedger {
     return retained;
   }
 
+  /** A corrected citation can retain a claim, but cannot prove its original site pre-existing. */
+  unrefutedSiteTransfers(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
+    const { findings, matches } = this.resolveMatches(analysis);
+    const transfers: ReviewCandidateFindingMatch[] = [];
+    for (const [index, match] of matches.entries()) {
+      if (match.kind !== "retained") continue;
+      const candidate = this.candidates[index]!;
+      if (candidate.confirmationSite !== undefined && candidate.confirmationSite === findings[match.findingIndex]!.site)
+        continue;
+      const outcomes = this.completedOutcomes(candidate.candidate);
+      if (outcomes.size === 1 && outcomes.has("refuted")) continue;
+      transfers.push({ candidate: candidate.candidate, findingIndex: match.findingIndex });
+    }
+    return transfers;
+  }
+
   /** Findings restored to a confirmed candidate's exact disposition after that countercheck completed. */
   confirmedRestorations(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
     const { findings, matches } = this.resolveMatches(analysis);

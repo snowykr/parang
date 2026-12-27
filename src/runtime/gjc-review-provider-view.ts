@@ -476,7 +476,7 @@ type CachedModelRecord = Record<string, unknown> & { readonly id: string };
 interface SelectedProviderModels {
   readonly providerName: string;
   readonly provider: Record<string, unknown>;
-  readonly selectors: readonly string[];
+  readonly selectors: readonly { readonly provider: string; readonly id: string }[];
   readonly existingModelIds: ReadonlySet<string>;
   readonly endpoints: ReadonlySet<string>;
   readonly expectedProvenance: string;
@@ -960,6 +960,67 @@ function readCachedProviderModels(
   }
 }
 
+function selectedCachedModels(
+  request: SelectedProviderModels,
+  cachedModels: readonly CachedModelRecord[],
+): Record<string, unknown>[] {
+  // Case folding is only an index. The SDK checks the original provider/id pair first.
+  const groups = new Map<string, Set<string>>();
+  const indexId = (id: string): void => {
+    const key = id.toLowerCase();
+    const group = groups.get(key);
+    if (group === undefined) groups.set(key, new Set([id]));
+    else group.add(id);
+  };
+  for (const id of request.existingModelIds) indexId(id);
+  for (const model of cachedModels) indexId(model.id);
+
+  const selected = new Set<string>();
+  const ambiguous = new Set<string>();
+  const suffixBases = new Map<string, string>();
+  for (const selector of request.selectors) {
+    const candidates = selectorModelIdCandidates(selector.id);
+    for (const id of candidates) {
+      const key = id.toLowerCase();
+      const group = groups.get(key);
+      if (group === undefined) continue;
+      if (selector.provider === request.providerName && group.has(id)) selected.add(id);
+      else if (group.size === 1) selected.add(group.values().next().value!);
+      else ambiguous.add(key);
+      // A full match takes precedence even when it cannot be published.
+      if (id === selector.id && candidates[1] !== undefined) suffixBases.set(key, candidates[1].toLowerCase());
+      break;
+    }
+  }
+
+  const approved = new Map<string, Record<string, unknown>>();
+  for (const record of cachedModels) {
+    if (!selected.has(record.id) || request.existingModelIds.has(record.id) || approved.has(record.id)) continue;
+    if (record.provider !== request.providerName) continue;
+    const safe = safeStaticCachedModel(record);
+    if (safe === undefined || safe.id !== record.id || typeof safe.baseUrl !== "string") continue;
+    const endpoint = canonicalEndpoint(safe.baseUrl);
+    if (endpoint !== undefined && request.endpoints.has(endpoint)) approved.set(record.id, safe);
+  }
+
+  // A non-exact selector cannot authorize a cache entry. Publishing a subset
+  // would silently redirect it, so require every variant independently approved.
+  const blocked = new Set<string>();
+  for (const [key, group] of groups) {
+    for (const id of group) {
+      if (!ambiguous.has(key) && !selected.has(id)) continue;
+      if (!request.existingModelIds.has(id) && !approved.has(id)) blocked.add(key);
+    }
+  }
+  // Don't expose another role's base as a thinking fallback for a refused full ID.
+  for (const [full, base] of [...suffixBases].sort(([a], [b]) => b.length - a.length)) {
+    if (!blocked.has(full)) continue;
+    if (![...groups.get(full)!].some((id) => request.existingModelIds.has(id))) blocked.add(base);
+  }
+  // Retain cache order, not role enumeration order, for SDK tie-breaking.
+  return [...approved].filter(([id]) => !blocked.has(id.toLowerCase())).map(([, model]) => model);
+}
+
 /**
  * Materializes only explicitly selected, dynamically discovered host-cache
  * models as allowlisted static metadata in the scrubbed models config. The
@@ -986,18 +1047,17 @@ async function appendSelectedDiscoveredModels(
     if (names === undefined) providerNamesByLower.set(lower, [name]);
     else names.push(name);
   }
-  const selectedByProvider = new Map<string, Map<string, string>>();
+  const selectedByProvider = new Map<string, typeof parsedSelectors>();
   for (const selector of parsedSelectors) {
     const matches = providerNamesByLower.get(selector.provider.toLowerCase());
     if (matches === undefined || matches.length !== 1) continue;
     const providerName = matches[0]!;
     let targets = selectedByProvider.get(providerName);
     if (targets === undefined) {
-      targets = new Map();
+      targets = [];
       selectedByProvider.set(providerName, targets);
     }
-    const lowerId = selector.id.toLowerCase();
-    if (!targets.has(lowerId)) targets.set(lowerId, selector.id);
+    targets.push(selector);
   }
   if (selectedByProvider.size === 0) return modelsConfig;
   const requests: SelectedProviderModels[] = [];
@@ -1012,10 +1072,10 @@ async function appendSelectedDiscoveredModels(
     const existing = new Set<string>();
     if (Array.isArray(provider.models)) {
       for (const model of provider.models) {
-        if (isRecord(model) && typeof model.id === "string") existing.add(model.id.toLowerCase());
+        if (isRecord(model) && typeof model.id === "string") existing.add(model.id);
       }
     }
-    const selectorsToResolve = [...targets.values()].filter((id) => !existing.has(id.toLowerCase()));
+    const selectorsToResolve = targets.filter(({ provider, id }) => provider !== providerName || !existing.has(id));
     if (selectorsToResolve.length === 0) continue;
     requests.push({
       providerName,
@@ -1035,39 +1095,7 @@ async function appendSelectedDiscoveredModels(
     for (const request of requests) {
       const cachedModels = readCachedProviderModels(reader.database, request.providerName, request.expectedProvenance);
       if (cachedModels.length === 0) continue;
-      const appended: Record<string, unknown>[] = [];
-      const appendedLowerIds = new Set<string>();
-      const materialize = (record: CachedModelRecord, lowerId: string): void => {
-        if (appendedLowerIds.has(lowerId)) return;
-        if (typeof record.provider !== "string" || record.provider !== request.providerName) return;
-        const safe = safeStaticCachedModel(record);
-        if (safe === undefined || typeof safe.id !== "string" || safe.id.toLowerCase() !== lowerId) return;
-        if (typeof safe.baseUrl !== "string") return;
-        const endpoint = canonicalEndpoint(safe.baseUrl);
-        if (endpoint === undefined || !request.endpoints.has(endpoint)) return;
-        appendedLowerIds.add(lowerId);
-        appended.push(safe);
-      };
-      for (const selectorId of request.selectors) {
-        const candidates = selectorModelIdCandidates(selectorId);
-        const fullId = candidates[0]!;
-        const lowerFull = fullId.toLowerCase();
-        const exactMatches = cachedModels.filter((model) => model.id.toLowerCase() === lowerFull);
-        if (exactMatches.length > 0) {
-          const chosen = exactMatches.find((model) => model.id === fullId) ?? exactMatches[0];
-          if (chosen !== undefined) materialize(chosen, lowerFull);
-          // Exact full id wins even when publication is refused; never fall back to a different base id.
-          continue;
-        }
-        const baseId = candidates[1];
-        if (baseId === undefined) continue;
-        const lowerBase = baseId.toLowerCase();
-        if (request.existingModelIds.has(lowerBase)) continue;
-        const baseMatches = cachedModels.filter((model) => model.id.toLowerCase() === lowerBase);
-        if (baseMatches.length === 0) continue;
-        const chosen = baseMatches.find((model) => model.id === baseId) ?? baseMatches[0];
-        if (chosen !== undefined) materialize(chosen, lowerBase);
-      }
+      const appended = selectedCachedModels(request, cachedModels);
       if (appended.length === 0) continue;
       proposals.push({ provider: request.provider, models: appended });
     }

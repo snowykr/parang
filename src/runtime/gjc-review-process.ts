@@ -702,12 +702,8 @@ export async function runReviewProcess(
           message: steeringMessages.evidence(checked.analysis, rejected),
           fail: failWith("Review analysis finding evidence does not match the admitted source"),
         };
-      // The adjudication ledger judges the coordinator's own checked candidates.
-      // Host attribution filtering below is not a model dismissal and is never
-      // re-fed to this check.
       const adjudication = criticEvidence.adjudicationStatus(checked.analysis);
-      if (!adjudication.satisfied) {
-        const missing = steerableCounterchecks(adjudication);
+      const requireCounterchecks = (missing: readonly string[]): Step => {
         if (missing.length > 0 && steering.byReason.adjudication === 0) {
           pendingAdjudicationRestoration = {
             requested: missing,
@@ -725,7 +721,8 @@ export async function runReviewProcess(
         }
         if (steering.byReason.adjudication > 0) steering.unresolved = "adjudication";
         throw new ReviewAdjudicationError(adjudication.reason ?? "countercheck_incomplete");
-      }
+      };
+      if (!adjudication.satisfied) return requireCounterchecks(steerableCounterchecks(adjudication));
       pendingAdjudicationRestoration = undefined;
       const assertIndependentCounterEvidence = (analysis: NativeReviewAnalysis): void =>
         criticEvidence.assertAdjudicated(analysis);
@@ -806,6 +803,12 @@ export async function runReviewProcess(
           };
         }
       }
+      // Recompute against this exact analysis after every correction or confirmation.
+      // Withdrawals already require adjudication above; a filtered substitute must
+      // not silently dismiss the original candidate either.
+      const transferred = criticEvidence
+        .unrefutedSiteTransfers(checked.analysis)
+        .filter(({ findingIndex }) => classification.decisions[findingIndex]!.kind === "pre_existing");
       const eligible = eligibleAttributionSteering(correctionFailures, attributionSteered);
       if (eligible.length > 0 && steering.turns < REVIEW_STEERING_TURN_LIMIT) {
         for (const failure of eligible) attributionSteered.add(failure.key);
@@ -820,12 +823,19 @@ export async function runReviewProcess(
           failedIndices: eligible.map((failure) => failure.index),
           unprovenConsequentialIndices,
         };
+        const originals = transferred
+          .filter(({ findingIndex }) => eligible.some(({ index }) => index === findingIndex))
+          .map(({ candidate }) => candidate);
+        const warning = originals.length
+          ? ` The pre-existing citation does not refute the original site of ${originals.join(", ")}. Restore the original defect if supported; dismissal requires an independent countercheck.`
+          : "";
         return {
           reason: "attribution",
-          message: steeringMessages.attribution(eligible),
+          message: steeringMessages.attribution(eligible) + warning,
           fail: failWith("Review finding attribution could not be established"),
         };
       }
+      if (transferred.length > 0) return requireCounterchecks(transferred.map(({ candidate }) => candidate));
       // Remaining pre-existing or unproven candidates are removed before handoff;
       // verdicts and every narrative field are rebuilt from surviving findings.
       let finalized: ReturnType<typeof finalizeAttributionAnalysis>;

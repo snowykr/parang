@@ -1246,6 +1246,74 @@ async function expectNoHostCacheOrSecretInView(view: { directory: string; creden
   expect(view.credentials).not.toContain(DISCOVERY_ONLY_CANARY);
 }
 
+async function expectCaseSelectorResolution(
+  defaultId: string,
+  overrideId: string,
+  expectedHost: DiscoveryOnlyProbeResult,
+  selectedIds: string[],
+  expectedView: DiscoveryOnlyProbeResult = expectedHost,
+): Promise<void> {
+  await writeDiscoveryOnlyFixture();
+  await writeFile(
+    join(agentDir, "config.yml"),
+    ["modelRoles:", `  default: fixture/${defaultId}`, `  override-only: fixture/${overrideId}`, ""].join("\n"),
+  );
+  const runProbe = await writeDiscoveryOnlyProbe(["Foo", "foo"]);
+  const host = await runProbe("host", agentDir);
+  expect(host).toEqual(expectedHost);
+  expect(await runProbe("cached", agentDir)).toEqual(host);
+
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(await runProbe("view", view.directory)).toEqual(expectedView);
+    expect(mounted.fixture?.map((model) => model.id).sort()).toEqual(["fixture-primary", ...selectedIds].sort());
+  } finally {
+    await view.cleanup();
+  }
+}
+
+test("#454 case exact selectors preserve distinct discovered IDs across roles", async () => {
+  await expectCaseSelectorResolution(
+    "Foo",
+    "foo",
+    { model: "fixture/Foo", skips: [], overrideOnly: { model: "fixture/foo", skips: [] } },
+    ["Foo", "foo"],
+  );
+}, 60_000);
+
+test("#454 case exact and ambiguous selectors exclude the shared discovery group but retain static models", async () => {
+  await expectCaseSelectorResolution(
+    "foo",
+    "FOO",
+    // The host resolves the exact spelling first, then ranks folded matches for FOO.
+    { model: "fixture/foo", skips: [], overrideOnly: { model: "fixture/Foo", skips: [] } },
+    // Publishing just foo would silently redirect FOO. Only fixture-primary should remain.
+    [],
+    {
+      model: null,
+      skips: [{ selector: "fixture/foo", reason: "unknown_model" }],
+      overrideOnly: { model: null, skips: [{ selector: "fixture/FOO", reason: "unknown_model" }] },
+    },
+  );
+}, 60_000);
+
+test("#454 case exact mismatch rejects ambiguous discovered IDs instead of picking the first", async () => {
+  await expectCaseSelectorResolution(
+    "FOO",
+    "fOo",
+    // The 0.23.0 host picks the first case-insensitive match; the view must reject ambiguity.
+    { model: "fixture/Foo", skips: [], overrideOnly: { model: "fixture/Foo", skips: [] } },
+    [],
+    {
+      model: null,
+      skips: [{ selector: "fixture/FOO", reason: "unknown_model" }],
+      overrideOnly: { model: null, skips: [{ selector: "fixture/fOo", reason: "unknown_model" }] },
+    },
+  );
+}, 60_000);
+
 test("an explicitly selected discovery-only fallback resolves in the scrubbed review view", async () => {
   await writeDiscoveryOnlyFixture();
   const runProbe = await writeDiscoveryOnlyProbe();

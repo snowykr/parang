@@ -2811,6 +2811,56 @@ const movedSiteNewCandidate = (): Finding =>
     },
   });
 
+function runValidSiteTransfer(candidate: Finding, initial: Finding, retry: Finding) {
+  const correction = { text: analysis([retry]) };
+  return runRealReview(
+    [initialTask, awaitCritics, { text: analysis([initial]) }, correction, correction, correction],
+    (axis, toolResults, call, user) =>
+      axis === "A6"
+        ? toolResults.length === 0
+          ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+          : submitted
+        : yieldingCritic(axis, toolResults, call, user),
+    undefined,
+    undefined,
+    {
+      fixtureFiles: {
+        ...PROVEN_MOVE_FIXTURE,
+        head: { ...PROVEN_MOVE_FIXTURE.head, "src/new.ts": MOVED_SITE_NEW },
+      },
+    },
+  );
+}
+
+test.concurrent(
+  "#442 valid site transfer: an unrefuted new blocker cannot disappear through a proven pre-existing move",
+  async () => {
+    // Both quotes resolve. The coordinator substitutes the other site without changing the claim or disposition.
+    const moved = movedSiteLibFinding("A6");
+    const result = await runValidSiteTransfer(movedSiteNewCandidate(), moved, moved);
+    expect(result.terminalResults).toEqual([]);
+    expect(result.stdout).toBe("");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.snapshot.outcome).toBe("error");
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
+    expect(steeringSent(result)[0]).toContain("A6:1");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 valid site transfer: correcting a mismatched line keeps the new blocker without a countercheck",
+  async () => {
+    const candidate = movedSiteNewCandidate();
+    const shifted = { ...candidate, evidence: { ...candidate.evidence, startLine: 1, endLine: 1 } };
+    const result = await runValidSiteTransfer(shifted, shifted, candidate);
+    expectAdmitted(result, 0, null, failures(), steered({ attribution: 1 }), analysis([candidate]));
+    expect(steeringSent(result)[0]).toContain("evidence_quote_mismatch");
+  },
+  RUN_TIMEOUT,
+);
+
 function runDuplicateKeyWithdrawal(fixtureFiles: NonNullable<RunOptions["fixtureFiles"]>) {
   // The cited range misses the quote, so attribution mechanically fails as unproven.
   const unproven = finding("  return a - b;", {

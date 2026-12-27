@@ -808,6 +808,10 @@ export class ReviewCriticEvidence {
     return this.adjudication.candidateMatches(analysis);
   }
 
+  unrefutedSiteTransfers(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
+    return this.adjudication.unrefutedSiteTransfers(analysis);
+  }
+
   /** Findings restored to a confirmed candidate's exact severity and blocking disposition. */
   confirmedRestorations(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
     return this.adjudication.confirmedRestorations(analysis);
