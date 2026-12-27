@@ -769,6 +769,21 @@ test("an SDK adapter without its provider state directory exits with the configu
   expect(result.stderr).toContain("Review SDK requires its dedicated provider state directory");
 });
 
+test.each([
+  { stage: "initial", start: "Use ONE initial task call", end: "\n2. Require each initial critic" },
+  { stage: "relaunch", start: "Put only the axes whose critic failed in one task call", end: "\n3. Reconcile" },
+])("#453 context contract for the $stage critic batch", async ({ start, end }) => {
+  const prompt = promptOf(await capture());
+  const from = prompt.indexOf(start);
+  const until = prompt.indexOf(end, from);
+  expect(from).toBeGreaterThanOrEqual(0);
+  expect(until).toBeGreaterThan(from);
+  const instructions = prompt.slice(from, until);
+  expect(instructions).toContain("explicit inheritContext none");
+  expect(instructions).toContain("Omit the top-level `context` key entirely, even when null or empty.");
+  expect(instructions).toContain("Put shared facts in each task's `assignment`.");
+});
+
 test("requires complete critic analysis and structured final JSON without external mutations or PR execution", async () => {
   const prompt = promptOf(await capture());
   expect(prompt).toContain("All substantive code analysis MUST be performed by critic subagents");
