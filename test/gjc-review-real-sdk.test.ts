@@ -2849,6 +2849,44 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+function runUpgradedSiteTransfer(retry: Finding) {
+  const upgraded = movedSiteNewCandidate();
+  // Only the anchor is wrong; the coordinator's P1 still cites a valid new failure site.
+  const initial = {
+    ...upgraded,
+    attribution: {
+      ...upgraded.attribution,
+      anchors: upgraded.attribution.anchors.map((anchor) => ({ ...anchor, quote: "wrong" })),
+    },
+  };
+  return runValidSiteTransfer({ ...upgraded, severity: "P2", blocking: false }, initial, retry);
+}
+
+test.concurrent(
+  "#272 upgraded transfer: replacing a coordinator-upgraded blocker with a pre-existing move cannot approve",
+  async () => {
+    const result = await runUpgradedSiteTransfer(movedSiteLibFinding("A6"));
+    expect(steeringSent(result)[0]).toContain("anchor_quote_mismatch");
+    expect(result.terminalResults).toEqual([]);
+    expect(result.stdout).toBe("");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.snapshot.outcome).toBe("error");
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272 upgraded transfer: correcting the anchor keeps the coordinator-upgraded new blocker",
+  async () => {
+    const corrected = movedSiteNewCandidate();
+    const result = await runUpgradedSiteTransfer(corrected);
+    expectAdmitted(result, 0, null, failures(), steered({ attribution: 1 }), analysis([corrected]));
+    expect(steeringSent(result)[0]).toContain("anchor_quote_mismatch");
+  },
+  RUN_TIMEOUT,
+);
+
 test.concurrent(
   "#442 valid site transfer: correcting a mismatched line keeps the new blocker without a countercheck",
   async () => {

@@ -505,8 +505,8 @@ export async function runReviewProcess(
     // each failed candidate gets one chance to replace its witness or withdraw.
     const attributionSteered = new Set<string>();
     let attributionNarrativeRebuild = false;
-    // A consequential attribution_unproven candidate withdrawn or downgraded
-    // after its bounded correction can never be filtered into an approval.
+    // A correction can establish a new defect at another site, but cannot
+    // refute the original unproven consequential finding by replacing it.
     let attributionUnprovenWithdrawn = false;
     let pendingAttributionCorrection:
       | {
@@ -615,15 +615,17 @@ export async function runReviewProcess(
         };
       }
       if (pendingAttributionCorrection !== undefined) {
+        const changedSites = new Set<number>();
         const correction = matchAttributionCorrection(
           pendingAttributionCorrection.previous,
           checked.analysis,
           pendingAttributionCorrection.failedIndices,
+          (index) => changedSites.add(index),
         );
         if (
           correction.ok &&
-          pendingAttributionCorrection.unprovenConsequentialIndices.some((index) =>
-            correction.withdrawnIndices.includes(index),
+          pendingAttributionCorrection.unprovenConsequentialIndices.some(
+            (index) => correction.withdrawnIndices.includes(index) || changedSites.has(index),
           )
         )
           attributionUnprovenWithdrawn = true;
@@ -753,6 +755,7 @@ export async function runReviewProcess(
             assertRequiredEvidence: () => criticEvidence.assertAccepted(),
             ...(hostConfirmations === undefined ? {} : { hostConfirmations }),
           });
+          if (attributionUnprovenWithdrawn && rebuilt.verdict === "APPROVED") failUnprovenApproval();
           return { text: JSON.stringify(rebuilt) };
         }
         if (!hasHostConfirmation) return { text };

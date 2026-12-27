@@ -382,12 +382,14 @@ function countCandidateWitnesses(findings: NativeReviewAnalysis["findings"]): Ma
  * candidates and report which original indices were withdrawn. Exact copies
  * consume non-eligible findings first and eligible findings second; remaining
  * candidate keys may change a witness only through a unique pair, else the
- * correction fails closed.
+ * correction fails closed. Report site changes separately from withdrawals
+ * only after the entire correction has matched.
  */
 export function matchAttributionCorrection(
   previous: NativeReviewAnalysis,
   next: NativeReviewAnalysis,
   failedIndices: readonly number[],
+  onSiteChange?: (previousIndex: number) => void,
 ): AttributionCorrectionMatch {
   if (previous.headSha !== next.headSha || previous.baseSha !== next.baseSha)
     return { ok: false, reason: "unrelated_finding_changed" };
@@ -429,7 +431,7 @@ export function matchAttributionCorrection(
   consumeExact(exactEligible);
   const previousBindings = countCandidateWitnesses(previous.findings);
   const nextBindings = countCandidateWitnesses(next.findings);
-  const nextCounts = new Map<string, number>();
+  const nextGroups = new Map<string, number[]>();
   for (const [index, finding] of next.findings.entries()) {
     if (matchedNext[index]) continue;
     const key = attributionCandidateKey(finding);
@@ -442,20 +444,21 @@ export function matchAttributionCorrection(
     // An unmatched copy of a previous candidate/witness binding, even with
     // axes reordered, must not raise that binding's multiplicity; fail closed.
     if (previousCount > 0 && nextCount > previousCount) return { ok: false, reason: "new_or_changed_candidate" };
-    nextCounts.set(key, (nextCounts.get(key) ?? 0) + 1);
+    appendIndex(nextGroups, key, index);
   }
   const previousGroups = new Map<string, number[]>();
   for (const [index, key] of previousKeys.entries()) {
     if (!usedPrevious.has(index)) appendIndex(previousGroups, key, index);
   }
-  for (const [key, remainingNext] of nextCounts) {
+  const changedSites: number[] = [];
+  for (const [key, remainingNext] of nextGroups) {
     const remainingPrevious = previousGroups.get(key) ?? [];
     if (remainingPrevious.length === 0)
       return {
         ok: false,
         reason: nonEligibleIdentities.has(key) ? "unrelated_finding_changed" : "new_or_changed_candidate",
       };
-    if (remainingPrevious.length > 1 || remainingNext > 1)
+    if (remainingPrevious.length > 1 || remainingNext.length > 1)
       return {
         ok: false,
         reason: remainingPrevious.some((index) => !eligible.has(index))
@@ -464,6 +467,18 @@ export function matchAttributionCorrection(
       };
     const previousIndex = remainingPrevious[0]!;
     if (!eligible.has(previousIndex)) return { ok: false, reason: "unrelated_finding_changed" };
+    // Only the evidence identifies the original site. Anchors and causal
+    // explanations may be repaired without abandoning that citation.
+    const before = previous.findings[previousIndex]!.evidence;
+    const after = next.findings[remainingNext[0]!]!.evidence;
+    if (
+      before.revision !== after.revision ||
+      before.path.replace(/^(?:\.\/)+/, "") !== after.path.replace(/^(?:\.\/)+/, "") ||
+      before.startLine !== after.startLine ||
+      before.endLine !== after.endLine ||
+      before.quote !== after.quote
+    )
+      changedSites.push(previousIndex);
     usedPrevious.add(previousIndex);
   }
   const withdrawnIndices: number[] = [];
@@ -472,6 +487,7 @@ export function matchAttributionCorrection(
     if (!eligible.has(index)) return { ok: false, reason: "unrelated_finding_withdrawn" };
     withdrawnIndices.push(index);
   }
+  for (const index of changedSites) onSiteChange?.(index);
   return { ok: true, withdrawnIndices };
 }
 
