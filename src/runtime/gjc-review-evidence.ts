@@ -20,6 +20,13 @@ import {
 export { placeholderYield };
 
 export const REVIEW_CRITIC_EVIDENCE_ERROR = "Review required critic evidence is incomplete or invalid";
+
+export class ReviewCriticEvidenceError extends Error {
+  constructor() {
+    super(REVIEW_CRITIC_EVIDENCE_ERROR);
+  }
+}
+
 /** Which rule rejected, as a fixed non-secret code for retained diagnostics. */
 export const REVIEW_CRITIC_REJECTIONS = [
   "task_request",
@@ -365,7 +372,7 @@ export class ReviewCriticEvidence {
   private reject(reason: ReviewCriticRejection): never {
     this.failed = true;
     this.rejection ??= reason;
-    throw new Error(REVIEW_CRITIC_EVIDENCE_ERROR);
+    throw new ReviewCriticEvidenceError();
   }
 
   summary(): ReviewCriticEvidenceSummary {

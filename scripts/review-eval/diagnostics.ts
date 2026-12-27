@@ -28,6 +28,7 @@ import {
   REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT,
   type ReviewExecutionDiagnostics,
 } from "../../src/runtime/gjc-review-diagnostics.js";
+import { REVIEW_CRITIC_REJECTIONS, type ReviewCriticRejection } from "../../src/runtime/gjc-review-evidence.js";
 import {
   REVIEW_STEERING_REASONS,
   REVIEW_STEERING_TURN_LIMIT,
@@ -143,6 +144,8 @@ export interface EvaluationRunDiagnostics {
   readonly terminalAssistantAccepted: boolean | Unknown;
   readonly observedEvents: number | Unknown;
   readonly steering: EvaluationDiagnosticsSteering | Unknown;
+  /** Absent without evidence; null records an explicit non-rejection. */
+  readonly criticRejection?: ReviewCriticRejection | null;
   readonly criticWatchdog: { readonly stall: number; readonly runtime: number } | Unknown;
   readonly aggregates: readonly EvaluationDiagnosticsAggregate[] | Unknown;
   readonly childLifecycle: EvaluationDiagnosticsChildLifecycle | Unknown;
@@ -330,6 +333,7 @@ function parseChildLifecycle(
  * text, negative or non-integer counters and oversized JSON are rejected.
  */
 export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnostics {
+  const hasRejection = isRecord(value) && Object.hasOwn(value, "criticRejection");
   const raw = exactObject(value, [
     "schema",
     "stage",
@@ -339,6 +343,7 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
     "terminalAssistantAccepted",
     "observedEvents",
     "steering",
+    ...(hasRejection ? ["criticRejection"] : []),
     "criticWatchdog",
     "aggregates",
     "childLifecycle",
@@ -396,6 +401,12 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
     terminalAssistantAccepted,
     observedEvents,
     steering,
+    ...(hasRejection
+      ? {
+          criticRejection:
+            raw.criticRejection === null ? null : enumeration(raw.criticRejection, REVIEW_CRITIC_REJECTIONS),
+        }
+      : {}),
     criticWatchdog,
     aggregates,
     childLifecycle,
@@ -609,6 +620,7 @@ export function projectReviewExecutionDiagnostics(value: unknown): EvaluationRun
     terminalAssistantAccepted: parsed.terminalAssistantAccepted,
     observedEvents: parsed.observedEvents,
     steering: parsed.steering === undefined ? "unknown" : projectSteering(parsed.steering),
+    ...(Object.hasOwn(parsed, "criticEvidence") ? { criticRejection: parsed.criticEvidence!.rejection } : {}),
     criticWatchdog:
       parsed.criticWatchdog === undefined
         ? "unknown"

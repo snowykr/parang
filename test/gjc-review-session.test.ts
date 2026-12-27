@@ -1348,20 +1348,54 @@ test("propagates unsuccessful GJC execution", async () => {
   });
 });
 
-/** Runs a review whose process fails with the given output, returning the thrown error and journal entries. */
+/** Capture a failed review in memory, using either fixed output or a child runner. */
 async function failedSessionJournal(
   cwd: string,
-  output: { readonly stdout: string; readonly stderr: string },
+  output: { readonly stdout: string; readonly stderr: string } | GjcReviewSessionInput["runner"],
+  diagnostics?: GjcReviewSessionInput["diagnostics"],
 ): Promise<{ readonly error: Error; readonly entries: readonly Record<string, unknown>[] }> {
   const lines: string[] = [];
   const logger = new StructuredLogger({ write: (line) => lines.push(line) });
   const error = await runGjcReviewSession({
-    ...sessionInput(cwd, async () => ({ exitCode: 1, ...output })),
+    ...sessionInput(cwd, typeof output === "function" ? output : async () => ({ exitCode: 1, ...output })),
+    ...(diagnostics ? { diagnostics } : {}),
     logger,
   }).catch((cause: unknown) => cause);
-  expect(error).toBeInstanceOf(Error);
-  return { error: error as Error, entries: lines.map((line) => JSON.parse(line) as Record<string, unknown>) };
+  if (!(error instanceof Error)) throw new Error("Expected review failure");
+  return { error, entries: lines.map((line) => JSON.parse(line) as Record<string, unknown>) };
 }
+
+test("#461 first tool task_shape rejection reaches the exit classifier through a real Bun child", async () => {
+  for (const scenario of ["task_shape", "prompt_error"] as const) {
+    await withCheckout(async (cwd) => {
+      const preload = join(cwd, "failure-fixture.ts");
+      await writeFile(preload, startupAuthProbePreload(scenario));
+      const diagnostic = createReviewDiagnosticStore({
+        workspaceRoot: dirname(cwd),
+        checkoutName: "checkout",
+        jobId: "job-1",
+        attemptId: "attempt-1",
+        headSha: head,
+        baseSha: base,
+        environment: {},
+      });
+      const { error, entries } = await failedSessionJournal(cwd, reviewProcessWithPreload(preload), {
+        executionPath: diagnostic.executionPath,
+        retainTerminalAnalysis: diagnostic.captureResult,
+        rejectTerminalResult: diagnostic.rejectTerminalResult,
+      });
+      expect(await Bun.file(join(cwd, "prompt-entered")).exists()).toBeTrue();
+      const snapshot = await Bun.file(diagnostic.executionPath).json();
+      const rejected = scenario === "task_shape";
+      expect(snapshot.criticEvidence.rejection === (rejected ? "task_shape" : null)).toBeTrue();
+      expect(snapshot.observedEvents).toBe(0);
+      expect(error instanceof GjcReviewSessionExitError && error.failureKind).toBe(
+        rejected ? "review_critic_evidence_error" : "unknown",
+      );
+      expect(JSON.stringify([snapshot, error.message, entries]).includes("TASK-ARG-CANARY")).toBeFalse();
+    });
+  }
+}, 60_000);
 
 test("classifies a failed review only from exact fixed stderr lines after Bun ANSI stripping", async () => {
   await withCheckout(async (cwd) => {
@@ -1670,9 +1704,9 @@ function reviewProcessWithPreload(preload: string): GjcReviewSessionInput["runne
  * The pinned SDK bootstraps startup auth with
  * `options.startupAuthConfig ?? resolveStartupAuthConfig(agentDir)`. This
  * fixture keeps that exact expression so the child proves which authority it
- * actually used, then emits one accepted six-axis critic cohort.
+ * actually used. By default it emits one accepted six-axis critic cohort.
  */
-function startupAuthProbePreload(): string {
+function startupAuthProbePreload(scenario: "accepted" | "task_shape" | "prompt_error" = "accepted"): string {
   return `import { mock } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1718,6 +1752,15 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       formatCompactContext: () => "",
       settings: { override: () => {} },
       prompt: async () => {
+        const scenario = ${JSON.stringify(scenario)};
+        if (scenario !== "accepted") writeFileSync(join(process.cwd(), "prompt-entered"), "1");
+        if (scenario === "prompt_error") throw new Error("Synthetic prompt failure");
+        if (scenario === "task_shape") {
+          listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
+            agent: "critic", tasks: [{ id: "A1", assignment: ["TASK", "ARG", "CANARY"].join("-") }],
+          } });
+          return;
+        }
         const axes = ["A1", "A2", "A3", "A4", "A5", "A6"];
         listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
           agent: "critic", tasks: axes.map(id => ({ id, description: id, assignment: "Inspect admitted source", inheritContext: "none" })),

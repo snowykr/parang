@@ -2118,6 +2118,48 @@ test("#461: preserves bounded failure diagnostics through worker and runner with
   }
 });
 
+test("#461 critic rejection: projects only validated checkpoint reasons through worker and runner", async () => {
+  const { criticEvidence, ...legacy } = projectionRecord(diagnosticFailureSnapshot());
+  const evidence = projectionRecord(criticEvidence);
+  const rejected = { ...evidence, rejection: "task_shape" };
+  const canary = "raw-critic-rejection-secret-461";
+  for (const [name, snapshot, expected] of [
+    ["rejected", { ...legacy, criticEvidence: rejected }, "task_shape"],
+    ["not rejected", { ...legacy, criticEvidence: { ...evidence, rejection: null } }, null],
+    ["legacy", legacy, undefined],
+    ["malformed", { ...legacy, criticEvidence: { rejection: "task_shape" } }, "invalid"],
+    ["free text", { ...legacy, criticEvidence: { ...evidence, rejection: canary } }, "invalid"],
+    ["extra key", { ...legacy, criticEvidence: { ...rejected, rawReason: canary } }, "invalid"],
+  ] as const) {
+    const modules = diagnosticSessionModules({ snapshot, outcome: "failed" });
+    let workerResponse: EvaluationReviewWorkerResponse | undefined;
+    const transport: EvaluationWorkerTransport = async (request) => {
+      if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+      workerResponse = (await executeEvaluationWorkerRequest(
+        request,
+        workerDependencies(modules),
+      )) as EvaluationReviewWorkerResponse;
+      return workerResponse;
+    };
+    const result = await runReviewEvaluationPilot(diagnosticPilotOptions(transport));
+    expect(result.record.errorCode, name).toBe("session_failed");
+    for (const output of [workerResponse, result.run, result.record]) {
+      const diagnostics = projectionRecord(diagnosticsOf(output));
+      expect(JSON.stringify(output), name).not.toContain(canary);
+      expect(Object.hasOwn(diagnostics, "criticEvidence"), name).toBe(false);
+      expect(Object.hasOwn(diagnostics, "rawReason"), name).toBe(false);
+      if (expected === "invalid") {
+        expect(diagnostics, name).toEqual({ ...unknownEvaluationDiagnostics() });
+        expect(Object.hasOwn(diagnostics, "criticRejection"), name).toBe(false);
+      } else {
+        assertBoundedFailureDiagnostics(diagnostics);
+        expect(Object.hasOwn(diagnostics, "criticRejection"), name).toBe(expected !== undefined);
+        expect(diagnostics.criticRejection, name).toBe(expected);
+      }
+    }
+  }
+});
+
 test("#461: preserves bounded completed diagnostics and removes the temporary checkpoint", async () => {
   const executionPaths: string[] = [];
   let clock = 1_000_000;
@@ -2239,6 +2281,13 @@ test("#461: rejects unknown or free-form diagnostic values instead of preserving
       canary: "raw-free-outcome-secret",
       mutate: (diagnostics) => {
         diagnostics.outcome = "raw-free-outcome-secret";
+      },
+    },
+    {
+      name: "critic rejection",
+      canary: "raw-critic-rejection-secret-461",
+      mutate: (diagnostics) => {
+        diagnostics.criticRejection = "raw-critic-rejection-secret-461";
       },
     },
     {

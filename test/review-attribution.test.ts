@@ -1394,6 +1394,45 @@ test("#272 same-hunk: a new caller outside the moved failure citation requires i
   expectDecision(confirmed, "introduced_or_worsened");
 });
 
+test("#272 order-move: moving f and its call before x initializes requires independent confirmation", async () => {
+  const path = "src/order.js";
+  const declarations = ["const x = { id: 1 };", ...Array.from({ length: 11 }, (_, i) => `const value${i} = ${i};`)];
+  const block = ["function f() {", "  return x.id;", "}", "f();"];
+  const fixture = await createFixture({
+    base: { [path]: [...declarations, ...block, ""].join("\n") },
+    headCommits: [
+      {
+        message: "move f and its call ahead of x initialization",
+        changes: [{ kind: "write", path, content: [...block, ...declarations, ""].join("\n") }],
+      },
+    ],
+  });
+  expect(fixture.mergeBaseSha).toBe(fixture.baseSha);
+  const diff = await git(fixture.cwd, "diff", "-U0", fixture.mergeBaseSha, fixture.headSha, "--", path);
+  expect(diff.match(/^@@ [^@]+ @@/gm)).toEqual(["@@ -0,0 +1,4 @@", "@@ -13,4 +16,0 @@"]);
+  expect(await fixture.readRange(fixture.baseSha, path, 13, 16)).toBe(block.join("\n"));
+  expect(await fixture.readRange(fixture.headSha, path, 1, 4)).toBe(block.join("\n"));
+  const evidence = headEvidence(path, 2, "  return x.id;");
+  await assertExistingCitationCheckAccepts(fixture, evidence);
+  const anchor = headAnchor(path, 4, "f();");
+  const witness = candidate(
+    evidence,
+    statement(
+      "The module loads.",
+      "x was initialized before f() read x.id.",
+      "The unchanged call now runs before the declaration of x.",
+      "Calling f() while x is uninitialized throws a ReferenceError at return x.id.",
+      [anchor],
+    ),
+  );
+  const context = contextFor(fixture);
+  const decision = await classify(context, witness);
+  expectDecision(decision, "attribution_unproven");
+  expect(decision.reason).toBe("independent_confirmation_required");
+  const confirmed = await classifyWithIndependentConfirmation(context, witness, "confirmed", [citationOf(anchor)]);
+  expectDecision(confirmed, "introduced_or_worsened");
+});
+
 test("suppresses a pre-existing defect whose line was moved within a touched file", async () => {
   const fixture = await createFixture({
     base: {

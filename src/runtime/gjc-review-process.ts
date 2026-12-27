@@ -37,7 +37,11 @@ import {
   stripTaskDuplicatePolicy,
 } from "./gjc-review-adjudication.js";
 import { ReviewDiagnosticsObserver } from "./gjc-review-diagnostics.js";
-import { REVIEW_CRITIC_EVIDENCE_ERROR, ReviewCriticEvidence } from "./gjc-review-evidence.js";
+import {
+  REVIEW_CRITIC_EVIDENCE_ERROR,
+  ReviewCriticEvidence,
+  ReviewCriticEvidenceError,
+} from "./gjc-review-evidence.js";
 import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
 import {
   REVIEW_CREDENTIAL_HEADER,
@@ -370,9 +374,9 @@ export async function runReviewProcess(
     if (observationFailure) return;
     try {
       action();
-    } catch {
+    } catch (error) {
       // SDK hook dispatch can swallow exceptions. Explicitly fail the awaited session instead.
-      observationFailure = new Error(message);
+      observationFailure = error instanceof ReviewCriticEvidenceError ? error : new Error(message);
       abortSession();
     }
   };
@@ -932,6 +936,12 @@ export async function reviewProcessMain(options: ReviewProcessOptions = {}): Pro
     // coordinator's last await timeout after the result was handed off.
     process.exit(0);
   } catch (error) {
+    if (error instanceof ReviewCriticEvidenceError) {
+      await new Promise<void>((resolve) =>
+        process.stderr.write(`error: ${REVIEW_CRITIC_EVIDENCE_ERROR}\n`, () => resolve()),
+      );
+      process.exit(1);
+    }
     if (!(error instanceof ReviewConfigurationError)) throw error;
     // The host does not run a review again that exits with this status.
     process.stderr.write(`${error.name}: ${error.message}\n`);
