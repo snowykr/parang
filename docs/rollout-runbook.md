@@ -535,6 +535,12 @@ axes: []}`, `outcome: "none"`). Implementation and validation are in
 `test/gjc-review-evidence.test.ts`, `test/gjc-review-real-sdk.test.ts` and
 `test/gjc-review-diagnostics.test.ts`.
 
+Until all six axes are complete, the coordinator's model sees a `task` schema
+that omits the top-level `context` field and requires each task's `inheritContext`
+to be the string `none`. For both initial and replacement batches, the SDK
+evidence check rejects shared `context` but still accepts an omitted
+`inheritContext` as equivalent to `none`.
+
 Separately, trusted in-memory SDK observations gate terminal acceptance: one initial
 root task batch must request critic IDs A1–A6 with each task's `inheritContext`
 omitted or set to exactly `none` (GJC 0.23.0 treats omission as equivalent to
@@ -568,8 +574,11 @@ host's prompt and keeps it, so every critic, initial or relaunched, and every
 countercheck reads the same context, never the coordinator's text (a review it
 wrote before launching any critic included) or the host's steering messages. The retained diagnostics count these failures by a fixed cause
 code (`criticEvidence.criticFailures`); files written before `submitted_then_failed`
-existed still parse. Afterward factual resumes and new critic counterchecks remain
-available, and task batches are not checked: one may name any agent and any
+existed still parse. Once all six axes are complete, ordinary follow-ups use the
+original SDK `task` schema again. Factual resumes and new critic counterchecks
+remain available. The independent countercheck rules below still apply.
+For ordinary follow-ups, the six-axis gate no longer checks task batches:
+one may name any agent and any
 `inheritContext` (the SDK's spawn allowlist admits only critics, and the review
 session's SDK refuses forked context itself), and no later critic counts toward an
 axis. A child whose agent is not `critic` is still rejected at any time. The final message must be emitted after this

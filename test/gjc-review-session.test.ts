@@ -16,7 +16,11 @@ import { renderFormalReview } from "../src/review/renderer.js";
 import { BUN_UNTRUSTED_CWD_ARGS, REVIEW_PROCESS_START_DIRECTORY } from "../src/runtime/bun-untrusted-cwd.js";
 import { REVIEW_ADJUDICATION_ERROR, ReviewAdjudicationError } from "../src/runtime/gjc-review-adjudication.js";
 import { REVIEW_CRITIC_EVIDENCE_ERROR } from "../src/runtime/gjc-review-evidence.js";
-import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "../src/runtime/gjc-review-policy.js";
+import {
+  GJC_REVIEW_EXECUTION_POLICY,
+  INITIAL_CRITIC_TASK_POLICY,
+  REVIEW_CONFIG_EXIT_CODE,
+} from "../src/runtime/gjc-review-policy.js";
 import {
   GJC_REVIEW_CRITIC,
   GJC_REVIEW_FAILURE_KINDS,
@@ -170,8 +174,19 @@ test("binds analysis instructions, critic and protocol into canonical policy", (
     protocol: GJC_REVIEW_PROTOCOL,
     promptDigest: GJC_REVIEW_PROMPT_DIGEST,
     executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
+    initialCriticTaskPolicy: INITIAL_CRITIC_TASK_POLICY,
   });
   expect(gjcReviewPolicyDigest()).toBe(sha256Hex(canonicalizeJson(gjcReviewPolicyBinding())));
+  for (const field of ["description", "omittedTopLevelField", "requiredTaskField", "inheritContext"] as const) {
+    const changed = {
+      ...gjcReviewPolicyBinding(),
+      initialCriticTaskPolicy: {
+        ...INITIAL_CRITIC_TASK_POLICY,
+        [field]: `${INITIAL_CRITIC_TASK_POLICY[field]}changed`,
+      },
+    };
+    expect(sha256Hex(canonicalizeJson(changed))).not.toBe(gjcReviewPolicyDigest());
+  }
   for (const field of ["critic", "analysis", "protocol"] as const) {
     expect(sha256Hex(canonicalizeJson({ ...policy, [field]: `${policy[field]}changed` }))).not.toBe(
       GJC_REVIEW_PROMPT_DIGEST,
