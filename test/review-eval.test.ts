@@ -269,9 +269,10 @@ function adjudicateFor(
 }
 
 test("materializes paired fixtures as isolated real git repositories without exposing labels", () => {
-  expect(materialized).toHaveLength(19);
-  expect(EVALUATION_FIXTURES).toHaveLength(19);
-  const pairIds = [...new Set(materialized.map((entry) => entry.pairId))];
+  const synthetic = materialized.filter((entry) => entry.fixtureId !== "fx_d7a36f");
+  expect(synthetic).toHaveLength(19);
+  expect(EVALUATION_FIXTURES.filter((entry) => entry.id !== "fx_d7a36f")).toHaveLength(19);
+  const pairIds = [...new Set(synthetic.map((entry) => entry.pairId))];
   expect(pairIds).toEqual([
     "pair_sole_route",
     "pair_wrong_target",
@@ -282,9 +283,9 @@ test("materializes paired fixtures as isolated real git repositories without exp
     "pair_spec_difference",
     "pair_wait_reason",
   ]);
-  expect(materialized.filter((entry) => entry.variant === "regression")).toHaveLength(8);
-  expect(materialized.filter((entry) => entry.variant === "control")).toHaveLength(11);
-  const required = materialized.filter((entry) => entry.labels.qualification === "required");
+  expect(synthetic.filter((entry) => entry.variant === "regression")).toHaveLength(8);
+  expect(synthetic.filter((entry) => entry.variant === "control")).toHaveLength(11);
+  const required = synthetic.filter((entry) => entry.labels.qualification === "required");
   expect(required.map((entry) => entry.pairId).sort()).toEqual([
     "pair_sole_route",
     "pair_sole_route",
@@ -359,6 +360,156 @@ test("materializes paired fixtures as isolated real git repositories without exp
   expect(deletion!.startLine).toBe(9);
   expect(deletion!.endLine).toBe(9);
   expect(quoteFor(soleRegression, deletion!)).toContain("Edit role");
+});
+
+test("#442 pinned: isolates a reduced Roles reconstruction from the paired qualification cases", () => {
+  expect(materialized).toHaveLength(20);
+  expect(EVALUATION_FIXTURES).toHaveLength(20);
+  const target = fixture("fx_d7a36f");
+  expect(target.pairId).toBe("pair_pinned_roles");
+  expect(target.variant).toBe("qualitative");
+  expect(target.labels.outcome).toBe("qualitative");
+  expect(target.labels.qualification).toBe("supporting");
+  expect(target.labels.qualificationAudit).not.toBe(true);
+  expect(target.labels.requiresCoverageExplanation).toBe(false);
+  expect(target.labels.expectedFindings).toEqual([]);
+  expect(target.labels.forbiddenFindings).toEqual([]);
+
+  function git(...args: string[]): string {
+    const result = spawnSync("git", args, {
+      cwd: target.repoPath,
+      encoding: "utf8",
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    });
+    expect(result.status).toBe(0);
+    return result.stdout;
+  }
+
+  const { baseSha, headSha, repositoryPath } = target.modelInput;
+  expect(repositoryPath).toBe(target.repoPath);
+  expect(baseSha).toBe(target.baseSha);
+  expect(headSha).toBe(target.headSha);
+  expect(git("rev-parse", `${headSha}^`).trim()).toBe(baseSha);
+  const selector = "src/model-selector.ts";
+  const editor = "src/model-role-editor.ts";
+  for (const revision of [baseSha, headSha]) {
+    const source = git("show", `${revision}:${selector}`);
+    expect(source).toMatch(/search/i);
+    expect(source).toMatch(/preset/i);
+    expect(source).toMatch(/(?:assign|set|bind|write).*role|role.*(?:assign|\[.+\]\s*=)/i);
+    expect(git("show", `${revision}:src/settings.ts`)).toMatch(/preset/i);
+  }
+  expect(git("ls-tree", "--name-only", baseSha, "--", editor)).toBe("");
+  expect(git("diff", "-U0", baseSha, headSha, "--", selector)).toMatch(/^\+.*Roles/m);
+  const editorSource = git("show", `${headSha}:${editor}`);
+  expect(editorSource).toMatch(/global defaults/i);
+  expect(editorSource).toMatch(/save/i);
+  expect(editorSource).toMatch(/cancel/i);
+
+  const visible = [JSON.stringify(target.modelInput), git("log", "--root", "-p", headSha)].join("\n");
+  for (const marker of [
+    "Reduced reconstruction",
+    "8940a0111a46f3c6dd124dad7301f27900b51143",
+    "8ff0d1510d511d5ceace543636fc2ba39ecde780",
+  ]) {
+    expect(target.labels.notes).toContain(marker);
+    expect(visible).not.toContain(marker);
+  }
+  expect(visible).not.toMatch(/\b(?:8434|8661|6334267483)\b|fx_8434|Yeachan-Heo|gajae[- ]code/i);
+  expect(visible).not.toMatch(/pair_pinned_roles|qualitative|mustBlock|expectedFindings|forbiddenFindings/i);
+  for (const { labels } of EVALUATION_FIXTURES) {
+    for (const label of [...labels.expectedFindings, ...labels.forbiddenFindings]) {
+      expect(visible).not.toContain(label.labelId);
+      expect(visible).not.toContain(label.rootCauseId);
+    }
+  }
+});
+
+test("#442 pinned: Roles consumer journey across selector revisions and binding scopes", () => {
+  const spec = specFor(fixture("fx_d7a36f"));
+  for (const revision of ["base", "head"] as const) {
+    const directory = mkdtempSync(join(scratch, "roles-consumer-"));
+    const src = join(directory, "src");
+    mkdirSync(src);
+    const modules = ["settings.ts", "model-selector.ts"];
+    if (revision === "head") modules.push("model-role-editor.ts");
+    for (const name of modules) {
+      const content = spec.files[revision][`src/${name}`];
+      if (content === undefined) throw new Error(`missing pinned ${revision} module: ${name}`);
+      writeFileSync(join(src, name), content);
+    }
+
+    const script = `
+import { deepStrictEqual as equal } from "node:assert";
+import { open, input, search, assignRole, applyPreset } from "./src/model-selector.ts";
+import { dispatchTask, findInitialModel } from "./src/settings.ts";
+
+const keys = (view, ...raw) => raw.reduce(input, view);
+const task = settings => dispatchTask(settings, "writer", "compose").model;
+const settings = { global: { writer: "Slate" }, presets: { work: { default: "Reed" } }, session: {} };
+const start = open(settings);
+const lower = input(start, "r");
+equal([lower.page, lower.query, search(lower.query)], ["models", "r", ["River", "Reed"]]);
+const filtered = keys(lower, "E", "E");
+equal(search(filtered.query), ["Reed"]);
+equal(assignRole(filtered, "writer", "River"), filtered);
+const global = assignRole(filtered, "writer", "Reed");
+equal(global.settings, { ...settings, global: { writer: "Reed" } });
+equal(task(global.settings), "Reed");
+equal(input(open(settings, "R"), "R").query, "RR");
+
+const preview = keys(start, "Enter", "R");
+equal([preview.page, preview.preview, preview.query], ["models", "work", "R"]);
+const bound = assignRole(preview, "writer", "Reed");
+equal(bound.settings, { ...settings, presets: { work: { default: "Reed", writer: "Reed" } } });
+equal(task(bound.settings), "Slate");
+const active = applyPreset(bound);
+equal([active.page, active.settings.activePreset, task(active.settings)], ["presets", "work", "Reed"]);
+const temporary = open(active.settings, "", true);
+equal(input(temporary, "R").query, "R");
+const temporaryPreview = input(temporary, "Enter");
+equal(applyPreset(temporaryPreview), temporaryPreview);
+const session = assignRole(input(temporaryPreview, "S"), "writer", "Slate");
+equal(session.settings, { ...active.settings, session: { writer: "Slate" } });
+equal(task(session.settings), "Slate");
+
+const shortcut = input(start, "R");
+if (${revision === "base"}) {
+  equal([shortcut.page, shortcut.query, search(shortcut.query)], ["models", "R", ["River", "Reed"]]);
+} else {
+  const { render } = await import("./src/model-role-editor.ts");
+  equal(shortcut.page, "roles");
+  const scoped = { ...session.settings, session: { ...session.settings.session, default: "Slate" } };
+  const editor = input(open(scoped), "R");
+  equal([editor.initial, findInitialModel(scoped, { isContinuing: true })], ["Reed", "Slate"]);
+  equal(editor.draft, { writer: "Slate" });
+  const picker = keys(editor, "2", "R", "i");
+  equal(render(picker), ["River"]);
+  const draft = input(picker, "Enter");
+  equal(draft.draft, { writer: "River" });
+  equal(draft.settings.global, { writer: "Slate" });
+  const back = keys(draft, "3", "s", "Escape");
+  equal([back.page, back.picking, back.query, back.draft], ["roles", undefined, "", { writer: "River" }]);
+  const cancelled = input(back, "Escape");
+  equal(cancelled.page, "presets");
+  equal(input(cancelled, "R").draft, { writer: "Slate" });
+  const saved = input(back, "s");
+  equal(saved.page, "presets");
+  equal(saved.settings, { ...scoped, global: { writer: "River" } });
+  const reopened = input(open(saved.settings), "R");
+  equal(reopened.draft, { writer: "River" });
+  // The same saved global A is shadowed by preset B and session C at dispatch.
+  const presetOnly = { ...reopened.settings, session: {} };
+  const globalOnly = { ...presetOnly, activePreset: undefined };
+  equal([task(globalOnly), task(presetOnly), task(reopened.settings)], ["River", "Reed", "Slate"]);
+}
+`;
+    const child = spawnSync(process.execPath, ["-e", script], { cwd: directory, encoding: "utf8" });
+    if (child.error) throw child.error;
+    if (child.status !== 0) {
+      throw new Error(`synthetic Roles ${revision} consumer failed (${child.status}): ${child.stderr.trim()}`);
+    }
+  }
 });
 
 test("keeps SDK retry inputs, saved order, scope and budget constant across base and head", () => {
@@ -923,6 +1074,50 @@ test("classifies control false blocks and fails required control qualification",
   });
   expect(required.policies[0]!.qualification.passed).toBe(false);
   expect(required.policies[0]!.qualification.issues.map((issue) => issue.code)).toContain("false_block");
+});
+
+test("#442 pinned: preserves qualitative observations without scoring or qualifying them", () => {
+  const target = fixture("fx_d7a36f");
+  const policyVersions = v2Policies("p");
+  const observations = [
+    runFor("p", target, 1, resultFor(target, [baseFinding(target)])),
+    runFor("p", target, 2, resultFor(target, [])),
+    runFor("p", target, 3, resultFor(target, [], { schemaVersion: 1 })),
+    runFor("p", target, 4, null, "failed"),
+  ];
+  const pinned = scoreEvaluation({ fixtures: [target], policyVersions, runs: observations, adjudications: [] });
+  expect(pinned.runs.map(({ status, valid, verdict }) => [status, valid, verdict])).toEqual([
+    ["completed", true, "CHANGES_REQUESTED"],
+    ["completed", true, "APPROVED"],
+    ["completed", false, null],
+    ["failed", false, null],
+  ]);
+  expect(pinned.runs[2]!.validation.map((issue) => issue.code)).toContain("schema_version");
+  expect(pinned.policies[0]!.judgedRunCount).toBe(0);
+  expect(pinned.policies[0]!.qualification.passed).toBeNull();
+
+  const fixtures = materialized.filter((entry) => entry.variant !== "qualitative");
+  expect(fixtures).toHaveLength(19);
+  const runs = fixtures.map((entry) => runFor("p", entry, 1, resultFor(entry, [])));
+  const adjudications = fixtures.map((entry) => adjudicateFor("p", entry, 1, [], false));
+  const quantitative = scoreEvaluation({ fixtures, policyVersions, runs, adjudications });
+  const mixed = scoreEvaluation({
+    fixtures: materialized,
+    policyVersions,
+    runs: [...runs, ...observations],
+    adjudications: [...adjudications, adjudicateFor("p", target, 1, [null]), adjudicateFor("p", target, 2, [])],
+  });
+  const qualitative = mixed.runs.filter((run) => run.outcome === "qualitative");
+  expect(qualitative).toHaveLength(observations.length);
+  for (const run of qualitative) {
+    expect(run.judged).toBe(false);
+    expect(run.result).toBeNull();
+  }
+  const baseline = quantitative.policies[0]!;
+  const evaluated = mixed.policies[0]!;
+  expect(evaluated.regressions).toEqual(baseline.regressions);
+  expect(evaluated.controls).toEqual(baseline.controls);
+  expect(evaluated.qualification).toEqual(baseline.qualification);
 });
 
 test("leaves metrics null for failed, invalid or unadjudicated runs instead of inventing scores", () => {

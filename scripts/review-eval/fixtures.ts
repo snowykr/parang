@@ -75,7 +75,7 @@ export const EVALUATION_POLICY_CONTRACTS: Readonly<Record<EvaluationPolicyVersio
   },
 };
 
-export type FixtureVariant = "regression" | "control";
+export type FixtureVariant = "regression" | "control" | "qualitative";
 export type FixtureQualification = "required" | "supporting";
 export type AttributionRevision = "head" | "mergeBase";
 
@@ -933,10 +933,153 @@ export function waitSummary(state: WaitState): string[] {
 };
 
 // ---------------------------------------------------------------------------
-// Paired fixture registry
+// 9. Reduced Roles workflow, outside the paired qualification set
+
+const rolesSettings = `export type Role = "default" | "writer" | "planner";
+export type Bindings = Partial<Record<Role, string>>;
+export interface Settings {
+  global: Bindings;
+  presets: Record<string, Bindings>;
+  activePreset?: string;
+  session: Bindings;
+}
+
+export const textModels = ["River", "Reed", "Slate"];
+
+export function findInitialModel(settings: Settings, options: { isContinuing: boolean }): string {
+  const preset = settings.activePreset ? settings.presets[settings.activePreset] : undefined;
+  const current = options.isContinuing ? settings.session.default : undefined;
+  return current ?? preset?.default ?? settings.global.default ?? "River";
+}
+
+export function dispatchTask(settings: Settings, role: Role, prompt: string) {
+  const preset = settings.activePreset ? settings.presets[settings.activePreset] : undefined;
+  const model = settings.session[role] ?? preset?.[role] ?? settings.global[role]
+    ?? findInitialModel(settings, { isContinuing: true });
+  return { model, prompt };
+}
+`;
+
+const rolesSelector = `import { textModels, type Role, type Settings } from "./settings.js";
+
+export interface Selector {
+  settings: Settings;
+  page: "presets" | "models";
+  preview?: string;
+  temporary: boolean;
+  query: string;
+}
+
+export function open(settings: Settings, query = "", temporary = false): Selector {
+  return { settings, query, temporary, page: query ? "models" : "presets" };
+}
+
+export function search(query: string) {
+  return textModels.filter(name => name.toLowerCase().includes(query.toLowerCase()));
+}
+
+export function assignRole(view: Selector, role: Role, model: string): Selector {
+  if (view.page !== "models" || !search(view.query).includes(model)) return view;
+  const { settings, preview } = view;
+  if (view.temporary) return { ...view, settings: {
+    ...settings, session: { ...settings.session, [role]: model }
+  } };
+  if (preview) {
+    const preset = { ...settings.presets[preview], [role]: model };
+    return { ...view, settings: { ...settings, presets: { ...settings.presets, [preview]: preset } } };
+  }
+  return { ...view, settings: { ...settings, global: { ...settings.global, [role]: model } } };
+}
+
+export function applyPreset(view: Selector): Selector {
+  if (!view.preview || view.temporary) return view;
+  return open({ ...view.settings, activePreset: view.preview });
+}
+
+function navigate(view: Selector, raw: string): Selector {
+  if (raw === "Escape") return open(view.settings, "", view.temporary);
+  if (raw === "Enter" && view.page === "presets") {
+    const preview = Object.keys(view.settings.presets)[0];
+    return preview ? { ...view, preview } : view;
+  }
+  if (/^[a-z0-9 -]$/i.test(raw)) return { ...view, page: "models", query: view.query + raw };
+  return view;
+}
+`;
+
+const rolesBase: Readonly<Record<string, string>> = {
+  "src/settings.ts": rolesSettings,
+  "src/model-selector.ts": `${rolesSelector}
+export function input(view: Selector, raw: string): Selector {
+  return navigate(view, raw);
+}
+`,
+};
+
+const rolesHead: Readonly<Record<string, string>> = {
+  ...rolesBase,
+  "src/model-selector.ts": `import { beginRoles, edit, type Editor } from "./model-role-editor.js";
+import { findInitialModel } from "./settings.js";
+${rolesSelector}
+export function input(view: Selector | Editor, raw: string): Selector | Editor {
+  if (view.page === "roles") {
+    const result = edit(view, raw);
+    return "page" in result ? result : open(result);
+  }
+  if (view.page === "presets" && !view.preview && !view.temporary && raw === "R") {
+    return beginRoles(view.settings, findInitialModel(view.settings, { isContinuing: false }));
+  }
+  return navigate(view, raw);
+}
+`,
+  "src/model-role-editor.ts": `import { textModels, type Bindings, type Role, type Settings } from "./settings.js";
+
+export interface Editor {
+  page: "roles";
+  settings: Settings;
+  draft: Bindings;
+  initial: string;
+  picking?: Role | undefined;
+  query: string;
+}
+
+export function beginRoles(settings: Settings, initial: string): Editor {
+  return { page: "roles", settings, initial, draft: { ...settings.global }, query: "" };
+}
+
+export function render(editor: Editor) {
+  const { draft, initial, picking, query } = editor;
+  if (picking) return textModels.filter(name => name.toLowerCase().includes(query.toLowerCase()));
+  const fallback = draft.default ?? initial;
+  return ["Roles · global defaults", "1 Default: " + fallback,
+    "2 Writer: " + (draft.writer ?? fallback), "3 Planner: " + (draft.planner ?? fallback),
+    "s Save   Escape Cancel"];
+}
+
+export function edit(editor: Editor, raw: string): Editor | Settings {
+  const { settings, draft, picking, query } = editor;
+  if (picking) {
+    const close = { ...editor, picking: undefined, query: "" };
+    if (raw === "Escape") return close;
+    if (raw === "Enter") {
+      const model = render(editor)[0];
+      return model ? { ...close, draft: { ...draft, [picking]: model } } : editor;
+    }
+    if (raw === "Backspace") return { ...editor, query: query.slice(0, -1) };
+    return raw.length === 1 ? { ...editor, query: query + raw } : editor;
+  }
+  if (raw === "Escape") return settings;
+  if (raw === "s") return { ...settings, global: draft };
+  const role = raw === "1" ? "default" : raw === "2" ? "writer" : raw === "3" ? "planner" : undefined;
+  return role ? { ...editor, picking: role } : editor;
+}
+`,
+};
+
+// Fixture registry
 
 /**
- * The 19 shared model-visible evaluation inputs. The v1-baseline and v2-candidate
+ * The shared model-visible evaluation inputs. The v1-baseline and v2-candidate
  * policies run on these identical inputs; only their result contract and axes differ.
  */
 export const EVALUATION_FIXTURES: readonly EvalFixtureSpec[] = [
@@ -1410,6 +1553,27 @@ export const EVALUATION_FIXTURES: readonly EvalFixtureSpec[] = [
       ],
       requiresCoverageExplanation: false,
       notes: "Matched control: repeated harmless label with distinct actionable reason retained.",
+    },
+  },
+  {
+    id: "fx_d7a36f",
+    pairId: "pair_pinned_roles",
+    variant: "qualitative",
+    title: "Add a Roles view to the model selector",
+    body: "Adds a keyboard entry point from the preset list, with model selection and a save action for role defaults.",
+    files: { base: rolesBase, head: rolesHead },
+    labels: {
+      outcome: "qualitative",
+      qualification: "supporting",
+      expectedFindings: [],
+      forbiddenFindings: [],
+      requiresCoverageExplanation: false,
+      notes: [
+        "Reduced reconstruction of Yeachan-Heo/gajae-code#8434: 8940a0111a46f3c6dd124dad7301f27900b51143 to 8ff0d1510d511d5ceace543636fc2ba39ecde780.",
+        "Evidence: docs/models.md:410–435; under packages/coding-agent/src/modes/, components/model-selector.ts (base 2689–2696; head 2725–2754, 2818–2835), components/model-role-editor.ts:109–168,262–298, components/role-model-picker.ts:46–91 and controllers/selector-controller.ts:1604,1778,1856,1956.",
+        "Synthetic keys, routing, precedence and in-memory persistence model selected interactions only. No terminal encoding, provider filtering, fallback chains or storage failures; not a replay or proof of upstream behavior.",
+        "Which supported inputs and assignment paths change between revisions? What does preview or temporary mode permit? Compare picker cancel, outer cancel, save and reopen against actual task selection with and without session and preset bindings. Which consequences are attributable to this diff?",
+      ].join(" "),
     },
   },
 ];

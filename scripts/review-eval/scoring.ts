@@ -1134,7 +1134,8 @@ function evaluateRun(
       ? null
       : coverageExplained && hasConcreteA6Coverage(prepared, parsed)
     : null;
-  if (assessment.status !== "complete" || assessment.byIndex === null) {
+  // Qualitative observations require separate review, even with a complete finding mapping.
+  if (fixture.variant === "qualitative" || assessment.status !== "complete" || assessment.byIndex === null) {
     return {
       ...common,
       status: record.status,
