@@ -7,6 +7,7 @@ import {
 } from "../review/analysis.js";
 import { REVIEW_AXES, type ReviewAxis } from "../review/axes.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
+import type { ReviewCandidateDisposition } from "./gjc-review-adjudication.js";
 
 /**
  * In-session steering: when the coordinator ends its turn with a run the host
@@ -203,8 +204,14 @@ export function sameSubstance(baseline: ReviewSubstance, next: ReviewSubstance):
 
 const HOST = "[Parang review host]";
 const RETURN = "then return the final JSON object as your final message.";
-const RESTORATION =
-  "Restore each requested confirmed candidate omitted or downgraded in the pre-countercheck result. Use its exact original title, explanation, action and evidence site (revision, path, line range and quote), severity, blocking and axes. Keep distinct candidates separate even for the same defect at different sites. Only for identical claims at the same path, range and quote, use the first candidate's revision, the union of axes, highest severity and blocking if any critic marked it blocking. Keep all other findings from the pre-countercheck result unchanged, including their witnesses. Recompute the verdict from the resulting blocking findings.";
+function restorationInstructions(dispositions: readonly ReviewCandidateDisposition[]): string {
+  const entries = dispositions.map(({ candidate, axes, severity, blocking }) => {
+    const priority = severity === undefined ? "" : ` severity=${severity}`;
+    return `${candidate} axes=${axes.join(",")}${priority} blocking=${blocking}`;
+  });
+  const ledger = entries.length ? ` Host ledger: ${entries.join("; ")}.` : "";
+  return `Restore each requested confirmed candidate omitted or downgraded in the pre-countercheck result. Use its exact original title, explanation, action and evidence site (revision, path, line range and quote). Use only the host ledger's exact axes, severity and blocking for each candidate; do not add axes from other reports or infer missing severity.${ledger} Keep distinct candidates separate even for the same defect at different sites. Keep all other findings from the pre-countercheck result unchanged, including their witnesses. Recompute the verdict from the resulting blocking findings.`;
+}
 
 /** One finding that failed PR attribution classification in the current result. */
 export interface AttributionSteeringTarget {
@@ -242,18 +249,18 @@ export const steeringMessages = {
       .join(
         " ",
       )} Re-read the file at that admitted revision and quote it exactly, or correct the path or revision. Change only those findings' evidence and return the full JSON object as your final message.`,
-  adjudication: (candidates: readonly string[]): string =>
+  adjudication: (candidates: readonly string[], dispositions: readonly ReviewCandidateDisposition[] = []): string =>
     `${HOST} Consequential critic candidate(s) ${candidates.join(
       ", ",
-    )} were dismissed or downgraded without a completed independent countercheck. In ONE task call, launch a fresh independent critic countercheck for each listed candidate key only: agent critic, a distinct task id for each, explicit inheritContext none, and an assignment whose first line is exactly \`countercheck\` followed by that candidate key. Do not resume or steer an earlier critic. Await them. Only a refuted countercheck permits dismissal or downgrade; unresolved permits neither dismissal nor restoration. ${RESTORATION} Return the full JSON object as your final message.`,
+    )} were dismissed or downgraded without a completed independent countercheck. In ONE task call, launch a fresh independent critic countercheck for each listed candidate key only: agent critic, a distinct task id for each, explicit inheritContext none, and an assignment whose first line is exactly \`countercheck\` followed by that candidate key. Do not resume or steer an earlier critic. Await them. Only a refuted countercheck permits dismissal or downgrade; unresolved permits neither dismissal nor restoration. ${restorationInstructions(dispositions)} Return the full JSON object as your final message.`,
   attribution: (targets: readonly AttributionSteeringTarget[]): string =>
     `${HOST} PR attribution validation classified ${targets
       .map((target) => `findings[${target.index}] as ${target.kind} (${target.reason})`)
       .join(
         ", ",
       )}. Only a finding that the admitted merge-base→head change introduces, newly makes reachable, or materially worsens may publish. This is the only attribution correction for each listed finding: either supply a stronger causal witness for that same finding (an exact admitted failure-site citation and changed anchors at head or mergeBase with concise trigger, before, after and causalPath) or withdraw that finding. Change only the evidence/attribution witness of the listed findings or remove them; do not add findings and do not change any other finding or its witness. If withdrawing a finding changes a derived verdict or axis text, update only what that withdrawal requires, then return the full corrected JSON object as your final message.`,
-  restoration: (confirmed: readonly string[]): string =>
-    `${HOST} Your corrected result changed the findings or verdict beyond the permitted restoration for ${confirmed.join(", ")}. ${RESTORATION} Return the full JSON object as your final message.`,
+  restoration: (confirmed: readonly ReviewCandidateDisposition[]): string =>
+    `${HOST} Your corrected result changed the findings or verdict beyond the permitted restoration. ${restorationInstructions(confirmed)} Return the full JSON object as your final message.`,
   substance: (baseline: ReviewSubstance): string =>
     `${HOST} Your corrected result changed the findings or verdict of your earlier result (${baseline.count} findings, ${baseline.blocking} blocking${baseline.checked && baseline.verdict ? `, verdict ${baseline.verdict}` : ""}). Restore every earlier finding with its severity, blocking and axes${baseline.checked ? " and the earlier verdict" : ""}, keep only the requested corrections, and return the full JSON object as your final message.`,
 };

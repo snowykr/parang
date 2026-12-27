@@ -11,6 +11,7 @@ import {
   ReviewAdjudicationLedger,
   type ReviewAdjudicationStatus,
   type ReviewAttributionCheckRegistration,
+  type ReviewCandidateDisposition,
   type ReviewCandidateFindingMatch,
   type ReviewCandidateReport,
   type ReviewCompletedCountercheck,
@@ -796,6 +797,10 @@ export class ReviewCriticEvidence {
   /** What independent counterchecks the final analysis still requires, without rejecting. */
   adjudicationStatus(analysis: NativeReviewAnalysis): ReviewAdjudicationStatus {
     return this.adjudication.status(analysis);
+  }
+
+  candidateDispositions(requested: readonly string[]): readonly ReviewCandidateDisposition[] {
+    return this.adjudication.candidateDispositions(requested);
   }
 
   /** Exact identity matches between admitted ledger candidates and this analysis, excluding ambiguity. */

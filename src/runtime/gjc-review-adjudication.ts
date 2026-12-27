@@ -50,6 +50,13 @@ export interface ReviewCandidateFindingMatch {
   readonly findingIndex: number;
 }
 
+export interface ReviewCandidateDisposition {
+  readonly candidate: string;
+  readonly axes: readonly string[];
+  readonly severity?: Severity;
+  readonly blocking: boolean;
+}
+
 export interface ReviewCompletedCountercheck {
   readonly candidate: string;
   readonly outcome: "refuted" | "confirmed";
@@ -1412,6 +1419,18 @@ export class ReviewAdjudicationLedger {
     for (const task of this.requestTasks)
       if (task.candidate === candidate && task.outcome !== null) outcomes.add(task.outcome);
     return outcomes;
+  }
+
+  /** Only the merged disposition of requested consequential candidates, never report text or identity hashes. */
+  candidateDispositions(requested: readonly string[]): readonly ReviewCandidateDisposition[] {
+    return this.candidates
+      .filter(({ candidate }) => requested.includes(candidate))
+      .map(({ candidate, axes, severity, blocking }) => ({
+        candidate,
+        axes: [...axes].sort(),
+        ...(severity === undefined ? {} : { severity }),
+        blocking,
+      }));
   }
 
   /** Resolved retained matches between ledger candidates and this analysis, excluding ambiguous candidates. */

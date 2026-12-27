@@ -690,7 +690,7 @@ export async function runReviewProcess(
               .map(({ candidate }) => candidate)
           : [];
         const message = confirmed.length
-          ? steeringMessages.restoration(confirmed)
+          ? steeringMessages.restoration(criticEvidence.candidateDispositions(confirmed))
           : steeringMessages.substance(changedBaseline);
         return { reason: "substance", message, fail };
       }
@@ -716,7 +716,7 @@ export async function runReviewProcess(
           };
           return {
             reason: "adjudication",
-            message: steeringMessages.adjudication(missing),
+            message: steeringMessages.adjudication(missing, criticEvidence.candidateDispositions(missing)),
             fail: () => {
               steering.unresolved = "adjudication";
               throw new ReviewAdjudicationError("countercheck_incomplete");
