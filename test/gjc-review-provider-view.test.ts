@@ -986,6 +986,800 @@ process.stdout.write(JSON.stringify({
   }
 }, 30_000);
 
+const DISCOVERY_ONLY_CANARY = "DISCOVERY-HOST-CANARY";
+
+interface DiscoveryOnlyProbeResult {
+  readonly model: string | null;
+  readonly skips: readonly { selector: string; reason: string }[];
+  readonly overrideOnly: {
+    readonly model: string | null;
+    readonly skips: readonly { selector: string; reason: string }[];
+  };
+}
+
+const EXPECTED_DISCOVERY_FALLBACK_RESOLUTION: DiscoveryOnlyProbeResult = {
+  model: "fixture/fixture-fallback",
+  skips: [{ selector: "fixture/missing-primary", reason: "unknown_model" }],
+  overrideOnly: {
+    model: null,
+    skips: [{ selector: "fixture/fixture-override-only", reason: "unknown_model" }],
+  },
+};
+
+const EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE: DiscoveryOnlyProbeResult = {
+  model: null,
+  skips: [
+    { selector: "fixture/missing-primary", reason: "unknown_model" },
+    { selector: "fixture/fixture-fallback", reason: "unknown_model" },
+  ],
+  overrideOnly: {
+    model: null,
+    skips: [{ selector: "fixture/fixture-override-only", reason: "unknown_model" }],
+  },
+};
+
+async function readMountedProviderModels(
+  directory: string,
+): Promise<Record<string, Array<Record<string, unknown> & { id: string }>>> {
+  const mounted = JSON.parse(await readFile(join(directory, "models.yml"), "utf8")) as {
+    providers?: Record<string, { models?: Array<Record<string, unknown>> }>;
+  };
+  const result: Record<string, Array<Record<string, unknown> & { id: string }>> = {};
+  for (const [name, provider] of Object.entries(mounted.providers ?? {})) {
+    result[name] = (provider.models ?? []).filter(
+      (model): model is Record<string, unknown> & { id: string } => typeof model.id === "string",
+    );
+  }
+  return result;
+}
+
+function mutateCachedProviderModels(provider: string, mutate: (models: Record<string, unknown>[]) => void): void {
+  const database = new Database(join(agentDir, "models.db"));
+  try {
+    const row = database
+      .query<{ models: string }, [string]>("SELECT models FROM model_cache WHERE provider_id = ?")
+      .get(provider)!;
+    const models = JSON.parse(row.models) as Record<string, unknown>[];
+    mutate(models);
+    database.query("UPDATE model_cache SET models = ? WHERE provider_id = ?").run(JSON.stringify(models), provider);
+  } finally {
+    database.close();
+  }
+}
+
+/** Mutates the SDK's discovery-source fingerprint without touching the endpoint or provider id. */
+function mutateCachedProviderProvenance(
+  provider: string,
+  mutate: (provenance: string) => string,
+): { readonly before: string; readonly after: string } {
+  const database = new Database(join(agentDir, "models.db"));
+  try {
+    const row = database
+      .query<{ dynamic_model_provenance: string | null }, [string]>(
+        "SELECT dynamic_model_provenance FROM model_cache WHERE provider_id = ?",
+      )
+      .get(provider);
+    if (row === null || row === undefined) throw new Error("Missing provider in host model cache");
+    if (typeof row.dynamic_model_provenance !== "string" || row.dynamic_model_provenance.length === 0) {
+      throw new Error("Missing discovery source fingerprint in host model cache");
+    }
+    const before = row.dynamic_model_provenance;
+    const after = mutate(before);
+    database.query("UPDATE model_cache SET dynamic_model_provenance = ? WHERE provider_id = ?").run(after, provider);
+    return { before, after };
+  } finally {
+    database.close();
+  }
+}
+
+/** Issue #454 fixture: a synthetic host cache declares a fallback only by discovery plus modelOverrides. */
+async function writeDiscoveryOnlyFixture(baseUrl = "https://fixture.invalid/v1"): Promise<void> {
+  await writeFile(
+    join(agentDir, "config.yml"),
+    [
+      "modelRoles:",
+      "  default:",
+      "    - fixture/missing-primary",
+      "    - fixture/fixture-fallback",
+      "  override-only: fixture/fixture-override-only",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "providers:",
+      "  fixture:",
+      "    api: openai-completions",
+      `    baseUrl: ${baseUrl}`,
+      "    auth: none",
+      "    discovery:",
+      "      type: openai-models-list",
+      "    models:",
+      "      - id: fixture-primary",
+      "    modelOverrides:",
+      "      fixture-fallback:",
+      "        name: Fixture Fallback",
+      "        contextWindow: 16384",
+      "      fixture-override-only:",
+      "        name: Override Only",
+      "        contextWindow: 8192",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(join(agentDir, ".env"), `FIXTURE_PROVIDER_KEY=${DISCOVERY_ONLY_CANARY}\n`);
+}
+
+/** Issue #454 suffix collision: an exact model id ending in a thinking-level token. */
+async function writeSuffixCollisionFixture(): Promise<void> {
+  await writeFile(
+    join(agentDir, "config.yml"),
+    [
+      "modelRoles:",
+      '  default: "fixture/fixture-fallback:high"',
+      '  override-only: "fixture/fixture-fallback:high"',
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "providers:",
+      "  fixture:",
+      "    api: openai-completions",
+      "    baseUrl: https://fixture.invalid/v1",
+      "    auth: none",
+      "    discovery:",
+      "      type: openai-models-list",
+      "    models:",
+      "      - id: fixture-primary",
+      "",
+    ].join("\n"),
+  );
+}
+
+/** Runs the pinned SDK resolution from the fallback chain configured in config.yml. */
+async function writeDiscoveryOnlyProbe(
+  discoveredIds: readonly string[] = ["fixture-fallback", "fixture-unselected"],
+  baseUrl = "https://fixture.invalid/v1",
+): Promise<(mode: "host" | "cached" | "view", dir: string) => Promise<DiscoveryOnlyProbeResult>> {
+  const script = join(root, "review-discovery-cache-probe.ts");
+  await writeFile(
+    script,
+    `
+const { join } = await import("node:path");
+const agentDir = process.env.AGENT_DIR;
+const mode = process.env.PROBE_MODE;
+globalThis.fetch = async (input) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (mode === "host" && url === ${JSON.stringify(`${baseUrl}/models`)}) {
+    return new Response(
+      JSON.stringify({ object: "list", data: ${JSON.stringify(discoveredIds.map((id) => ({ id })))} }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }
+  throw new Error("Unexpected network request in review provider view probe: " + url);
+};
+const { AuthStorage } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/ai/auth-storage"))});
+const { closeModelCache } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/ai/core"))});
+const { GJC_REVIEW_EXECUTION_POLICY } = await import(${JSON.stringify(import.meta.resolve("../src/runtime/gjc-review-policy.ts"))});
+const { resolveModelChainWithAuth } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/config/model-resolver"))});
+const { normalizeModelSelectorValue } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/config/model-selector-value"))});
+const [{ SessionManager }, { createAgentSession }] = await Promise.all([
+  import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}),
+  import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}),
+]);
+const authStorage = await AuthStorage.create(process.env.AUTH_DB);
+const { session } = await createAgentSession({
+  ...GJC_REVIEW_EXECUTION_POLICY,
+  cwd: process.cwd(),
+  agentDir,
+  modelPattern: "fixture/fixture-primary",
+  authStorage,
+  startupAuthConfig: {
+    broker: null,
+    credentialStoreIdentity: "local:" + process.env.AUTH_DB,
+    credentialRankingMode: "balanced",
+    credentialPins: {},
+    credentialPreferences: {},
+  },
+  modelRegistryStartupMutation: { owner: "cli-root", onAttempt() {} },
+  sessionManager: SessionManager.inMemory(process.cwd()),
+  hasUI: false,
+  deferOptionalModelRefresh: true,
+});
+if (mode === "host") await session.modelRegistry.refreshProvider("fixture", "online");
+const resolveChain = async (selectors) => {
+  const resolution = await resolveModelChainWithAuth(
+    selectors,
+    session.modelRegistry,
+    session.settings,
+    undefined,
+    { managedFallback: selectors.length > 1, chatRoleFilter: "chat" },
+  );
+  return {
+    model: resolution.model ? resolution.model.provider + "/" + resolution.model.id : null,
+    skips: resolution.skips,
+  };
+};
+const configured = await resolveChain(normalizeModelSelectorValue(session.settings.getModelRole("default")));
+const overrideOnly = await resolveChain(normalizeModelSelectorValue(session.settings.getModelRole("override-only")));
+process.stdout.write(JSON.stringify({ ...configured, overrideOnly }));
+await session.dispose().catch(() => {});
+authStorage.close();
+closeModelCache(join(agentDir, "models.db"));
+process.exit(0);
+`,
+  );
+
+  return async (mode: "host" | "cached" | "view", dir: string) => {
+    const child = Bun.spawn([process.execPath, script], {
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: root,
+        AGENT_DIR: dir,
+        PROBE_MODE: mode,
+        AUTH_DB: join(root, `fixture-auth-${mode}.db`),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect({ mode, exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ mode, exitCode: 0, stderr: "" });
+    return JSON.parse(stdout.trim().split("\n").at(-1)!) as DiscoveryOnlyProbeResult;
+  };
+}
+
+async function expectNoHostCacheOrSecretInView(view: { directory: string; credentials: string }): Promise<void> {
+  const entries = await readdir(view.directory);
+  expect(entries).not.toContain("models.db");
+  expect(entries).not.toContain(".env");
+  expect(await Bun.file(join(view.directory, "models.db")).exists()).toBeFalse();
+  for (const name of entries) {
+    const path = join(view.directory, name);
+    if ((await lstat(path)).isFile()) expect(await readFile(path, "utf8")).not.toContain(DISCOVERY_ONLY_CANARY);
+  }
+  expect(view.credentials).not.toContain(DISCOVERY_ONLY_CANARY);
+}
+
+async function expectCaseSelectorResolution(
+  defaultId: string,
+  overrideId: string,
+  expectedHost: DiscoveryOnlyProbeResult,
+  selectedIds: string[],
+  expectedView: DiscoveryOnlyProbeResult = expectedHost,
+): Promise<void> {
+  await writeDiscoveryOnlyFixture();
+  await writeFile(
+    join(agentDir, "config.yml"),
+    ["modelRoles:", `  default: fixture/${defaultId}`, `  override-only: fixture/${overrideId}`, ""].join("\n"),
+  );
+  const runProbe = await writeDiscoveryOnlyProbe(["Foo", "foo"]);
+  const host = await runProbe("host", agentDir);
+  expect(host).toEqual(expectedHost);
+  expect(await runProbe("cached", agentDir)).toEqual(host);
+
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(await runProbe("view", view.directory)).toEqual(expectedView);
+    expect(mounted.fixture?.map((model) => model.id).sort()).toEqual(["fixture-primary", ...selectedIds].sort());
+  } finally {
+    await view.cleanup();
+  }
+}
+
+test("#454 case exact selectors preserve distinct discovered IDs across roles", async () => {
+  await expectCaseSelectorResolution(
+    "Foo",
+    "foo",
+    { model: "fixture/Foo", skips: [], overrideOnly: { model: "fixture/foo", skips: [] } },
+    ["Foo", "foo"],
+  );
+}, 60_000);
+
+test("#454 case exact and ambiguous selectors exclude the shared discovery group but retain static models", async () => {
+  await expectCaseSelectorResolution(
+    "foo",
+    "FOO",
+    // The host resolves the exact spelling first, then ranks folded matches for FOO.
+    { model: "fixture/foo", skips: [], overrideOnly: { model: "fixture/Foo", skips: [] } },
+    // Publishing just foo would silently redirect FOO. Only fixture-primary should remain.
+    [],
+    {
+      model: null,
+      skips: [{ selector: "fixture/foo", reason: "unknown_model" }],
+      overrideOnly: { model: null, skips: [{ selector: "fixture/FOO", reason: "unknown_model" }] },
+    },
+  );
+}, 60_000);
+
+test("#454 case exact mismatch rejects ambiguous discovered IDs instead of picking the first", async () => {
+  await expectCaseSelectorResolution(
+    "FOO",
+    "fOo",
+    // The 0.23.0 host picks the first case-insensitive match; the view must reject ambiguity.
+    { model: "fixture/Foo", skips: [], overrideOnly: { model: "fixture/Foo", skips: [] } },
+    [],
+    {
+      model: null,
+      skips: [{ selector: "fixture/FOO", reason: "unknown_model" }],
+      overrideOnly: { model: null, skips: [{ selector: "fixture/fOo", reason: "unknown_model" }] },
+    },
+  );
+}, 60_000);
+
+test("an explicitly selected discovery-only fallback resolves in the scrubbed review view", async () => {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  const expected = EXPECTED_DISCOVERY_FALLBACK_RESOLUTION;
+
+  // Host side: the SDK discovery writes the synthetic models.db and the
+  // explicitly configured fallback resolves through the real fallback resolver.
+  expect(await runProbe("host", agentDir)).toEqual(expected);
+  const hostCachePath = join(agentDir, "models.db");
+  expect(await Bun.file(hostCachePath).exists()).toBeTrue();
+  // A read-only host reads only the existing synthetic cache, without network.
+  expect(await runProbe("cached", agentDir)).toEqual(expected);
+  const hostCacheBefore = await readFile(hostCachePath);
+  const hostEntriesBefore = (await readdir(agentDir)).sort();
+
+  const view = await buildView();
+  try {
+    // Reading the host cache never changes the host database or directory.
+    expect((await readFile(hostCachePath)).equals(hostCacheBefore)).toBeTrue();
+    expect((await readdir(agentDir)).sort()).toEqual(hostEntriesBefore);
+    // The scrubber keeps the non-secret config declaration but never copies the
+    // host discovery cache or credential material into the review provider view.
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary", "fixture-fallback"]);
+    expect(await readFile(join(view.directory, "models.yml"), "utf8")).not.toContain("fixture-unselected");
+    // Review side: the same configured fallback resolves through the real SDK
+    // from the scrubbed view, while an override-only model still fails closed.
+    expect(await runProbe("view", view.directory)).toEqual(expected);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("a discovery-only fallback from modelOverrides alone becomes unknown_model without a host cache", async () => {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  expect(await Bun.file(join(agentDir, "models.db")).exists()).toBeFalse();
+
+  const view = await buildView();
+  try {
+    // The scrubber keeps the non-secret models.yml declaration but never copies
+    // any host discovery cache or credential material into the review view.
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = JSON.parse(await readFile(join(view.directory, "models.yml"), "utf8")) as {
+      providers?: Record<string, unknown>;
+    };
+    expect(mounted.providers?.fixture).toMatchObject({
+      discovery: { type: "openai-models-list" },
+      modelOverrides: { "fixture-fallback": { contextWindow: 16384 } },
+    });
+
+    // Review side: without a host cache, modelOverrides alone cannot materialize
+    // the fallback model and the pinned resolver skips it as unknown_model.
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("a cached model discovered for another endpoint is not materialized in the review view", async () => {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "providers:",
+      "  fixture:",
+      "    api: openai-completions",
+      "    baseUrl: https://other-endpoint.invalid/v1",
+      "    auth: none",
+      "    discovery:",
+      "      type: openai-models-list",
+      "    models:",
+      "      - id: fixture-primary",
+      "    modelOverrides:",
+      "      fixture-fallback:",
+      "        name: Fixture Fallback",
+      "        contextWindow: 16384",
+      "      fixture-override-only:",
+      "        name: Override Only",
+      "        contextWindow: 8192",
+      "",
+    ].join("\n"),
+  );
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("a cached model under another provider is not materialized for a different provider", async () => {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "providers:",
+      "  fixture:",
+      "    api: openai-completions",
+      "    baseUrl: https://fixture.invalid/v1",
+      "    auth: none",
+      "    discovery:",
+      "      type: openai-models-list",
+      "    models:",
+      "      - id: fixture-primary",
+      "  other:",
+      "    api: openai-completions",
+      "    baseUrl: https://fixture.invalid/v1",
+      "    auth: none",
+      "    discovery:",
+      "      type: openai-models-list",
+      "    modelOverrides:",
+      "      fixture-fallback:",
+      "        name: Other Override",
+      "        contextWindow: 8192",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(agentDir, "config.yml"),
+    ["modelRoles:", "  default: other/fixture-fallback", "  override-only: other/fixture-fallback", ""].join("\n"),
+  );
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+    expect(mounted.other).toEqual([]);
+    const unknown = {
+      model: null,
+      skips: [{ selector: "other/fixture-fallback", reason: "unknown_model" }],
+      overrideOnly: {
+        model: null,
+        skips: [{ selector: "other/fixture-fallback", reason: "unknown_model" }],
+      },
+    };
+    expect(await runProbe("view", view.directory)).toEqual(unknown);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("cached model metadata is allowlisted and never carries host cache secrets", async () => {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  mutateCachedProviderModels("fixture", (models) => {
+    const fallback = models.find((model) => model.id === "fixture-fallback");
+    if (fallback === undefined) throw new Error("Missing fixture fallback in host cache");
+    fallback.headers = { Authorization: "Bearer CACHE-METADATA-SECRET" };
+    fallback.requestTransform = { setHeaders: { "X-Cache-Secret": "CACHE-TRANSFORM-SECRET" } };
+    const compat = fallback.compat;
+    fallback.compat = {
+      ...(typeof compat === "object" && compat !== null ? (compat as Record<string, unknown>) : {}),
+      extraBody: { token: "CACHE-EXTRA-SECRET" },
+    };
+  });
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const visible = (
+      await Promise.all(
+        ["config.yml", "models.yml", "settings.json"].map(async (name) => {
+          const path = join(view.directory, name);
+          return (await Bun.file(path).exists()) ? readFile(path, "utf8") : "";
+        }),
+      )
+    ).join("\n");
+    for (const secret of ["CACHE-METADATA-SECRET", "CACHE-TRANSFORM-SECRET", "CACHE-EXTRA-SECRET"]) {
+      expect(visible).not.toContain(secret);
+      expect(view.credentials).not.toContain(secret);
+    }
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary", "fixture-fallback"]);
+    const injected = mounted.fixture?.find((model) => model.id === "fixture-fallback");
+    expect(injected).toBeDefined();
+    expect(injected).not.toHaveProperty("headers");
+    expect(injected).not.toHaveProperty("requestTransform");
+    expect((injected?.compat as Record<string, unknown> | undefined)?.extraBody).toBeUndefined();
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("a cached model whose endpoint carries a query is not materialized", async () => {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  mutateCachedProviderModels("fixture", (models) => {
+    const fallback = models.find((model) => model.id === "fixture-fallback");
+    if (fallback === undefined) throw new Error("Missing fixture fallback in host cache");
+    fallback.baseUrl = "https://fixture.invalid/v1?token=CACHE-QUERY-SECRET";
+  });
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+    const visible = (await readFile(join(view.directory, "models.yml"), "utf8")) + view.credentials;
+    expect(visible).not.toContain("CACHE-QUERY-SECRET");
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("a cached model with a mismatched discovery source fingerprint is not materialized", async () => {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  const { before, after } = mutateCachedProviderProvenance(
+    "fixture",
+    (provenance) => `${provenance.slice(0, -1)}${provenance.endsWith("0") ? "1" : "0"}`,
+  );
+  expect(before).toMatch(/^[0-9a-f]{64}$/);
+  expect(after).toMatch(/^[0-9a-f]{64}$/);
+  expect(after).not.toBe(before);
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    // Same provider and endpoint, different discovery source: the cached model
+    // must not be published into the static review view.
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("#454 selector-only U+200B removal does not materialize a cached fallback", async () => {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  expect(await runProbe("cached", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+
+  const selector = `fi${String.fromCodePoint(0x200b)}xture/fixture-fallback`;
+  const configPath = join(agentDir, "config.yml");
+  const config = await readFile(configPath, "utf8");
+  await writeFile(configPath, config.replace("fixture/fixture-fallback", selector));
+  expect(await runProbe("cached", agentDir)).toEqual({
+    ...EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE,
+    skips: [
+      { selector: "fixture/missing-primary", reason: "unknown_model" },
+      { selector, reason: "unknown_model" },
+    ],
+  });
+
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("#454 endpoint-only U+200B removal does not materialize a cached fallback", async () => {
+  const baseUrl = "https://fixture.invalid/tenant/v1";
+  await writeDiscoveryOnlyFixture(baseUrl);
+  const runProbe = await writeDiscoveryOnlyProbe(undefined, baseUrl);
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  const control = await buildView();
+  try {
+    expect(await runProbe("view", control.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  } finally {
+    await control.cleanup();
+  }
+
+  // The SDK fingerprints /ten%E2%80%8Bant/v1, but scrubbing restores the cached /tenant/v1.
+  const changed = baseUrl.replace("tenant", `ten${String.fromCodePoint(0x200b)}ant`);
+  const modelsPath = join(agentDir, "models.yml");
+  const models = await readFile(modelsPath, "utf8");
+  await writeFile(modelsPath, models.replace(baseUrl, changed));
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    expect(await runProbe("cached", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+async function expectRenamedProviderCacheExcluded(withHeader: boolean): Promise<void> {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+
+  const control = await buildView();
+  try {
+    expect(await runProbe("view", control.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  } finally {
+    await control.cleanup();
+  }
+
+  // Only the provider key and selector prefixes change, not the endpoint or model IDs.
+  const renamed = `fi${String.fromCodePoint(0x200b)}xture`;
+  const configPath = join(agentDir, "config.yml");
+  const modelsPath = join(agentDir, "models.yml");
+  const config = await readFile(configPath, "utf8");
+  const models = (await readFile(modelsPath, "utf8")).replace("  fixture:", `  ${renamed}:`);
+  await writeFile(configPath, config.replaceAll("fixture/", `${renamed}/`));
+  const header = "    headers:\n      X-Tenant-Id: TENANT-HEADER-CANARY-454\n";
+  await writeFile(modelsPath, withHeader ? models.replace("    discovery:", `${header}    discovery:`) : models);
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    expect(await readFile(join(view.directory, "models.yml"), "utf8")).not.toContain("TENANT-HEADER-CANARY-454");
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+  } finally {
+    await view.cleanup();
+  }
+}
+
+test("#454 U+200B provider rename with a tenant header excludes the headerless cache", async () => {
+  await expectRenamedProviderCacheExcluded(true);
+}, 60_000);
+
+test("#454 U+200B provider rename alone excludes the headerless cache", async () => {
+  await expectRenamedProviderCacheExcluded(false);
+}, 60_000);
+
+test("adding a tenant header to the same provider invalidates a headerless cached fallback", async () => {
+  const tenantCanary = "TENANT-HEADER-CANARY-454";
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  // Host side: generate the synthetic cache without any tenant header.
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  // Change only the discovery request identity: same provider, same address,
+  // now carrying a tenant header. The header is scrubbed from the review view,
+  // so the view must still refuse to reuse the headerless cache row.
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "providers:",
+      "  fixture:",
+      "    api: openai-completions",
+      "    baseUrl: https://fixture.invalid/v1",
+      "    auth: none",
+      "    headers:",
+      `      X-Tenant-Id: ${tenantCanary}`,
+      "    discovery:",
+      "      type: openai-models-list",
+      "    models:",
+      "      - id: fixture-primary",
+      "    modelOverrides:",
+      "      fixture-fallback:",
+      "        name: Fixture Fallback",
+      "        contextWindow: 16384",
+      "      fixture-override-only:",
+      "        name: Override Only",
+      "        contextWindow: 8192",
+      "",
+    ].join("\n"),
+  );
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const visible =
+      (
+        await Promise.all(
+          ["config.yml", "models.yml", "settings.json"].map(async (name) => {
+            const path = join(view.directory, name);
+            return (await Bun.file(path).exists()) ? readFile(path, "utf8") : "";
+          }),
+        )
+      ).join("\n") + view.credentials;
+    expect(visible).not.toContain(tenantCanary);
+    expect(visible).not.toContain("X-Tenant-Id");
+    const mounted = await readMountedProviderModels(view.directory);
+    // The headerless cache row does not describe the tenant-scoped request:
+    // its fallback must not be promoted into the static review view.
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+    expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("an exact model id takes precedence over a thinking-level suffix when materializing the view", async () => {
+  await writeSuffixCollisionFixture();
+  const runProbe = await writeDiscoveryOnlyProbe(["fixture-fallback", "fixture-fallback:high", "fixture-unselected"]);
+  const expected: DiscoveryOnlyProbeResult = {
+    model: "fixture/fixture-fallback:high",
+    skips: [],
+    overrideOnly: {
+      model: "fixture/fixture-fallback:high",
+      skips: [],
+    },
+  };
+  expect(await runProbe("host", agentDir)).toEqual(expected);
+  const view = await buildView();
+  try {
+    await expectNoHostCacheOrSecretInView(view);
+    const mounted = await readMountedProviderModels(view.directory);
+    expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary", "fixture-fallback:high"]);
+    expect(await runProbe("view", view.directory)).toEqual(expected);
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
+
+test("a live uncheckpointed WAL never materializes stale main-database cache rows", async () => {
+  await writeDiscoveryOnlyFixture();
+  const runProbe = await writeDiscoveryOnlyProbe();
+  expect(await runProbe("host", agentDir)).toEqual(EXPECTED_DISCOVERY_FALLBACK_RESOLUTION);
+  const hostCachePath = join(agentDir, "models.db");
+  const writer = new Database(hostCachePath);
+  try {
+    // The committed main database still holds fixture-fallback, while the live
+    // WAL holds a replacement row that removes it. An immutable reader must not
+    // fall back to the stale main-database row.
+    writer.query("UPDATE model_cache SET models = ? WHERE provider_id = ?").run(JSON.stringify([]), "fixture");
+    const walBefore = await lstat(join(agentDir, "models.db-wal"));
+    expect(walBefore.size).toBeGreaterThan(0);
+    const mainBefore = await readFile(hostCachePath);
+    const entriesBefore = (await readdir(agentDir)).sort();
+    const view = await buildView();
+    try {
+      await expectNoHostCacheOrSecretInView(view);
+      const mounted = await readMountedProviderModels(view.directory);
+      expect(mounted.fixture?.map((model) => model.id)).toEqual(["fixture-primary"]);
+      expect((await readFile(hostCachePath)).equals(mainBefore)).toBeTrue();
+      expect((await readdir(agentDir)).sort()).toEqual(entriesBefore);
+      expect(await runProbe("view", view.directory)).toEqual(EXPECTED_DISCOVERY_FALLBACK_WITHOUT_CACHE);
+    } finally {
+      await view.cleanup();
+    }
+  } finally {
+    writer.close();
+  }
+}, 60_000);
+
+test("a symlinked host model cache is rejected instead of followed", async () => {
+  await writeDiscoveryOnlyFixture();
+  const target = join(root, "external-cache.db");
+  await writeFile(target, "EXTERNAL-CACHE-CANARY");
+  await symlink(target, join(agentDir, "models.db"));
+  await expect(buildView()).rejects.toThrow("provider content entry");
+  expect(await readFile(target, "utf8")).toBe("EXTERNAL-CACHE-CANARY");
+
+  await rm(join(agentDir, "models.db"));
+  await writeFile(join(agentDir, "models.db"), "not-a-sqlite-cache");
+  const walTarget = join(root, "external-cache.db-wal");
+  await writeFile(walTarget, "EXTERNAL-WAL-CANARY");
+  await symlink(walTarget, join(agentDir, "models.db-wal"));
+  await expect(buildView()).rejects.toThrow("provider content entry");
+  expect(await readFile(walTarget, "utf8")).toBe("EXTERNAL-WAL-CANARY");
+});
+
 // ── Schema-driven allowlist proof ───────────────────────────────────────────
 // The mounted view must be an allowlist by construction: every key the pinned
 // SDK schema accepts is enumerated, given a unique canary value, and asserted

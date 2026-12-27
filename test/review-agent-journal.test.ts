@@ -99,29 +99,40 @@ function directAttempt(attemptId: string, repositoryNodeId = "R_A", environmentI
   };
 }
 
-test("direct permits survive cancellation and reopen, bounded by host and stable repository", () => {
+test("direct permits survive cancellation and reopen, bounded by host capacity across repositories", () => {
   const f = fixture();
   const other = new ReviewAgentJournal(f.path);
   try {
     const a = directAttempt("a"),
       b = directAttempt("b"),
-      c = directAttempt("c");
+      c = directAttempt("c"),
+      d = directAttempt("d"),
+      e = directAttempt("e");
     const digest = reviewAttemptDescriptorDigest(a);
+    const digestB = reviewAttemptDescriptorDigest(b);
     expectCode(() => f.journal.prepare(a, 0, "worker"), "capacity");
     f.journal.prepare(a, 1, "worker");
     other.prepare(b, 1, "worker");
+    f.journal.prepare(c, 1, "worker");
+    other.prepare(d, 1, "worker");
     expect(f.journal.prepare(a, 1, "worker").replayed).toBeTrue();
-    expectCode(() => other.prepare(c, 1, "worker"), "capacity");
+    // Four preparations for one repository are allowed; only the fifth hits the host total.
+    expectCode(() => other.prepare(e, 1, "worker"), "capacity");
+    expect(f.journal.get("e")).toBeNull();
     f.journal.cancel(a.attemptId, digest);
     const reopened = new ReviewAgentJournal(f.path);
     try {
-      expectCode(() => reopened.prepare(c, 1, "worker"), "capacity");
-      reopened.prepare(directAttempt("d", "R_B"), 1, "worker");
-      reopened.prepare(directAttempt("e", "R_B", "ssh-2"), 1, "worker");
-      expectCode(() => reopened.prepare(directAttempt("f", "R_C", "ssh-2"), 1, "worker"), "capacity");
-      expect(reopened.get("f")).toBeNull();
+      expectCode(() => reopened.prepare(e, 1, "worker"), "capacity");
+      expect(reopened.get("e")).toBeNull();
       f.journal.markDrained(a.attemptId, digest, { notStarted: true });
-      expect(reopened.prepare(c, 1, "worker").replayed).toBeFalse();
+      expect(reopened.prepare(e, 1, "worker").replayed).toBeFalse();
+      const crossHost = directAttempt("cross", "R_B", "ssh-2");
+      expectCode(() => reopened.prepare(crossHost, 1, "worker"), "capacity");
+      expect(reopened.get("cross")).toBeNull();
+      f.journal.cancel(b.attemptId, digestB);
+      expectCode(() => reopened.prepare(crossHost, 1, "worker"), "capacity");
+      f.journal.markDrained(b.attemptId, digestB, { notStarted: true });
+      expect(reopened.prepare(crossHost, 1, "worker").replayed).toBeFalse();
     } finally {
       reopened.close();
     }

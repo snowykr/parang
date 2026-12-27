@@ -26,6 +26,8 @@ import {
 
 export interface ControllerWorktreeLease {
   readonly path: string;
+  /** The verified merge base of the requested exact base and head commits. */
+  readonly mergeBaseSha: string;
 }
 
 /** A controller worktree name is occupied by an existing filesystem entry. */
@@ -599,6 +601,7 @@ export async function createControllerWorktree(input: {
   };
   const git = (...args: string[]): Promise<string> => runGit(undefined, args);
   const url = `https://${host}/${input.repository.owner}/${input.repository.name}.git`;
+  let mergeBaseSha: string | undefined;
   try {
     await git("init", "--quiet");
     await git("remote", "add", "origin", url);
@@ -670,16 +673,16 @@ export async function createControllerWorktree(input: {
         throw new Error("fetched base does not match requested exact base");
       const mergeBase = await git("merge-base", "--", input.baseSha, input.headSha);
       if (!/^[0-9a-f]{40,64}$/i.test(mergeBase)) throw new Error("cannot establish merge base for exact commits");
-      if (
-        (await git("rev-parse", "--verify", "--end-of-options", `${mergeBase}^{commit}`)).toLowerCase() !==
-        mergeBase.toLowerCase()
-      )
-        throw new Error("merge base is not a commit");
+      const verifiedMergeBase = (
+        await git("rev-parse", "--verify", "--end-of-options", `${mergeBase}^{commit}`)
+      ).toLowerCase();
+      if (verifiedMergeBase !== mergeBase.toLowerCase()) throw new Error("merge base is not a commit");
       // A cache can hold these commits yet miss a tree or blob they reach (a
       // base-only file would only fail the later exact-commit diff). Check the
       // three trees, not their history; rev-list fails on any missing object.
       if (fromCache)
-        await git("rev-list", "--objects", "--no-walk", "--quiet", input.baseSha, mergeBase, input.headSha);
+        await git("rev-list", "--objects", "--no-walk", "--quiet", input.baseSha, verifiedMergeBase, input.headSha);
+      mergeBaseSha = verifiedMergeBase;
     };
     const verifyAndCheckOut = async (fromCache: boolean): Promise<void> => {
       await observeSourcePhase(observation, "verify", () => verifyCommits(fromCache), input.signal);
@@ -727,7 +730,8 @@ export async function createControllerWorktree(input: {
     }
     await git("remote", "set-url", "--push", "origin", "disabled://parang-read-only");
     await git("config", "remote.origin.receivepack", "false");
-    return { path };
+    if (mergeBaseSha === undefined) throw new Error("merge base was not verified");
+    return { path, mergeBaseSha };
   } catch (error) {
     // The caller owns durable custody. Leaving a partial marked directory is
     // safer than bypassing that authority during a failed materialization.

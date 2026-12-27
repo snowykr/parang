@@ -186,7 +186,7 @@ cadence and promptly when a child enters retry backoff. The host reads that file
 no faster than once per second, requires a new producer sequence within 5 seconds,
 and accepts only session-bound, monotonic, clock-consistent checkpoints. A
 `milestoneSeq` increments only for a required critic axis accepted by the review
-evidence gate (deduplicated; all five axes in production) and once for the
+evidence gate (deduplicated; all six axes in production) and once for the
 forward transition to `validating_or_finalizing` after every required axis is
 complete. With `milestoneSeq` of 0, or no recorded `lastMilestoneAtMs`,
 `milestoneAgeMs` is null: for a fresh, correlated producer there is no age
@@ -496,7 +496,7 @@ before its barrier is cleared; expiration is not completion or approval. Unknown
 entries and unsafe paths are never deleted. Capacity or
 ownership failure rejects new diagnostic admission rather than writing elsewhere.
 
-The five-critic protocol uses risk-based evidence assignments for changed persisted
+The six-critic protocol uses risk-based evidence assignments for changed persisted
 representations/derived identities: compare base producers with head consumers and
 old state, crash/restart/upgrade ordering, interruption windows and the strongest
 guard's actual execution time. A preexisting guard or passing same-version tests
@@ -508,8 +508,37 @@ reachability/counterevidence to control false positives and avoid anchoring on k
 examples. Prompt-contract tests establish wording/protocol consistency, not empirical
 model-quality improvement or guaranteed prevention of missed defects.
 
+The retained `criticEvidence.controlRecovery` field is bounded, redacted pre-cohort
+control-recovery evidence. Its shape is `{limit, omittedAttempts, attempts[],
+replacement:{scheduled, axes[]}, outcome}` where each attempt has `order`, `phase`,
+`action`, `proof`, `missingAxes[]` and `watchdog` (`null` or a reason). Closed values
+are phases `launch`/`initial_cohort`/`replacement`, actions
+`steer`/`resume`/`pause`/`cancel`/`missing_or_unknown`, proofs
+`blocked_before_dispatch`/`dispatched`/`unknown`, watchdog reasons `stall`/`runtime`,
+and outcomes `none`/`pending`/`recovered`/`rejected`. `limit` is always 16; at most
+16 attempts are kept in strictly increasing `order`, and later observations are
+counted in `omittedAttempts`. Only fixed codes and axis IDs are stored, never
+coordinator or critic messages, arguments, provider text or secrets. `replacement`
+reports whether a bounded replacement was scheduled and for which axes. Keep
+`criticEvidence.rejection` (the first rule that rejected the run, never overwritten
+by later recovery state) separate from `controlRecovery.outcome`. `outcome` is
+chosen in this order: `none` when no control attempt was observed (a retained
+`attempts` entry or a nonzero `omittedAttempts` counts as observed), even when a
+rejection exists; otherwise `rejected` when any rejection exists; otherwise
+`recovered` when the initial cohort completes; otherwise `pending`. In retained
+diagnostic files the whole `controlRecovery` field is
+optional: files written before it existed still parse and validate, and an absent
+field uses the empty default (`limit: 16`, no attempts, `replacement: {scheduled: 0,
+axes: []}`, `outcome: "none"`). Implementation and validation are in
+`src/runtime/gjc-review-evidence.ts:133-177, 388-411` and
+`src/runtime/gjc-review-diagnostics.ts:632-691`; coverage is in
+`test/gjc-review-evidence.test.ts`, `test/gjc-review-real-sdk.test.ts` and
+`test/gjc-review-diagnostics.test.ts`.
+
 Separately, trusted in-memory SDK observations gate terminal acceptance: one initial
-root task batch must request critic IDs A1–A5 with explicit `inheritContext: none`;
+root task batch must request critic IDs A1–A6 with each task's `inheritContext`
+omitted or set to exactly `none` (GJC 0.23.0 treats omission as equivalent to
+`none`; any other inherited context or malformed value is rejected);
 each axis must end with one actual critic identity that successfully yields non-null
 data and completes, or that ends failed with that submission intact: its last yield
 is a successful one with data that the SDK's placeholder check (mirrored by
@@ -524,8 +553,8 @@ within one task are allowed. A critic that aborts, pauses, completes without a y
 submission, fails without an intact one (no yield, a yielded abort, a null or
 placeholder yield, a setup, retry or output-publication failure) or that the SDK
 could not start in a scheduled batch leaves its axis pending: the coordinator
-relaunches only those axes in a task batch with the axis ID and
-`inheritContext: none`, at most twice per axis, and a new identity binds only to an
+relaunches only those axes in a task batch with the axis ID and `inheritContext`
+omitted or set to exactly `none`, at most twice per axis, and a new identity binds only to an
 axis whose relaunch was requested. A relaunch may also name an axis whose failed
 critic's submission stands, since the coordinator sees that task as failed; the new
 critic then counts instead. Before every axis has succeeded, any other task
@@ -560,14 +589,29 @@ scheduled, to relaunch pending axes that still have relaunches left, to await
 unfinished critic work (or reconcile critics that finished after its final
 message), to return one JSON object when the final message is missing, empty,
 has tool calls or stopped on an error, to fix the rule and field the host result
-check names (`checkNativeReviewAnalysis`), and to correct a finding whose quote its
-file does not hold at the cited revision. The quote check runs the host's
+check names (`checkNativeReviewAnalysis`), to correct a finding whose quote its
+file does not hold at the cited revision, to request one fresh independent
+countercheck for each consequential candidate dismissed or downgraded without
+one, and to supply a stronger PR attribution witness for, or withdraw, a finding
+classified `pre_existing` or `attribution_unproven`. Adjudication steering is
+requested at most once in a run: it launches every missing countercheck in one
+task call (fresh task ids, explicit `inheritContext: none`, assignment first
+line `countercheck <axis>:<index>`) and never resumes or steers an earlier
+critic. When counterchecks are still missing or the ledger is conflicted or
+overflowed, the run fails with `countercheck_incomplete` or `ledger_overflow`
+before attribution filtering. Attribution steering is offered once per failed
+candidate key: it may replace only that finding's evidence or attribution witness
+or withdraw it, rebuild the verdict and narrative fields only as a withdrawal
+requires, and fails as unresolved `attribution` if the correction adds a finding
+or changes an unrelated one. Candidates still classified pre-existing or unproven
+after that bound are removed before handoff. The quote check runs the host's
 evidence helper and `validateNativeReviewEvidence` inside the review sandbox, so
 a quote at a miscounted line is not steered: the host re-anchors it. Each turn is
 judged on the last assistant message it produced, taken from the session's events
-(compaction rewrites the message list). A repair may not change the finding count,
-the multiset of findings' severity, blocking and axes, or the verdict of the first
-result that passed the result check. Before one does, the first readable result
+(compaction rewrites the message list). A format, citation or substance repair
+may not change the finding count, the multiset of findings' severity, blocking
+and axes, or the verdict of the first result that passed the result check. Before
+one does, the first readable result
 (every JSON object the host check could read in it, fenced, prose-wrapped or
 several at once) fixes the largest finding count any states (unless the rule that
 failed was the findings list's own bound), the largest blocking count, which may
@@ -581,9 +625,9 @@ axis whose relaunch bound is spent, or a reason still failing after the third
 turn fails the run as before. The handed-off text is the model's final text
 unchanged, and the host repeats every check. The retained diagnostics record only
 `steering`: `turns`, `byReason` (`critic_launch`, `critic_replacement`,
-`critic_await`, `final_message`, `result_check`, `evidence`, `substance`) and the
-`unresolved` reason of a failed run; files written before the field existed still
-parse.
+`critic_await`, `final_message`, `result_check`, `evidence`, `adjudication`,
+`attribution`, `substance`) and the `unresolved` reason of a failed run; files
+written before the field existed still parse.
 
 The review process also watches every running critic and cancels it through the
 SDK (`cancelSubagent`) when it has shown no subagent event for 10 minutes
@@ -638,6 +682,33 @@ instead of warning on every collision. Compare rates on both
 endpoints. The caller is the reader that encountered the lock, **not** proof
 of which transaction held it. A conflict on the controller database is not
 caused by a writer to a resident's separate journal.
+
+CI discovery and refresh coherent-observation errors also emit bounded structured
+context for reconciliation diagnosis. The fields are `component`, `operation`
+(`discovery`/`refresh`), stable `repositoryId` (bounded to 128 characters),
+`pullRequestNumber`, `phase` (`initial_head`/`reread`), `reason`, 12-character
+lowercase hex `expectedHeadPrefix`/`observedHeadPrefix`, and optional `correlationKey`
+matching `[A-Za-z0-9:._-]{1,64}`. The closed reason vocabulary is
+`expected_head_mismatch`, `head_drift`, `base_drift`, `state_drift`, `draft_drift` and
+`description_drift`. `expected_head_mismatch` (requested head did not match the
+initial read) stays distinct from `head_drift` (head changed between initial read
+and reread); the former maps to `initial_head`, the latter to `reread`. Unavailable
+or invalid fields are omitted and are never inferred from error messages or
+fabricated; only validated 12-character prefixes, bounded identifiers and closed
+codes are logged. Logging contains no secrets, credentials, PR bodies or
+descriptions, command lines or paths, performs no additional API reads, and leaves
+existing failures, health checks, read budgets and stored snapshots unchanged.
+Repeated identical coherent diagnostics are coalesced per pass and bounded in
+memory to at most 64 per pull request and 256 per operation/repository bucket,
+re-armed after a successful poll or reset, without suppressing different affected
+pull requests or real API/storage errors. This is distinct from #366 SQLite
+contention (`sqlite_busy` and `parang_dashboard_head_contention_total`) and #396 CI
+inspection (`parang review status --inspect-ci` and
+`queued_check_in_successful_actions_attempt`, see `docs/cli.md`). Implementation is
+in `src/github-user/pr-intent.ts:43-74, 86-130, 162-173`,
+`src/github-user/gh-gateway-pr.ts:690-718`, `src/cli/daemon/lifecycle.ts:49-101,
+706-739, 793-803` and `src/runtime/production.ts:294-315, 873-886`; tests are in
+`test/discovery-robustness.test.ts`.
 
 ### Measuring source preparation offline
 
@@ -1681,7 +1752,26 @@ exists. Migration 123 adds `repositories.ci_policy_revision` and
 `repositories.ci_enforcement_generation`, plus the durable
 `repository_policy_wakeups_v1` and `repository_policy_wakeup_retries_v1` tables
 for coalesced re-evaluation of waiting requests after a pure CI policy
-relaxation without an out-of-transaction network read. Migration 124 adds the
+relaxation without an out-of-transaction network read. A pure true-to-false CI
+relaxation advances `ci_policy_revision` but not `ci_enforcement_generation` and
+keeps `reviewConfigId` stable, so otherwise valid queued/running reviews are not
+killed, cancelled or restarted. This deliberately narrows #90: identity changes
+and CI strengthening still supersede/requeue and require fresh current-policy CI
+evidence (`ciEvaluatorVersion === 1`, `rollupState === "SUCCESS"`,
+`ciPolicyResult === "SATISFIED"`), while pure relaxation preserves running
+reviews. The wakeup and retry rows are bounded and coalesced; invalidate them on
+strengthening rather than editing them by hand. Admitted attempt identity
+(`reviewConfigId`, `policyDigest`, exact head/base, request/evidence epochs) is
+immutable and is not rewritten by relaxation; publication revalidation still
+checks current identity/policy, host, head/base and authority, and keeps the
+synchronous v2 POST fence (`fencePublicationV2`/`POST_FENCED`) and read-only
+reconciliation of unresolved POSTs. Implementation references:
+`src/cli/policy-identity.ts:1-75`,
+`src/storage/repository-lifecycle.ts:444-591, 622-663`,
+`src/storage/schema.ts:4678-4711`,
+`src/storage/repository-work.ts:751-770`,
+`src/runtime/production.ts:4520-4546` and
+`src/workers/publication.ts:365-420`. Migration 124 adds the
 immutable verified-progress execution clocks and extension decisions
 ([Verified-progress extension upgrade](#verified-progress-extension-upgrade-schema-124)).
 The bundled SDK does not use or update a separately installed GJC CLI. The
@@ -1927,12 +2017,129 @@ Rollback keeps the controller, worker and every resident on one build and SDK:
 
 Reopen or refresh dashboard tabs after the upgrade.
 
+### Upgrading from 0.5.9 to 0.6.0
+
+**0.6.0 is the target release for the six-axis and attribution contract; this
+document is a procedure and does not claim v0.6.0 is published, deployed or
+qualified.** Start only after the `v0.6.0` GitHub release is published; never
+deploy a candidate branch or an unpublished tag. The integration branch keeps
+database schema 124 and bundled GJC SDK 0.23.0, so it adds no database migration
+from 0.5.9; reconfirm the published release's schema and SDK before switching,
+and if a release adds a migration follow [Manual shared-database
+upgrades](#manual-shared-database-upgrades) with the matching backup. There is
+no mixed 0.5.9/0.6.0 operation: a resident is accepted only when its handshake
+reports exactly the controller's runtime version and SDK version, the same
+environment ID and review policy, and every required capability. Upgrade the
+controller, worker and every SSH or WSL-mode resident together to the same
+0.6.0 build.
+
+1. Before switching, retain a consistent backup of the database with its
+   `-wal`/`-shm` files (and GJC state, configuration and environment on system
+   units). On each SSH worker, as the resident account, verify
+   `gh api --hostname <host> repos/<owner>/<name>` still works.
+2. Drain naturally. Record `parang env show <id>` for every environment (enabled
+   state and lanes), set every environment to **0** lanes with
+   `parang env update <id> <revision> --lanes 0` (Local alone is insufficient),
+   and wait on 0.5.9 until no review is running, reserved or unresolved. Do not
+   use `--now` to bypass remote drain or force-stop running reviews. If
+   termination evidence is unclear, confirm actual termination in the resident
+   journal before switching.
+3. Switch every SSH/WSL resident manually; `parang update` never moves an SSH
+   resident. Install 0.6.0 next to 0.5.9 (for example `bun run install:local
+   --prefix <new prefix>` from a checkout of the `v0.6.0` tag), move away the
+   file the SSH connection runs (its `entrypoint`, or in WSL mode every `parang`
+   on the account's noninteractive PATH), end the old `review-agent serve`
+   process with `SIGTERM`, wait until it is gone, and keep copies of the whole
+   runtime root and separate workspace root from before the switch for rollback.
+   Put 0.6.0 at the same path so connection settings and the approved host key
+   stay valid.
+4. First verification, on each worker. Run the ordinary `parang review-agent
+   probe` from that path with the connection environment and configured roots.
+   Expect `"runtimeVersion":"0.6.0"`, `"sdkVersion":"0.23.0"` and the current
+   policy/capability set. This proves the installed CLI; it proves a resident
+   only while that account's `review-agent serve` process is running. Do not use
+   `probe --readiness` before a same-build resident is running; it requires an
+   already running resident and never starts or replaces one.
+5. Update the controller.
+   - **Local user units (coordinated):** `parang update --to v0.6.0 --yes` (not
+     `--now`) schedules the update; wait until `parang update --status` reports
+     `completed` and `parang update --check` shows 0.6.0. The runner drains the
+     installation, stops both Local roles, backs up the database, switches the
+     source/stager to 0.6.0 and starts the new controller and worker together.
+   - **System units and direct checkouts:** follow [Manual shared-database
+     upgrades](#manual-shared-database-upgrades). Stop the worker, then the
+     control plane; back up the database with its `-wal`/`-shm` files, GJC state,
+     configuration and environment; put both roles on the same 0.6.0 build; start
+     only the control plane and confirm stable startup and schema 124 (or the
+     published release's expected schema), then start the matching worker.
+6. Second verification, through the controller. For enabled Local, wait until
+   `parang env show local` reports `ready` after worker startup. For each SSH
+   environment, enabled or disabled, read the current revision with
+   `parang env show <id>`, run `parang env test <id> <revision>`, and wait until
+   that revision's probe generation is current and reports `succeeded` in
+   `env show`; an enabled environment must also be `ready`. Only after that
+   success, while the same 0.6.0 resident is running, verify actual readiness
+   with `parang review-agent probe --readiness` from the new entrypoint and the
+   same roots. If readiness fails, the resident is left running and the fault
+   must be fixed manually or the resident drained and switched; the probe never
+   restarts or replaces it. Restore recorded enabled/lane settings with fresh
+   revisions once no environment is blocked or quarantined, then follow one
+   review on Local and on each enabled SSH worker to its published result.
+
+**Policy identity, evidence and retry conditions.** The six-axis contract changes
+the review policy identity/prompt digest, so controller startup reconciles each
+repository to a new `reviewConfigId`/`policyDigest`. Queued and running work under
+the old identity is superseded; when current-identity proof-bound evidence is not
+yet available (the six-axis rotation case), the old row ends as
+`review_config_changed` and does not remain claimable under the new identity. This is not a permanent stall for an open
+request: the first current-identity **proof-bound** `PASSED` CI observation for the
+same exact request/head/base/description (`ciEvaluatorVersion = 1`,
+`rollupState = SUCCESS`, `ciPolicyResult = SATISFIED`) automatically admits
+exactly one replacement job under the new identity, and repeated or refreshed
+observations reuse that job rather than creating duplicates. No manual operator
+Retry is needed once that evidence exists. Until it exists, the current-identity
+CI gate still applies; do not insert, edit or delete jobs, snapshots, wakeups or
+proof rows to force admission. Snapshot rows without proof, or written under the
+old identity, never authorize new strict work. Operator Stops survive identity
+rotation and block re-admission until an explicit Retry or new manual request;
+a closed, draft or cleared request, or an unresolved publication fence, keeps
+`review_config_changed` terminal rather than merely evidence-pending. Explicit
+Retry still validates fresh evidence, current policy identity, exact head/base
+and Stop/publication state; it does not bypass them.
+
+**Historical v1 and quality boundaries.** Historical five-axis schema v1 results
+and interrupted v1 checkpoints remain readable in their original shape through
+history/diagnostic views only. They are not converted to v2, receive no synthetic
+A6, and cannot authorize a new publication or approval; current capture, parsing
+and publication accept schema v2 only. Mixed old/new workers, stale policy results and
+historical approvals are not silently upgraded or republished. Static review
+limits, behavioral evidence versus preference, and attribution suppression
+(only `introduced_or_worsened` is publishable; `pre_existing` and
+`attribution_unproven` are filtered, and all-suppressed results approve only
+with complete coverage/evidence) are described in the [review
+architecture](architecture.md). Prompt-contract and deterministic tests verify
+protocol/plumbing, not empirical review quality; the non-publishing semantic
+evaluation harness must record its own actual per-run qualification results.
+This runbook does not claim those runs, a passed release gate, or a live upgrade.
+
+Rollback keeps the controller, worker and every resident on one build and SDK.
+Drain every environment, stop both roles and every resident, and never mix
+0.5.9 with 0.6.0. On user units use the matching `parang update --rollback`
+snapshot only when `parang update --check` shows 0.6.0; it restores the matched
+runtime and database backup and cancels reviews of heads published since. On
+system units there is no supported automatic rollback: stop the worker then the
+control plane, retain the database and GJC state, and redeploy a compatible
+matching build of both roles and all residents only under a separate offline
+recovery plan; never delete migrations, receipts, fences or proof rows. Restore
+kept SSH runtime-root and workspace copies only with the matching 0.5.9 build.
+Historical v1 results are not revived as current publication authority.
+
 ### Checking a resident after an upgrade
 
-Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. When no resident is listening, this probe does not start one and does not fail for that reason: it prints the probing CLI's own handshake, which proves only the installed version and SDK. Ordinary `parang review-agent probe` exists in 0.5.8 and 0.5.9 and accepts only `--runtime-root`, `--workspace-root` and `--cache-root`. Use `parang review-agent probe --readiness` (0.5.9 only) for the actual readiness check; `--readiness` must immediately follow `probe`, and the remaining flags are the same roots as attach. Confirm that a `review-agent serve` process of that account is running before treating a successful probe as resident evidence. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match; the required capability set includes `review_progress_extension_v1`. If just one revision is known, the probe cannot verify the build and fails. An older resident without `review_progress_extension_v1` is reported as incompatible, and the controller rejects it as `agent_incompatible`. The probe never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
+Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. When no resident is listening, this probe does not start one and does not fail for that reason: it prints the probing CLI's own handshake, which proves only the installed version and SDK. Ordinary `parang review-agent probe` exists in 0.5.8, 0.5.9 and later 0.6.0 builds and accepts only `--runtime-root`, `--workspace-root` and `--cache-root`. Use `parang review-agent probe --readiness` (0.5.9 and later 0.6.0 builds) for the actual readiness check; `--readiness` must immediately follow `probe`, and the remaining flags are the same roots as attach. Confirm that a `review-agent serve` process of that account is running before treating a successful probe as resident evidence. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match; the required capability set includes `review_progress_extension_v1`. If just one revision is known, the probe cannot verify the build and fails. An older resident without `review_progress_extension_v1` is reported as incompatible, and the controller rejects it as `agent_incompatible`. The probe never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
 
-`parang review-agent probe --readiness` exists only in 0.5.9 and
-requires an already running resident of the same 0.5.9 build. Without one it
+`parang review-agent probe --readiness` exists in 0.5.9 and later 0.6.0 builds and
+requires an already running resident of the same build. Without one it
 fails and prints no hello; it never starts `serve` and never prints a synthetic
 hello. It skips the GitHub login check, reruns the full executor preparation
 and sandbox/provider probe even while the resident is alive, verifies build,
@@ -1947,8 +2154,8 @@ command with a private pinned known-hosts file, a 16 KiB output limit and a
 timeout of up to 300 seconds; raw stderr and provider diagnostics are not
 returned. A readiness failure leaves the executor blocked or quarantined and is
 recovered manually by fixing the reported Git, disk, namespace/provider or
-build condition; if the entrypoint or resident is an older 0.5.8 build, switch
-it to the matching 0.5.9 build as in the upgrade steps. The probe never performs
+build condition; if the entrypoint or resident is an older build, switch
+it to the matching 0.5.9 or 0.6.0 build as in the upgrade steps. The probe never performs
 that recovery or replaces the resident.
 
 For local provisioning failures, read the probe's second stderr line for the failing check, path and system error code when available. A missing GJC directory requires provisioning the worker's provider directory, not changing a socket or deleting a journal. Check root ownership, socket permissions and the configured root manifest separately.

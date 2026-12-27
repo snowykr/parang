@@ -1,4 +1,5 @@
 import type { FinalFindingV1, TypedLimitationV1 } from "../storage/repository-types.js";
+import { REVIEW_AXES, REVIEW_AXIS_LABELS, type ReviewAxis } from "./axes.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -30,8 +31,8 @@ export interface FormalReviewRenderInput {
   }[];
   /** Host-normalized limitations are informational and never verdict input. */
   readonly limitations: readonly Pick<TypedLimitationV1, "limitationId" | "fact">[];
-  readonly axisCoverage: Readonly<Record<"A1" | "A2" | "A3" | "A4" | "A5", string>>;
-  readonly axisVerdicts: Readonly<Record<"A1" | "A2" | "A3" | "A4" | "A5", "APPROVED" | "CHANGES_REQUESTED">>;
+  readonly axisCoverage: Readonly<Record<ReviewAxis, string>>;
+  readonly axisVerdicts: Readonly<Record<ReviewAxis, "APPROVED" | "CHANGES_REQUESTED">>;
   readonly reviewedHeadSha: string;
   readonly baseSha: string;
   readonly evidenceDigest: string;
@@ -186,8 +187,9 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     "",
     "| Axis | Verdict | Coverage |",
     "|---|---|---|",
-    ...(["A1", "A2", "A3", "A4", "A5"] as const).map(
-      (axis) => `| ${axisLabel(axis)} | ${input.axisVerdicts[axis]} | ${clean(input.axisCoverage[axis], 1_000)} |`,
+    ...REVIEW_AXES.map(
+      (axis) =>
+        `| ${REVIEW_AXIS_LABELS[axis]} | ${input.axisVerdicts[axis]} | ${clean(input.axisCoverage[axis], 1_000)} |`,
     ),
     "",
     "## Limitations",
@@ -242,16 +244,4 @@ function renderFinding(
     .replace(/\\`/g, "`")
     .replace(/```/g, "\\`\\`\\`");
   return `${index}. **[${finding.severity}] ${title}.**  \n   **Reference:** \`${clean(finding.targetId, blocking ? Number.POSITIVE_INFINITY : 512)}\`  \n   ${detail}`;
-}
-
-function axisLabel(axis: "A1" | "A2" | "A3" | "A4" | "A5"): string {
-  return (
-    {
-      A1: "A1. Intent / Policy / Contract",
-      A2: "A2. Architecture / Correctness / Failure",
-      A3: "A3. Security / Privacy / Trust",
-      A4: "A4. Verification / Tests / CI",
-      A5: "A5. Context / Compatibility / Platform",
-    } as const
-  )[axis];
 }

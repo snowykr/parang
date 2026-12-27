@@ -412,32 +412,29 @@ describe("admission and capacity", () => {
     expect(gate.active).toBe(0);
   });
 
-  test("preparation permits bound host and repository concurrency", async () => {
-    const permits = new PreparationPermits(4, 2);
-    const a1 = await permits.acquire("a");
-    await permits.acquire("a");
-    let thirdA = false;
-    const pendingA = permits.acquire("a").then((release) => {
-      thirdA = true;
-      return release;
-    });
-    await permits.acquire("b");
-    await permits.acquire("c");
+  test("preparation permits share one host pool across repositories", async () => {
+    // One repository may hold every host permit; a fifth request waits in the shared pool.
+    const permits = new PreparationPermits(4);
+    const releases = [
+      await permits.acquire(),
+      await permits.acquire(),
+      await permits.acquire(),
+      await permits.acquire(),
+    ];
     expect(permits.total).toBe(4);
     let fifth = false;
-    const pendingD = permits.acquire("d").then((release) => {
+    const pending = permits.acquire().then((release) => {
       fifth = true;
       return release;
     });
     await Bun.sleep(0);
-    expect([thirdA, fifth]).toEqual([false, false]);
-    a1();
-    await pendingA;
-    expect([thirdA, fifth]).toEqual([true, false]);
-    a1();
-    (await pendingA)();
-    await pendingD;
+    expect(fifth).toBe(false);
+    releases[0]!();
+    const releaseFifth = await pending;
     expect(fifth).toBe(true);
+    expect(permits.total).toBe(4);
+    for (const release of [...releases.slice(1), releaseFifth]) release();
+    expect(permits.total).toBe(0);
   });
 });
 

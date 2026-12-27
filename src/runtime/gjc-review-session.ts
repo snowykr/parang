@@ -7,6 +7,8 @@ import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { PullRequestReview } from "../github-user/gh-gateway.js";
 import { assertHeadSha, type CommandRunner } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
+import { AttributionGateError } from "../review/attribution-gate.js";
+import { ChangeInventoryError } from "../review/change-inventory.js";
 import { redactCredentialMaterial } from "../review/renderer.js";
 import {
   assertCheckoutPolicyBlock,
@@ -15,6 +17,8 @@ import {
   isCheckoutPolicyDisplayPath,
 } from "../storage/repository-types.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
+import { REVIEW_ADJUDICATION_ERROR, ReviewAdjudicationError } from "./gjc-review-adjudication.js";
+import { REVIEW_CRITIC_EVIDENCE_ERROR } from "./gjc-review-evidence.js";
 import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
@@ -28,7 +32,7 @@ import { removeTreeBestEffort } from "./tree-cleanup.js";
 
 export const GJC_REVIEW_PROMPT = readFileSync(new URL("./gjc-review-prompt.txt", import.meta.url), "utf8");
 export const GJC_REVIEW_CRITIC = readFileSync(new URL("./gjc-review-critic.txt", import.meta.url), "utf8");
-export const GJC_REVIEW_PROTOCOL = "gjc-analysis-only-v2" as const;
+export const GJC_REVIEW_PROTOCOL = "gjc-analysis-only-v3" as const;
 
 /** Discovery only; publication completion itself requires the durable v2 POST fence. */
 export function isCommentReviewCompletion(review: PullRequestReview): boolean {
@@ -57,8 +61,10 @@ export interface GjcReviewSessionInput {
   readonly temporaryRoot?: string;
   readonly preset: string;
   readonly pullRequestUrl: string;
+  readonly repositoryId: string;
   readonly headSha: string;
   readonly baseSha: string;
+  readonly mergeBaseSha: string;
   readonly readonlyContext: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
   /**
@@ -119,6 +125,90 @@ export function gjcReviewPolicyDigest(): string {
 /** Longest output tail, in UTF-16 code units, that a failed review writes to the worker journal. */
 export const GJC_REVIEW_FAILURE_TAIL_CHARS = 4_000;
 
+/** Fixed, non-secret causes a failed review process can be classified into. */
+export const GJC_REVIEW_FAILURE_KINDS = [
+  "unknown",
+  "review_adjudication_error",
+  "attribution_gate_error",
+  "review_critic_evidence_error",
+  "change_inventory_error",
+  "review_execution_error",
+] as const;
+export type GjcReviewFailureKind = (typeof GJC_REVIEW_FAILURE_KINDS)[number];
+
+const ATTRIBUTION_GATE_FAILURE_MESSAGES = [
+  "Attribution correction referenced an invalid finding index",
+  "Attribution validation did not return one decision per finding",
+  "Attribution validation returned an invalid decision",
+  "Confirmed independent attribution decision has no confirmed attestation",
+  "Confirmed independent attribution survivor is missing host confirmation",
+  "Filtered review analysis failed the host result check",
+  "Filtered review analysis was not serialized for handoff",
+  "Filtered review cannot be approved without required review evidence verification",
+  "Host-confirmed review analysis was not serialized for handoff",
+  "Review analysis changed while independent attribution confirmation was requested",
+  "Unproven consequential finding cannot be filtered into an approval",
+] as const;
+
+const CHANGE_INVENTORY_FAILURE_MESSAGES = [
+  "Attribution Git command budget exhausted",
+  "Attribution elapsed budget exhausted",
+  "Attribution lookup was cancelled",
+  "Changed file entry is incomplete",
+  "Git output exceeded byte budget",
+  "Immutable Git command did not complete",
+  "Invalid Git command budget",
+  "Invalid Git output budget",
+  "Invalid elapsed budget",
+  "Invalid pinned commit identity",
+  "Missing attribution cancellation signal",
+  "Missing attribution context",
+  "Missing attribution worktree",
+  "Missing repository identity",
+  "Mixed Git object formats are forbidden",
+  "Pinned candidate diff could not be verified",
+  "Pinned commit did not resolve exactly",
+  "Pinned merge base does not match the admitted commits",
+  "Pinned source snapshot could not be verified",
+  "Rename entry is incomplete",
+] as const;
+
+const REVIEW_EXECUTION_FAILURE_MESSAGES = [
+  "Review abort cleanup failed",
+  "Review attribution correction changed an unrelated finding or added a finding",
+  "Review execution diagnostic checkpoint failed",
+  "Review session was aborted",
+  "Review terminal analysis exceeds its byte budget",
+  "Review terminal evidence was not acknowledged",
+  "Unable to read immutable finding evidence bytes",
+] as const;
+
+const GJC_REVIEW_FAILURE_LINES: ReadonlyMap<string, GjcReviewFailureKind> = new Map<string, GjcReviewFailureKind>([
+  [`${ReviewAdjudicationError.name}: ${REVIEW_ADJUDICATION_ERROR}`, "review_adjudication_error"],
+  [`error: ${REVIEW_CRITIC_EVIDENCE_ERROR}`, "review_critic_evidence_error"],
+  ...ATTRIBUTION_GATE_FAILURE_MESSAGES.map((message): readonly [string, GjcReviewFailureKind] => [
+    `${AttributionGateError.name}: ${message}`,
+    "attribution_gate_error",
+  ]),
+  ...CHANGE_INVENTORY_FAILURE_MESSAGES.map((message): readonly [string, GjcReviewFailureKind] => [
+    `${ChangeInventoryError.name}: ${message}`,
+    "change_inventory_error",
+  ]),
+  ...REVIEW_EXECUTION_FAILURE_MESSAGES.map((message): readonly [string, GjcReviewFailureKind] => [
+    `error: ${message}`,
+    "review_execution_error",
+  ]),
+]);
+
+function gjcReviewFailureKind(stderr: string): GjcReviewFailureKind {
+  if (stderr.length === 0) return "unknown";
+  for (const line of Bun.stripANSI(stderr).split("\n")) {
+    const kind = GJC_REVIEW_FAILURE_LINES.get(line.endsWith("\r") ? line.slice(0, -1) : line);
+    if (kind !== undefined) return kind;
+  }
+  return "unknown";
+}
+
 /** Only the direct-entry .gjc guard produces this expected domain refusal. */
 export class CheckoutPolicyBlockedError extends Error {
   override readonly name = "CheckoutPolicyBlockedError";
@@ -141,6 +231,12 @@ export class CheckoutPolicyBlockedError extends Error {
  */
 export class GjcReviewSessionExitError extends Error {
   override readonly name = "GjcReviewSessionExitError";
+  readonly failureKind: GjcReviewFailureKind;
+
+  constructor(message: string, failureKind: GjcReviewFailureKind = "unknown") {
+    super(message);
+    this.failureKind = GJC_REVIEW_FAILURE_KINDS.includes(failureKind) ? failureKind : "unknown";
+  }
 }
 
 /**
@@ -229,6 +325,15 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
 async function runSession(input: GjcReviewSessionInput, setupEnded?: () => void): Promise<GjcReviewSessionResult> {
   assertHeadSha(input.headSha);
   assertHeadSha(input.baseSha);
+  assertHeadSha(input.mergeBaseSha);
+  if (typeof input.repositoryId !== "string" || !input.repositoryId.trim())
+    throw new TypeError("Review attribution requires repository identity");
+  const attributionMetadata = JSON.stringify({
+    repositoryId: input.repositoryId,
+    headSha: input.headSha,
+    baseSha: input.baseSha,
+    mergeBaseSha: input.mergeBaseSha,
+  });
   const command = process.execPath;
   const configDir = join(input.cwd, ".gjc");
   const agentsDir = join(configDir, "agents");
@@ -316,6 +421,7 @@ async function runSession(input: GjcReviewSessionInput, setupEnded?: () => void)
           fileURLToPath(new URL("./gjc-review-process.ts", import.meta.url)),
           input.preset,
           sandbox.checkout,
+          attributionMetadata,
         ],
         // Full authenticated context can exceed Linux's per-argument limit. The
         // credential envelope is consumed before the model session starts.
@@ -370,7 +476,7 @@ async function runSession(input: GjcReviewSessionInput, setupEnded?: () => void)
       const message = `GJC review session exited with code ${result.exitCode}: ${JSON.stringify({ stderrBytes, stderrDigest })}`;
       throw result.exitCode === REVIEW_CONFIG_EXIT_CODE
         ? new GjcReviewSessionConfigError(message)
-        : new GjcReviewSessionExitError(message);
+        : new GjcReviewSessionExitError(message, gjcReviewFailureKind(result.stderr));
     }
     handoff?.assertRetained();
     return { stdout: result.stdout, stderr: result.stderr };

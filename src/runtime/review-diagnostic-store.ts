@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { dirname, join, parse, resolve } from "node:path";
 import { sha256Hex } from "../contracts/canonical.js";
+import type { Verdict } from "../github-user/types.js";
 import { type NativeReviewAnalysis, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
 import { parseReviewExecutionDiagnostics } from "./gjc-review-diagnostics.js";
 
@@ -251,30 +252,227 @@ function environmentSecrets(environment: Readonly<Record<string, string | undefi
     .filter(([key, value]) => /token|secret|password|key|credential/i.test(key) && value)
     .map(([, value]) => value!);
 }
-function redactAnalysis(analysis: NativeReviewAnalysis, secrets: readonly string[]): NativeReviewAnalysis {
-  return {
-    ...analysis,
-    summary: redactText(analysis.summary, secrets),
-    findings: analysis.findings.map((finding) => ({
-      ...finding,
-      title: redactText(finding.title, secrets),
-      explanation: redactText(finding.explanation, secrets),
-      action: redactText(finding.action, secrets),
+const STORED_REVIEW_AXES_V1 = ["A1", "A2", "A3", "A4", "A5"] as const;
+type StoredReviewAxisV1 = (typeof STORED_REVIEW_AXES_V1)[number];
+interface StoredReviewAnalysisV1 {
+  readonly schemaVersion: 1;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly verdict: Verdict;
+  readonly summary: string;
+  readonly findings: readonly {
+    readonly severity: "P0" | "P1" | "P2" | "P3";
+    readonly title: string;
+    readonly explanation: string;
+    readonly action: string;
+    readonly blocking: boolean;
+    readonly axes: readonly StoredReviewAxisV1[];
+    readonly evidence: {
+      readonly revision: "head" | "base";
+      readonly path: string;
+      readonly startLine: number;
+      readonly endLine: number;
+      readonly quote: string;
+    };
+  }[];
+  readonly verification: readonly string[];
+  readonly limitations: readonly string[];
+  readonly axes: Readonly<Record<StoredReviewAxisV1, { readonly verdict: Verdict; readonly coverage: string }>>;
+}
+function storedAnalysisObject(value: unknown, keys: readonly string[] = []): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new TypeError();
+  const record = value as Record<string, unknown>;
+  for (const key of keys) if (!Object.hasOwn(record, key)) throw new TypeError();
+  return record;
+}
+function storedAnalysisText(value: unknown, maximum: number, cut = false): string {
+  if (typeof value !== "string" || !value.trim() || /[\u0000-\u0008\u000B-\u001F\u007F]/.test(value))
+    throw new TypeError();
+  if (value.length <= maximum) return value;
+  if (!cut) throw new TypeError();
+  let end = maximum - 1;
+  const last = value.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${value.slice(0, end).trimEnd()}…`;
+}
+function storedAnalysisList(value: unknown, maximum: number): unknown[] {
+  if (!Array.isArray(value) || value.length > maximum) throw new TypeError();
+  return value;
+}
+function storedAnalysisVerdict(value: unknown, blocked: boolean): Verdict {
+  if (value !== "APPROVED" && value !== "CHANGES_REQUESTED") throw new TypeError();
+  if ((value === "CHANGES_REQUESTED") !== blocked) throw new TypeError();
+  return value;
+}
+function storedAnalysisPath(value: unknown): string {
+  let path = storedAnalysisText(value, 512);
+  while (path.startsWith("./")) path = path.slice(2);
+  if (
+    path.startsWith("/") ||
+    path.split("/").some((part) => part === ".." || part === "." || !part) ||
+    /[\r\n\\:]/.test(path)
+  )
+    throw new TypeError();
+  return path;
+}
+function storedAnalysisRange(value: Record<string, unknown>): { startLine: number; endLine: number } {
+  for (const key of ["startLine", "endLine"] as const)
+    if (!Number.isSafeInteger(value[key]) || (value[key] as number) < 1) throw new TypeError();
+  const startLine = value.startLine as number;
+  const endLine = value.endLine as number;
+  if (endLine < startLine || endLine - startLine > 100) throw new TypeError();
+  return { startLine, endLine };
+}
+/**
+ * Validates an interrupted checkpoint written before result schema v2 in its
+ * original v1 shape: five axes, no attribution and the stored verdict already
+ * consistent with its blocking findings. It never derives a new approval, adds
+ * A6 or upgrades the checkpoint to v2.
+ */
+function parseStoredReviewAnalysisV1(value: unknown, headSha: string, baseSha: string): StoredReviewAnalysisV1 {
+  const record = storedAnalysisObject(value);
+  if (record.schemaVersion !== 1 || record.headSha !== headSha || record.baseSha !== baseSha) throw new TypeError();
+  storedAnalysisObject(record, ["summary", "findings", "verification", "limitations", "axes"]);
+  const findings = storedAnalysisList(record.findings, 30).map((value) => {
+    const finding = storedAnalysisObject(value, [
+      "severity",
+      "title",
+      "explanation",
+      "action",
+      "blocking",
+      "axes",
+      "evidence",
+    ]);
+    const severity = finding.severity;
+    if (severity !== "P0" && severity !== "P1" && severity !== "P2" && severity !== "P3") throw new TypeError();
+    const blocking = finding.blocking;
+    if (typeof blocking !== "boolean") throw new TypeError();
+    const axes = storedAnalysisList(finding.axes, Number.POSITIVE_INFINITY);
+    if (!axes.length) throw new TypeError();
+    for (const axis of axes)
+      if (axis !== "A1" && axis !== "A2" && axis !== "A3" && axis !== "A4" && axis !== "A5") throw new TypeError();
+    const evidence = storedAnalysisObject(finding.evidence, ["revision", "path", "startLine", "endLine", "quote"]);
+    const revision = evidence.revision;
+    if (revision !== "head" && revision !== "base") throw new TypeError();
+    return {
+      severity: severity as "P0" | "P1" | "P2" | "P3",
+      title: storedAnalysisText(finding.title, 256),
+      explanation: storedAnalysisText(finding.explanation, 2_000, true),
+      action: storedAnalysisText(finding.action, 512),
+      blocking,
+      axes: [...new Set(axes as StoredReviewAxisV1[])],
       evidence: {
-        ...finding.evidence,
-        path: redactText(finding.evidence.path, secrets),
-        quote: redactText(finding.evidence.quote, secrets),
+        revision: revision as "head" | "base",
+        path: storedAnalysisPath(evidence.path),
+        ...storedAnalysisRange(evidence),
+        quote: storedAnalysisText(evidence.quote, 2_048),
       },
-    })),
-    verification: analysis.verification.map((value) => redactText(value, secrets)),
-    limitations: analysis.limitations.map((value) => redactText(value, secrets)),
+    };
+  });
+  const blocked = findings.some((finding) => finding.blocking);
+  const verdict = storedAnalysisVerdict(record.verdict, blocked);
+  const axesRecord = storedAnalysisObject(record.axes);
+  const axes = Object.fromEntries(
+    STORED_REVIEW_AXES_V1.map((axis) => {
+      const entry = storedAnalysisObject(axesRecord[axis], ["verdict", "coverage"]);
+      return [
+        axis,
+        {
+          verdict: storedAnalysisVerdict(
+            entry.verdict,
+            findings.some((finding) => finding.blocking && finding.axes.includes(axis)),
+          ),
+          coverage: storedAnalysisText(entry.coverage, 1_000, true),
+        },
+      ];
+    }),
+  ) as StoredReviewAnalysisV1["axes"];
+  return {
+    schemaVersion: 1,
+    headSha,
+    baseSha,
+    verdict,
+    summary: storedAnalysisText(record.summary, 1_024, true),
+    findings,
+    verification: storedAnalysisList(record.verification, 25).map((entry) => storedAnalysisText(entry, 512, true)),
+    limitations: storedAnalysisList(record.limitations, 25).map((entry) => storedAnalysisText(entry, 512, true)),
+    axes,
+  };
+}
+function redactAnalysis(
+  analysis: NativeReviewAnalysis | StoredReviewAnalysisV1,
+  secrets: readonly string[],
+): NativeReviewAnalysis | StoredReviewAnalysisV1 {
+  const common = analysis as unknown as {
+    readonly summary: string;
+    readonly findings: readonly {
+      readonly title: string;
+      readonly explanation: string;
+      readonly action: string;
+      readonly evidence: { readonly path: string; readonly quote: string };
+      readonly hostConfirmation?: readonly unknown[];
+      readonly attribution?: {
+        readonly trigger: string;
+        readonly before: string;
+        readonly after: string;
+        readonly causalPath: string;
+        readonly anchors: readonly {
+          readonly revision: string;
+          readonly path: string;
+          readonly startLine: number;
+          readonly endLine: number;
+          readonly quote: string;
+        }[];
+      };
+    }[];
+    readonly verification: readonly string[];
+    readonly limitations: readonly string[];
+    readonly axes: Readonly<Record<string, { readonly coverage: string }>>;
+  };
+  return {
+    ...common,
+    summary: redactText(common.summary, secrets),
+    findings: common.findings.map((finding) => {
+      // Independent host citations are handoff transport only, never stored diagnostics.
+      const { hostConfirmation: _hostConfirmation, ...findingWithoutHostConfirmation } = finding;
+      const redacted = {
+        ...findingWithoutHostConfirmation,
+        title: redactText(finding.title, secrets),
+        explanation: redactText(finding.explanation, secrets),
+        action: redactText(finding.action, secrets),
+        evidence: {
+          ...finding.evidence,
+          path: redactText(finding.evidence.path, secrets),
+          quote: redactText(finding.evidence.quote, secrets),
+        },
+      };
+      // Historical v1 checkpoints have no attribution and keep their original shape.
+      if (finding.attribution === undefined) return redacted;
+      return {
+        ...redacted,
+        attribution: {
+          ...finding.attribution,
+          trigger: redactText(finding.attribution.trigger, secrets),
+          before: redactText(finding.attribution.before, secrets),
+          after: redactText(finding.attribution.after, secrets),
+          causalPath: redactText(finding.attribution.causalPath, secrets),
+          anchors: finding.attribution.anchors.map((anchor) => ({
+            ...anchor,
+            path: redactText(anchor.path, secrets),
+            quote: redactText(anchor.quote, secrets),
+          })),
+        },
+      };
+    }),
+    verification: common.verification.map((value) => redactText(value, secrets)),
+    limitations: common.limitations.map((value) => redactText(value, secrets)),
     axes: Object.fromEntries(
-      Object.entries(analysis.axes).map(([axis, value]) => [
+      Object.entries(common.axes).map(([axis, value]) => [
         axis,
         { ...value, coverage: redactText(value.coverage, secrets) },
       ]),
-    ) as NativeReviewAnalysis["axes"],
-  };
+    ),
+  } as unknown as NativeReviewAnalysis | StoredReviewAnalysisV1;
 }
 function readHostRecord(path: string): Record<string, unknown> {
   ownedFile(path, REVIEW_DIAGNOSTIC_MAX_BYTES);
@@ -302,6 +500,8 @@ function captureAnalysis(
   record.resultBytes = Buffer.byteLength(stdout);
   record.resultDigest = sha256Hex(stdout);
   try {
+    // Current captures accept only result schema v2; recovery below still reads
+    // an interrupted v1 checkpoint in its original shape.
     record.analysis = redactAnalysis(parseNativeReviewAnalysis(stdout, headSha, baseSha), secrets);
   } catch (error) {
     record.resultRejected = true;
@@ -396,10 +596,25 @@ function finalizePendingReviewDiagnostics(root: string, name: string, outcome: "
     if (record.analysis !== undefined) {
       try {
         if (typeof record.headSha !== "string" || typeof record.baseSha !== "string") throw new TypeError();
-        record.analysis = redactAnalysis(
-          parseNativeReviewAnalysis(JSON.stringify(record.analysis), record.headSha, record.baseSha),
-          environmentSecrets(process.env),
-        );
+        const stored = record.analysis;
+        const version =
+          stored !== null && typeof stored === "object" && !Array.isArray(stored)
+            ? (stored as Record<string, unknown>).schemaVersion
+            : undefined;
+        const secrets = environmentSecrets(process.env);
+        // Current captures are v2-only, but an interrupted v1 checkpoint is
+        // revalidated in its original shape and keeps its version and axes.
+        if (version === 1)
+          record.analysis = redactAnalysis(
+            parseStoredReviewAnalysisV1(stored, record.headSha, record.baseSha),
+            secrets,
+          );
+        else if (version === 2)
+          record.analysis = redactAnalysis(
+            parseNativeReviewAnalysis(JSON.stringify(stored), record.headSha, record.baseSha),
+            secrets,
+          );
+        else throw new TypeError();
       } catch {
         throw new Error("Recovered review analysis checkpoint is invalid");
       }

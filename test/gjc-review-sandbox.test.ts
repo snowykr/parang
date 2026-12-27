@@ -359,6 +359,55 @@ test("canonical checkout aliases and linked-worktree common Git objects remain u
   expect(result).toMatchObject({ exitCode: 0, stdout: "linked\n", stderr: "" });
 });
 
+test("normal checkout .git stays read-only inside the sandbox while the workspace remains writable", async () => {
+  const headBefore = await readFile(join(cwd, ".git", "HEAD"), "utf8");
+  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker });
+  try {
+    const result = await run(
+      sandbox,
+      `
+      const fs = require('node:fs');
+      const { join } = require('node:path');
+      const checkout = ${JSON.stringify(sandbox.checkout)};
+      const gitDir = join(checkout, '.git');
+      if (!fs.lstatSync(gitDir).isDirectory()) throw new Error('fixture is not a normal checkout');
+      if (fs.readFileSync(join(gitDir, 'HEAD'), 'utf8').trim().length === 0)
+        throw new Error('readable .git metadata missing');
+      const shown = Bun.spawnSync(['git', '-C', checkout, 'rev-parse', '--git-dir']);
+      if (shown.exitCode !== 0 || shown.stdout.toString().trim() !== '.git')
+        throw new Error('git cannot inspect its own metadata: ' + shown.stderr.toString());
+      for (const mutate of [
+        () => fs.writeFileSync(join(gitDir, 'write-probe'), 'written'),
+        () => fs.mkdirSync(join(gitDir, 'dir-probe')),
+        () => fs.appendFileSync(join(gitDir, 'HEAD'), '\\n'),
+        () => fs.renameSync(join(gitDir, 'refs'), join(gitDir, 'refs-probe')),
+      ]) {
+        let denied = false;
+        try { mutate(); } catch { denied = true; }
+        if (!denied) throw new Error('normal checkout .git is writable');
+      }
+      const configured = Bun.spawnSync(['git', '-C', checkout, 'config', '--local', 'user.name', 'SandboxedReviewer']);
+      if (configured.exitCode === 0) throw new Error('git config wrote into .git');
+      fs.writeFileSync(join(checkout, 'checkout-write-probe'), 'workspace-write');
+      if (fs.readFileSync(join(checkout, 'checkout-write-probe'), 'utf8') !== 'workspace-write')
+        throw new Error('workspace not writable');
+      console.log('normal-checkout-git-read-only');
+      `,
+    );
+    expect(result).toMatchObject({ exitCode: 0, stdout: "normal-checkout-git-read-only\n", stderr: "" });
+    expect(await readFile(join(cwd, ".git", "HEAD"), "utf8")).toBe(headBefore);
+    const entries = await readdir(join(cwd, ".git"));
+    expect(entries).not.toContain("write-probe");
+    expect(entries).not.toContain("dir-probe");
+    expect(entries).not.toContain("refs-probe");
+    expect(entries).toContain("refs");
+    expect(await readFile(join(cwd, ".git", "config"), "utf8")).not.toContain("SandboxedReviewer");
+    expect(await readFile(join(cwd, "checkout-write-probe"), "utf8")).toBe("workspace-write");
+  } finally {
+    await sandbox.provider.cleanup();
+  }
+}, 30_000);
+
 test("concurrent reviews isolate actual SDK resident and compacted blobs across provider views", async () => {
   const alias = join(root, "provider-alias");
   await symlink(agentDir, alias);

@@ -83,18 +83,18 @@ const ONE_OFF = "other/tool";
 const ONE_OFF_ID = githubRepositoryId(ONE_OFF);
 const url = (slug: string, number: number) => `https://github.com/${slug}/pull/${number}`;
 
-function analysisOutput(headSha: string): string {
+function analysisOutput(headSha: string, baseSha = BASE): string {
   return JSON.stringify({
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha,
-    baseSha: BASE,
+    baseSha,
     verdict: "APPROVED",
     summary: "No blocking findings.",
     findings: [],
     verification: ["Inspected immutable source."],
     limitations: [],
     axes: Object.fromEntries(
-      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
+      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
     ),
   });
 }
@@ -275,12 +275,18 @@ async function makeWorld(options: { readonly onDisk?: true } = {}) {
     },
     seams: {
       gateway,
-      createWorktree: async () => ({ path: "/reviews/manual-any-repository", cleanup: async () => {} }),
+      createWorktree: async () => ({
+        path: "/reviews/manual-any-repository",
+        mergeBaseSha: BASE,
+        cleanup: async () => {},
+      }),
       runReviewSession: async (input) => {
+        expect(input.repositoryId).toBeTruthy();
+        expect(input.mergeBaseSha).toBe(BASE);
         const hook = session.hook;
         session.hook = undefined;
         if (hook !== undefined) await hook(input);
-        return { stdout: analysisOutput(input.headSha), stderr: "" };
+        return { stdout: analysisOutput(input.headSha, input.baseSha), stderr: "" };
       },
     },
   });

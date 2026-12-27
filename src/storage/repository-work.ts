@@ -909,6 +909,8 @@ type ClaimJobRow = JobRow & {
   authorization_fingerprint: string | null;
   authorization_rowid: number | null;
 };
+type ClaimCandidateRow = ClaimJobRow & { candidate_rowid: number };
+type FairClaimJobRow = ClaimCandidateRow & { preparation_count: number; last_rowid: number };
 const mapJob = (row: JobRow): ReviewJob => ({
   id: row.id,
   repositoryId: row.repository_id,
@@ -1679,6 +1681,38 @@ const CLAIM_LATEST_CI_JOIN_SQL = `JOIN repositories ON repositories.id = review_
           AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
           AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
       )`;
+const CLAIM_JOB_COLUMNS_SQL = `review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number,
+        review_jobs.head_sha, review_jobs.base_sha, review_jobs.review_config_id,
+        review_jobs.state, review_jobs.priority, review_jobs.requested_at,
+        review_jobs.evidence_epoch, review_jobs.request_epoch,
+        review_jobs.ci_fingerprint, review_jobs.policy_digest,
+        review_jobs.observed_description_digest, review_jobs.projection_digest,
+        review_jobs.completion_code, review_jobs.retry_not_before, review_jobs.request_authority,
+        review_jobs.ci_snapshot_id,
+        repositories.managed AS managed,
+        repositories.require_passed_ci AS require_passed_ci,
+        CASE WHEN repositories.require_passed_ci = 1 THEN latest_ci.id ELSE review_jobs.ci_snapshot_id END AS authorization_id,
+        CASE WHEN repositories.require_passed_ci = 1 THEN latest_ci.authorization_fingerprint ELSE review_jobs.ci_fingerprint END AS authorization_fingerprint,
+        latest_ci.rowid AS authorization_rowid`;
+// Paused repositories only remain candidates for exact sealed recovery paths.
+const CLAIM_SSH_CANDIDATE_SCOPE_SQL = `(repositories.managed = 1 OR EXISTS (
+          SELECT 1 FROM action_reservations candidate
+          JOIN review_publication_intents AS candidate_intents ON candidate_intents.id = candidate.publication_intent_id
+          WHERE candidate.owner_job_id=review_jobs.id AND candidate.owner_job_epoch IS review_jobs.evidence_epoch
+            AND candidate.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
+            AND candidate.publication_protocol IS NULL AND candidate.publication_target IS NULL
+            AND candidate.post_fenced_at IS NULL AND candidate.confirmed_at IS NULL AND candidate.absent_at IS NULL
+            AND candidate_intents.identity_version = 2 AND candidate_intents.channel = 'review'
+            AND candidate_intents.source_tree_id IS NULL
+            AND candidate_intents.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')
+        ) OR EXISTS (
+          SELECT 1 FROM review_runs lineage_run
+          JOIN environment_requeue_items lineage ON lineage.job_id=lineage_run.job_id
+            AND lineage.claim_token=lineage_run.id AND lineage.attempt=lineage_run.attempt
+          WHERE lineage_run.job_id=review_jobs.id AND lineage_run.evidence_epoch=review_jobs.evidence_epoch
+            AND lineage_run.outcome_code='sealed_result_recovery'
+            AND lineage.state='excluded' AND lineage.reason='completed_or_publication_owned'
+        ))`;
 // Holds that keep a queued head out of every claim while they last.
 const CLAIM_QUEUE_HOLDS_SQL = `NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 hold
           WHERE hold.repository_id=review_jobs.repository_id AND hold.pull_request_number=review_jobs.pull_request_number
@@ -1936,7 +1970,7 @@ const CLAIM_AUTHORITY_SQL = `(review_jobs.request_authority = 'manual' OR NOT ${
           )
         ))`;
 
-/** A queued job named by a wait reason; its repository selects the preparation bound. */
+/** A queued job named by a wait reason. */
 export interface QueuedWaitSubject {
   readonly id: string;
   readonly repositoryId: string;
@@ -2006,8 +2040,7 @@ export function queuedSourcePreparationWaits(
   const preparations = environments.remotePreparations();
   const blocked = subjects.filter(
     (subject) =>
-      claimCandidates.has(subject.id) &&
-      eligible.every((environment) => !preparations.hasRoom(environment.id, subject.repositoryId)),
+      claimCandidates.has(subject.id) && eligible.every((environment) => !preparations.hasRoom(environment.id)),
   );
   return new Set(blocked.map((subject) => subject.id));
 }
@@ -12262,31 +12295,41 @@ export class RepositoryWork extends RepositoryLifecycle {
       const eligible = this.computeEnvironments
         .listEligible(timestamp)
         .filter((environment) => preparations.hasRoom(environment.id));
-      const blockedRepositories = preparations.repositoryIds.filter(
-        (repositoryId) => !eligible.some((environment) => preparations.hasRoom(environment.id, repositoryId)),
-      );
+      // Pick the execution environment from its existing priority, occupancy
+      // and durable round-robin order. Repository room no longer varies by
+      // environment, so this choice is independent of the selected job.
+      const chooseEnvironment = (): (typeof eligible)[number] | null => {
+        const preferred = eligible[0];
+        if (preferred === undefined) return null;
+        const occupied = (row: typeof preferred) => row.running + row.reserved + row.unresolved;
+        const ties = eligible.filter(
+          (row) =>
+            row.priority === preferred.priority &&
+            occupied(row) * preferred.laneLimit === occupied(preferred) * row.laneLimit,
+        );
+        // Durable round-robin among exact priority/occupancy ties. The last
+        // reservation's rowid survives restarts and is read under this writer.
+        const last = this.database.sqlite
+          .query<{ environment_id: string }, [string]>(`SELECT environment_id
+          FROM compute_environment_reservations WHERE environment_id IN (SELECT value FROM json_each(?))
+          ORDER BY rowid DESC LIMIT 1`)
+          .get(JSON.stringify(ties.map((row) => row.id)));
+        if (!last) return preferred;
+        return ties[(ties.findIndex((row) => row.id === last.environment_id) + 1) % ties.length]!;
+      };
+      const selectedEnvironment = chooseEnvironment();
+      const fairEnvironment =
+        selectedEnvironment !== null && selectedEnvironment.id !== "local" ? selectedEnvironment : null;
       // Resolve latest CI once per queued job. Correlating MAX(rowid) to each
       // historical snapshot instead makes candidate claims quadratic in that
       // PR's history while the immediate transaction excludes other writers.
       // Without compute, consider only sealed publication owners. CROSS JOIN
       // keeps that plan rooted in the indexed seals, not a priority-ordered
       // scan of every ordinary queued job on each empty poll.
-      const candidateQuery = this.database.sqlite.query<
+      const linearQuery = this.database.sqlite.query<
         ClaimJobRow,
-        [string, string, number, number]
-      >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number,
-        review_jobs.head_sha, review_jobs.base_sha, review_jobs.review_config_id,
-        review_jobs.state, review_jobs.priority, review_jobs.requested_at,
-        review_jobs.evidence_epoch, review_jobs.request_epoch,
-        review_jobs.ci_fingerprint, review_jobs.policy_digest,
-        review_jobs.observed_description_digest, review_jobs.projection_digest,
-        review_jobs.completion_code, review_jobs.retry_not_before, review_jobs.request_authority,
-        review_jobs.ci_snapshot_id,
-        repositories.managed AS managed,
-        repositories.require_passed_ci AS require_passed_ci,
-        CASE WHEN repositories.require_passed_ci = 1 THEN latest_ci.id ELSE review_jobs.ci_snapshot_id END AS authorization_id,
-        CASE WHEN repositories.require_passed_ci = 1 THEN latest_ci.authorization_fingerprint ELSE review_jobs.ci_fingerprint END AS authorization_fingerprint,
-        latest_ci.rowid AS authorization_rowid
+        [string, number, number]
+      >(`SELECT ${CLAIM_JOB_COLUMNS_SQL}
       FROM ${
         eligible.length > 0
           ? "review_jobs"
@@ -12306,34 +12349,79 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND intents.identity_version = 2 AND intents.channel = 'review' AND intents.source_tree_id IS NULL
           AND intents.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')`
         }
-        -- A repository at its preparation bound on every host waits here.
-        -- Potential sealed owners still get their exact seal check.
-        AND (review_jobs.repository_id NOT IN (SELECT value FROM json_each(?)) OR EXISTS (
-          SELECT 1 FROM action_reservations candidate
-          WHERE candidate.owner_job_id=review_jobs.id AND candidate.owner_job_epoch IS review_jobs.evidence_epoch
-            AND candidate.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
-            AND candidate.publication_protocol IS NULL AND candidate.post_fenced_at IS NULL
-        ))
         AND ${CLAIM_AUTHORITY_SQL}
       ORDER BY review_jobs.priority DESC, review_jobs.requested_at,
         review_jobs.rowid, review_jobs.id LIMIT ? OFFSET ?`);
+      // On an SSH host, read each repository's leading SQL-eligible candidate
+      // with its preparation occupancy and least-recent assignment. Fairness
+      // metadata is aggregated once for the claim; when JS rejects a leader,
+      // only that repository advances in SQL. Fewer unstarted preparations go
+      // first, then the least recently assigned repository (durable reservation
+      // rowid, including started/released history), then existing priority/FIFO.
+      const fairQuery = this.database.sqlite.query<FairClaimJobRow, [string, string, string]>(`WITH ranked AS (
+        SELECT ${CLAIM_JOB_COLUMNS_SQL}, review_jobs.rowid AS candidate_rowid,
+          ROW_NUMBER() OVER repo_order AS repo_rank
+        FROM review_jobs
+        ${CLAIM_LATEST_CI_JOIN_SQL}
+        WHERE review_jobs.state = 'QUEUED'
+          AND ${CLAIM_QUEUE_HOLDS_SQL}
+          AND ${CLAIM_AUTHORITY_SQL}
+          AND ${CLAIM_SSH_CANDIDATE_SCOPE_SQL}
+        WINDOW repo_order AS (PARTITION BY review_jobs.repository_id
+          ORDER BY review_jobs.priority DESC, review_jobs.requested_at, review_jobs.rowid, review_jobs.id)
+      ), preparations AS (
+        SELECT job.repository_id, count(*) AS preparation_count
+        FROM compute_environment_reservations r JOIN review_jobs job ON job.id=r.job_id
+        WHERE r.environment_id=? AND r.state<>'RELEASED' AND r.started_at IS NULL
+          AND (r.state<>'RESERVED' OR (job.state='RUNNING' AND job.claim_token=r.claim_token))
+        GROUP BY job.repository_id
+      ), assignments AS (
+        SELECT job.repository_id, MAX(r.rowid) AS last_rowid
+        FROM compute_environment_reservations r JOIN review_jobs job ON job.id=r.job_id
+        WHERE r.environment_id=? GROUP BY job.repository_id
+      )
+      SELECT ranked.*, COALESCE(preparations.preparation_count,0) AS preparation_count,
+        COALESCE(assignments.last_rowid,0) AS last_rowid
+      FROM ranked
+      LEFT JOIN preparations ON preparations.repository_id = ranked.repository_id
+      LEFT JOIN assignments ON assignments.repository_id = ranked.repository_id
+      WHERE ranked.repo_rank = 1
+      ORDER BY COALESCE(preparations.preparation_count,0) ASC, COALESCE(assignments.last_rowid,0) ASC,
+        ranked.priority DESC, ranked.requested_at, ranked.candidate_rowid, ranked.id`);
+      const nextRepoLeaderQuery = this.database.sqlite.query<ClaimCandidateRow, [string, string, string]>(
+        `SELECT ${CLAIM_JOB_COLUMNS_SQL}, review_jobs.rowid AS candidate_rowid
+      FROM review_jobs
+      ${CLAIM_LATEST_CI_JOIN_SQL}
+      WHERE review_jobs.state = 'QUEUED'
+        AND review_jobs.repository_id = ?
+        AND ${CLAIM_QUEUE_HOLDS_SQL}
+        AND ${CLAIM_AUTHORITY_SQL}
+        AND review_jobs.id NOT IN (SELECT value FROM json_each(?))
+        AND ${CLAIM_SSH_CANDIDATE_SCOPE_SQL}
+      ORDER BY review_jobs.priority DESC, review_jobs.requested_at, review_jobs.rowid, review_jobs.id
+      LIMIT 1`,
+      );
       // Materialize a bounded page before checking seals. An open SQLite
       // cursor here can retain a stale snapshot across later claim writers.
-      const excluded = JSON.stringify(blockedRepositories);
-      const pageSize = eligible.length > 0 && blockedRepositories.length === 0 ? 1 : 16;
+      const pageSize = eligible.length > 0 ? 1 : 16;
       function* candidates() {
         for (let offset = 0; ; offset += pageSize) {
-          const page = candidateQuery.all(excluded, timestamp, pageSize, offset);
+          const page = linearQuery.all(timestamp, pageSize, offset);
           yield* page;
           if (page.length < pageSize) return;
         }
       }
-      let selected:
-        | { job: ClaimJobRow; epoch: ReviewEvidenceEpoch; publicationOnly: boolean; environments: typeof eligible }
-        | undefined;
-      let candidateIterator = candidates();
-      for (let next = candidateIterator.next(); !next.done; next = candidateIterator.next()) {
-        const job = next.value;
+      type CandidateOutcome =
+        | {
+            readonly kind: "selected";
+            readonly job: ClaimJobRow;
+            readonly epoch: ReviewEvidenceEpoch;
+            readonly publicationOnly: boolean;
+          }
+        | { readonly kind: "skip" }
+        | { readonly kind: "restart" }
+        | { readonly kind: "stop" };
+      const evaluateCandidate = (job: ClaimJobRow): CandidateOutcome => {
         const requirePassedCi = job.require_passed_ci === 1;
         const sealedFingerprint = requirePassedCi
           ? job.authorization_fingerprint
@@ -12372,19 +12460,18 @@ export class RepositoryWork extends RepositoryLifecycle {
           this.hasRecoverableSealedReview(job.id);
         const sealedRecovery = this.hasSealedRecoveryLineage(job);
         // A recovered seal is never authority for a fresh controller run.
-        // Retire stale evidence without touching its publication fence. Restart
-        // pagination after removing the row so no candidate is skipped.
+        // Retire stale evidence without touching its publication fence. Linear
+        // pagination restarts; SSH advances only this repository in the call.
         if (sealedRecovery && (job.evidence_epoch !== epoch.digest || job.ci_fingerprint !== sealedFingerprint)) {
           this.database.sqlite
             .query(`UPDATE review_jobs SET state='CANCELLED',finished_at=?,
               error='superseded_evidence_epoch',completion_code='superseded_evidence_epoch',retry_not_before=NULL
               WHERE id=? AND state='QUEUED'`)
             .run(timestamp, job.id);
-          candidateIterator = candidates();
-          continue;
+          return { kind: "restart" };
         }
-        if (sealedRecovery && !publicationOnly) continue;
-        if (job.managed === 0 && !publicationOnly) continue;
+        if (sealedRecovery && !publicationOnly) return { kind: "skip" };
+        if (job.managed === 0 && !publicationOnly) return { kind: "skip" };
         // A no-start retry belongs to the exact authority that earned its
         // infra budget. A newer CI snapshot is not permission to rewrite that
         // authority at claim time; ordinary rediscovery may admit it separately.
@@ -12408,17 +12495,75 @@ export class RepositoryWork extends RepositoryLifecycle {
             error='superseded_evidence_epoch',completion_code='superseded_evidence_epoch',retry_not_before=NULL
             WHERE id=? AND state='QUEUED'`)
             .run(timestamp, job.id);
-          // Restart the scan on the next poll: deleting from a paginated result
-          // while iterating would otherwise skip the next candidate.
-          return null;
+          // Linear pagination restarts on the next poll after removing a row;
+          // SSH advances only this repository in the same call.
+          return { kind: "stop" };
         }
-        const environments = eligible.filter((environment) => preparations.hasRoom(environment.id, job.repository_id));
-        if (environments.length === 0 && !publicationOnly) continue;
-        selected = { job, epoch, publicationOnly, environments };
-        break;
+        if (selectedEnvironment === null && !publicationOnly) return { kind: "skip" };
+        return { kind: "selected", job, epoch, publicationOnly };
+      };
+      let selected: { job: ClaimJobRow; epoch: ReviewEvidenceEpoch; publicationOnly: boolean } | undefined;
+      if (fairEnvironment === null) {
+        let candidateIterator = candidates();
+        for (let next = candidateIterator.next(); !next.done; next = candidateIterator.next()) {
+          const outcome = evaluateCandidate(next.value);
+          if (outcome.kind === "stop") return null;
+          if (outcome.kind === "restart") {
+            candidateIterator = candidates();
+            continue;
+          }
+          if (outcome.kind === "skip") continue;
+          selected = outcome;
+          break;
+        }
+      } else {
+        const fairStates = fairQuery.all(timestamp, fairEnvironment.id, fairEnvironment.id).map((row) => ({
+          repositoryId: row.repository_id,
+          preparationCount: row.preparation_count,
+          lastRowId: row.last_rowid,
+          skippedJobIds: [] as string[],
+          leader: row as ClaimCandidateRow | null,
+        }));
+        const compareRepositories = (left: (typeof fairStates)[number], right: (typeof fairStates)[number]): number => {
+          const leftLeader = left.leader!;
+          const rightLeader = right.leader!;
+          return (
+            left.preparationCount - right.preparationCount ||
+            left.lastRowId - right.lastRowId ||
+            rightLeader.priority - leftLeader.priority ||
+            (leftLeader.requested_at < rightLeader.requested_at
+              ? -1
+              : leftLeader.requested_at > rightLeader.requested_at
+                ? 1
+                : 0) ||
+            leftLeader.candidate_rowid - rightLeader.candidate_rowid ||
+            (leftLeader.id < rightLeader.id ? -1 : leftLeader.id > rightLeader.id ? 1 : 0)
+          );
+        };
+        for (;;) {
+          let bestIndex = -1;
+          for (let index = 0; index < fairStates.length; index += 1) {
+            const state = fairStates[index]!;
+            if (state.leader === null) continue;
+            if (bestIndex === -1 || compareRepositories(state, fairStates[bestIndex]!) < 0) bestIndex = index;
+          }
+          if (bestIndex === -1) break;
+          const state = fairStates[bestIndex]!;
+          const job = state.leader!;
+          const outcome = evaluateCandidate(job);
+          if (outcome.kind === "selected") {
+            selected = outcome;
+            break;
+          }
+          // A stale cancellation or skip advances only this repository; cached
+          // fairness occupancy and assignment history stay fixed for the call.
+          state.skippedJobIds.push(job.id);
+          state.leader =
+            nextRepoLeaderQuery.get(state.repositoryId, timestamp, JSON.stringify(state.skippedJobIds)) ?? null;
+        }
       }
       if (!selected) return null;
-      const { job, epoch, publicationOnly, environments } = selected;
+      const { job, epoch, publicationOnly } = selected;
       const sealedFingerprint =
         job.require_passed_ci === 1
           ? job.authorization_fingerprint
@@ -12433,26 +12578,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         completion_code: null,
         retry_not_before: null,
       };
-      // Keep the original job ordering among runnable jobs. Sealed recovery
-      // never reserves a lane, even when compute capacity is available.
-      let environment = publicationOnly ? null : (environments[0] ?? null);
-      if (environment) {
-        const preferred = environment;
-        const occupied = (row: typeof preferred) => row.running + row.reserved + row.unresolved;
-        const ties = environments.filter(
-          (row) =>
-            row.priority === preferred.priority &&
-            occupied(row) * preferred.laneLimit === occupied(preferred) * row.laneLimit,
-        );
-        // Durable round-robin among exact priority/occupancy ties. The last
-        // reservation's rowid survives restarts and is read under this writer.
-        const last = this.database.sqlite
-          .query<{ environment_id: string }, [string]>(`SELECT environment_id
-          FROM compute_environment_reservations WHERE environment_id IN (SELECT value FROM json_each(?))
-          ORDER BY rowid DESC LIMIT 1`)
-          .get(JSON.stringify(ties.map((row) => row.id)));
-        if (last) environment = ties[(ties.findIndex((row) => row.id === last.environment_id) + 1) % ties.length]!;
-      }
+      // Sealed recovery never reserves a lane, even when compute capacity is available.
+      const environment = publicationOnly ? null : selectedEnvironment;
       if (!publicationOnly && !environment) return null;
       this.database.sqlite
         .query(

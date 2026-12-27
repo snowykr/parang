@@ -1,5 +1,6 @@
 import { sha256Hex } from "../contracts/canonical.js";
-import { placeholderYield, REVIEW_CRITIC_AXES, type ReviewCriticAxis } from "./gjc-review-evidence.js";
+import { parseCriticAxis, REVIEW_AXES, type ReviewAxis } from "../review/axes.js";
+import { placeholderYield } from "./gjc-review-evidence.js";
 
 const MAX_NUMBER = Number.MAX_SAFE_INTEGER;
 
@@ -31,7 +32,7 @@ export const REVIEW_PROGRESS_CHILD_LIMIT = 16;
 export interface ReviewProgressChild {
   idDigest: string;
   role: ReviewProgressChildRole;
-  axis: ReviewCriticAxis | null;
+  axis: ReviewAxis | null;
   /** The pinned SDK does not expose a job generation on these channels; never guessed from index. */
   generation: number | null;
   phase: ReviewProgressPhase;
@@ -95,10 +96,8 @@ function progressRole(value: unknown): ReviewProgressChildRole {
     : "other";
 }
 
-function axisFor(role: ReviewProgressChildRole, id: string): ReviewCriticAxis | null {
-  if (role !== "critic") return null;
-  const match = /(?:^|\.)[0-9]+-(A[1-5])$/.exec(id);
-  return match ? (match[1] as ReviewCriticAxis) : null;
+function axisFor(role: ReviewProgressChildRole, id: string): ReviewAxis | null {
+  return role === "critic" ? (parseCriticAxis(id) ?? null) : null;
 }
 
 function retryKindFor(value: unknown): ReviewProgressRetryKind | null {
@@ -159,7 +158,7 @@ interface ChildEntry {
  */
 export class ReviewProgressTracker {
   readonly data: ReviewProgress = emptyReviewProgress();
-  private readonly acceptedAxes = new Set<ReviewCriticAxis>();
+  private readonly acceptedAxes = new Set<ReviewAxis>();
   private readonly children = new Map<string, ChildEntry>();
   private synthesisRecorded = false;
   private evidenceAuthority = false;
@@ -196,8 +195,8 @@ export class ReviewProgressTracker {
     this.setPhase("terminal", at);
   }
 
-  private acceptAxis(axis: ReviewCriticAxis, at: number): boolean {
-    if (!REVIEW_CRITIC_AXES.includes(axis) || this.acceptedAxes.has(axis)) return false;
+  private acceptAxis(axis: ReviewAxis, at: number): boolean {
+    if (!REVIEW_AXES.includes(axis) || this.acceptedAxes.has(axis)) return false;
     this.acceptedAxes.add(axis);
     this.data.requiredAxesCompleted = this.acceptedAxes.size;
     this.data.milestoneSeq = increment(this.data.milestoneSeq);
@@ -205,14 +204,14 @@ export class ReviewProgressTracker {
     return true;
   }
 
-  observeAcceptedAxes(axes: readonly ReviewCriticAxis[], at: number): boolean {
+  observeAcceptedAxes(axes: readonly ReviewAxis[], at: number): boolean {
     let changed = false;
     for (const axis of axes) changed = this.acceptAxis(axis, at) || changed;
     return changed;
   }
 
   private enterSynthesis(at: number): void {
-    if (this.data.requiredAxesCompleted < REVIEW_CRITIC_AXES.length) return;
+    if (this.data.requiredAxesCompleted < REVIEW_AXES.length) return;
     if (this.synthesisRecorded) {
       this.setPhase("validating_or_finalizing", at);
       return;
@@ -238,7 +237,7 @@ export class ReviewProgressTracker {
       }
       case "tool_execution_end": {
         if (this.data.phase !== "awaiting_children" && this.data.phase !== "tool_running") break;
-        if (this.data.requiredAxesCompleted === REVIEW_CRITIC_AXES.length) this.enterSynthesis(at);
+        if (this.data.requiredAxesCompleted === REVIEW_AXES.length) this.enterSynthesis(at);
         else this.setPhase("model_wait_or_stream", at);
         break;
       }
@@ -246,14 +245,14 @@ export class ReviewProgressTracker {
       case "message_update": {
         const message = record(event.message);
         if (message?.role !== "assistant" || this.data.phase === "awaiting_children") break;
-        if (this.data.requiredAxesCompleted === REVIEW_CRITIC_AXES.length) this.enterSynthesis(at);
+        if (this.data.requiredAxesCompleted === REVIEW_AXES.length) this.enterSynthesis(at);
         else this.setPhase("model_wait_or_stream", at);
         break;
       }
       case "message_end": {
         const message = record(event.message);
         if (message?.role !== "assistant" || this.data.phase === "awaiting_children") break;
-        if (this.data.requiredAxesCompleted === REVIEW_CRITIC_AXES.length) this.enterSynthesis(at);
+        if (this.data.requiredAxesCompleted === REVIEW_AXES.length) this.enterSynthesis(at);
         break;
       }
       case "auto_retry_start":
@@ -453,7 +452,7 @@ export function parseReviewProgress(value: unknown, elapsedMs: number): ReviewPr
     if (root.lastMilestoneAtMs === null) invalid();
     number(root.lastMilestoneAtMs, elapsedMs);
   }
-  number(root.requiredAxesCompleted, REVIEW_CRITIC_AXES.length);
+  number(root.requiredAxesCompleted, REVIEW_AXES.length);
   if (
     (root.requiredAxesCompleted as number) > (root.milestoneSeq as number) ||
     (root.milestoneSeq as number) - (root.requiredAxesCompleted as number) > 1
@@ -481,7 +480,7 @@ export function parseReviewProgress(value: unknown, elapsedMs: number): ReviewPr
     seen.add(child.idDigest);
     enumeration(child.role, REVIEW_PROGRESS_CHILD_ROLES);
     if (child.axis !== null) {
-      enumeration(child.axis, REVIEW_CRITIC_AXES);
+      enumeration(child.axis, REVIEW_AXES);
       if (child.role !== "critic") invalid();
     }
     if (child.generation !== null) number(child.generation);

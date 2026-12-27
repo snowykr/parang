@@ -103,7 +103,7 @@ parang env update local <revision> --lanes 0 --json
 
 이 분류는 읽기 전용 증거이며 게시·재시도·claim·복구·변경 권한이 아닙니다. 기존 게시·admission·조정 보호가 계속 권위입니다. 보존된 쌍은 폐기·해제·삭제·마이그레이션되지 않으며 durable 상태 변경이나 backfill도 없습니다. CLI로만 조회하고 SQL 정리·삭제·재생·직접 상태 수정을 하지 마세요. A→B→A(이전 head로 복귀)는 현재 요청과 head 증거가 다시 이전 head를 가리키므로 오래된 보존 쌍을 `UNKNOWN`으로 분류할 수 있으며, 과거 대체 사실은 현재 행만으로 영구적으로 복구할 수 없습니다. 신원·출처·소유권 증거가 없거나 충돌하면 쌍을 미분류(라벨 없음)로 두거나 기존 post-boundary 동작으로 fallback하며 `SUPERSEDED_PRE_POST`로 추정하지 않습니다.
 
-`review list`, `review show`, `review status`(`currentJob`, `latestJob`, `history.jobs`)의 `QUEUED` job에는 모든 적격 원격 워커가 그 저장소의 소스 준비 한도에 도달했을 때만 `Waiting for repository source preparation.`이라는 `waitReason`이 들어갑니다. 필수 CI 실패와 CI 승인 대기를 포함한 그 밖의 대기에는 이 필드가 없습니다. 표시 전용이며 접수나 작업 권한을 주지 않습니다. [소스 준비 대기](dashboard.ko.md#소스-준비-대기)를 참고하세요.
+`review list`, `review show`, `review status`(`currentJob`, `latestJob`, `history.jobs`)의 `QUEUED` job에는 모든 적격 원격 워커의 공유 소스 준비 풀이 가득 찼을 때만(미시작 준비 네 개) `Waiting for repository source preparation.`이라는 `waitReason`이 들어갑니다. 필수 CI 실패와 CI 승인 대기를 포함한 그 밖의 대기에는 이 필드가 없습니다. 표시 전용이며 접수나 작업 권한을 주지 않습니다. [소스 준비 대기](dashboard.ko.md#소스-준비-대기)를 참고하세요.
 
 CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. `review request`는 `{outcome, jobId, message, jobs}`를 반환합니다. `accepted`는 새 리뷰를 대기열에 넣었다는 뜻이고(이미 리뷰했거나 실패·취소·중단된 head도 마찬가지), `live`는 PR의 현재 head·base에서 이미 대기·실행 중인 리뷰 `jobId`가 요청에 답하므로 아무것도 넣지 않았다는 뜻입니다(대기 중인 자동 리뷰는 같은 job 그대로 넘겨받습니다). PR이 닫혔거나 병합된 경우(`closed`), 현재 head의 리뷰 POST 결과가 아직 확정되지 않은 경우(`publication_unresolved`), 읽는 동안 PR이 바뀐 경우(`stale`)에는 아무것도 넣지 않고 이유를 담은 메시지와 함께 `CONFLICT`(종료 코드 4)로 끝납니다. base나 설명이 바뀌어도 자동으로 다시 대기열에 넣지 않으니 리뷰를 다시 요청하세요. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
 
@@ -111,7 +111,7 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 
 중지한 로컬 또는 원격 실행이 실제로 종료됐지만 결과를 확인할 수 없으면(`result_unknown`), 해당 head의 일반 Retry와 자동 접수가 차단됩니다. GitHub에서 리뷰 게시 여부를 확인하고 작업 이력에서 작업 ID와 시도 번호를 확인하세요. 게시된 리뷰가 없고 같은 계산을 반복해도 될 때만 `parang review retry <job-id> --ack-unknown-result <attempt>`를 사용하세요. 새 접수에 성공할 때만 확인 기록이 남습니다. 이 옵션은 중지 확인 중인 실행이나 게시 여부가 불분명한 POST를 해제하지 않으며 `--unresolved-post`와 함께 쓸 수 없습니다.
 
-`review priority <job-id|url> <level>`은 대기 중인 리뷰의 우선순위를 바꿉니다. 대시보드 Queued 카드의 우선순위 메뉴와 같으며, 우선순위가 높은 리뷰를 먼저 가져갑니다. level은 대소문자와 관계없이 `critical`(100), `high`(50), `normal`(0), `low`(-50) 중 하나이거나 -100부터 100까지의 정수입니다(음수는 옵션이 아니라 값으로 읽습니다). PR URL을 주면 그 PR의 대기 중인 리뷰를 가리키며, 저장소가 목록에 있든 임의 저장소 수동 리뷰로 기록되었든 같습니다. 성공하면 `{status: updated, jobId, priority}`를 반환합니다. 작업이 없거나 PR에 대기 중인 리뷰가 없으면 `NOT_FOUND`(종료 코드 3), 리뷰가 이미 실행 중이거나 끝났으면 `CONFLICT`(종료 코드 4)로 끝납니다. `review list`와 `review show`는 각 작업의 `priority`를 보여 줍니다.
+`review priority <job-id|url> <level>`은 대기 중인 리뷰의 우선순위를 바꿉니다. 대시보드 Queued 카드의 우선순위 메뉴와 같습니다. 다만 실행 환경·SSH 저장소를 절대 앞서지 않습니다. 환경 우선순위가 적격 실행기 중에서 선택하고, SSH 호스트에서는 준비 중인 수가 적은 저장소와 최근 배정이 적은 저장소의 준비 우선순위가 리뷰 우선순위와 FIFO보다 먼저 적용됩니다. level은 대소문자와 관계없이 `critical`(100), `high`(50), `normal`(0), `low`(-50) 중 하나이거나 -100부터 100까지의 정수입니다(음수는 옵션이 아니라 값으로 읽습니다). PR URL을 주면 그 PR의 대기 중인 리뷰를 가리키며, 저장소가 목록에 있든 임의 저장소 수동 리뷰로 기록되었든 같습니다. 성공하면 `{status: updated, jobId, priority}`를 반환합니다. 작업이 없거나 PR에 대기 중인 리뷰가 없으면 `NOT_FOUND`(종료 코드 3), 리뷰가 이미 실행 중이거나 끝났으면 `CONFLICT`(종료 코드 4)로 끝납니다. `review list`와 `review show`는 각 작업의 `priority`를 보여 줍니다.
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
 
@@ -183,7 +183,7 @@ completed 카드를 숨겨도 같은 head에 나중에 생기는 **MERGED WITHOU
 
 호스트 로컬 환경 제어에는 배포 DB가 필요하며 GitHub 자격 증명이나 실행 중인 daemon은 필요 없습니다. 원격 호스트를 설치하지 않으며 list/show는 연결도 하지 않습니다.
 
-레인 하나는 critic 하나가 아닌 PR 리뷰 전체 하나를 실행합니다. Local(`id: local`)은 기본 제공 환경입니다. 새 DB는 **3레인**으로 설정되지만 워커가 준비 상태를 검증하기 전에는 online 용량이 없습니다. Local도 자체 enabled·레인 한도·배정 우선순위를 가지며, 제거하거나 SSH 설정을 줄 수 없습니다. 로컬 프로바이더·프리셋·샌드박스 준비 문제는 Local만 막고 정상 SSH 환경은 막지 않습니다.
+레인 하나는 critic 하나가 아닌 PR 리뷰 전체 하나를 실행합니다. 컨트롤러는 claim 시점에 설정된 실행 레인 하나를 예약해 최초 준비 예약부터 전체 실행이 끝날 때까지 점유하며, 검증된 물리적 종료나 미전송이 입증된 해제가 있을 때만 반환합니다. 따라서 예약된 작업도 available 레인에서 차감됩니다. 별도로 SSH 호스트는 아직 실행을 시작하지 않은 준비를 저장소별 고정 상한 없이 공유 풀에서 호스트당 최대 네 개까지 허용합니다. 경쟁이 없으면 한 저장소가 네 개를 모두 쓸 수 있고, 경쟁이 있으면 준비 중인 수가 적은 저장소, 최근 배정이 적은 저장소, 기존 리뷰 우선순위와 FIFO 순서로 스케줄합니다. 워커의 resident 실행 저널은 실행 레인을 하드 상한 32개로 제한하며, 컨트롤러 자체의 증거 가져오기와 그래프 검증은 워커 실행 레인·준비 permit과 별개인 controller evidence 슬롯 두 개를 사용합니다. Local(`id: local`)은 기본 제공 환경입니다. 새 DB는 **3레인**으로 설정되지만 워커가 준비 상태를 검증하기 전에는 online 용량이 없습니다. Local도 자체 enabled·레인 한도·배정 우선순위를 가지며, 제거하거나 SSH 설정을 줄 수 없습니다. 로컬 프로바이더·프리셋·샌드박스 준비 문제는 Local만 막고 정상 SSH 환경은 막지 않습니다.
 
 스키마 106+의 원격 전용 배포에서는 Local을 비활성화하거나 원하는 레인 수를 0으로 설정하세요. 이때 `parang update`는 컨트롤러 설정 검증은 유지하되 로컬 프로바이더 디렉터리·프리셋 검사는 생략하며, `PARANG_GJC_AGENT_DIR`가 사용할 수 없는 디렉터리를 가리켜도 같습니다. Local이 활성 상태이고 원하는 레인 수가 양수이면 해당 디렉터리와 유효한 프리셋이 여전히 필요합니다. 일시적인 hold나 blocked/offline 준비 상태는 이 검사를 면제하지 않습니다. 전환 이전 출발 버전은 정확히 스키마 105의 v0.4.0 또는 v0.4.1이어야 하며, 다른 0.4.x 버전은 허용하지 않습니다. 두 버전 모두 로컬 프로비저닝 요건을 유지합니다. 새 소스 트리의 새 프로세스에서 전환을 시작하고 admission hold를 보존해야 하며, `--now`와 전환 경계를 넘는 rollback은 계속 거부합니다. 원격 프리셋은 이 컨트롤러 사전 검사가 아니라 각 실행 호스트에서 검증합니다.
 

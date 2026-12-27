@@ -397,11 +397,11 @@ describe("#057reg the job deadline bounds lane and resident waits", () => {
   });
 
   test("#057reg an aborted resident permit wait rejects and never consumes a permit", async () => {
-    const permits = new PreparationPermits(1, 1);
-    const releaseFirst = await permits.acquire("repo-a");
+    const permits = new PreparationPermits(1);
+    const releaseFirst = await permits.acquire();
     const controller = new AbortController();
-    const waiting = permits.acquire("repo-a", controller.signal);
-    const other = permits.acquire("repo-b");
+    const waiting = permits.acquire(controller.signal);
+    const other = permits.acquire();
     const reason = new DOMException("job deadline", "TimeoutError");
     controller.abort(reason);
     expect(await settleWithin(waiting, 200)).toEqual({ state: "rejected", error: reason });
@@ -417,8 +417,8 @@ describe("#057reg the job deadline bounds lane and resident waits", () => {
   });
 
   test("#057reg an expired job never takes a resident permit", async () => {
-    const permits = new PreparationPermits(1, 1);
-    const settled = await settleWithin(permits.acquire("repo-a", AbortSignal.abort()), 200);
+    const permits = new PreparationPermits(1);
+    const settled = await settleWithin(permits.acquire(AbortSignal.abort()), 200);
     expect(settled.state).toBe("rejected");
     expect(permits.total).toBe(0);
   });

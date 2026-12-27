@@ -467,8 +467,15 @@ test("a 403 on a review-path read blocks the gate and pauses the worker pump", a
       seams: {
         reviewSessionTimeoutMs: 5_000,
         remoteObservationIntervalMs: 1,
-        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
-        runReviewSession: async ({ signal }) => {
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          mergeBaseSha: workerBaseSha,
+          cleanup: async () => {},
+        }),
+        runReviewSession: async (input) => {
+          expect(input.repositoryId).toBe(repository.id);
+          expect(input.mergeBaseSha).toBe(workerBaseSha);
+          const signal = input.signal;
           sessionStarted = true;
           return await new Promise((_resolve, reject) => {
             const abort = (): void => reject(signal?.reason);

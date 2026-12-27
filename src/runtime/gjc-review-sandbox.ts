@@ -112,6 +112,7 @@ export async function buildGjcReviewSandbox(input: {
     const git = join(cwd, ".git");
     const gitMetadata = await lstat(git);
     if (gitMetadata.isSymbolicLink()) throw new Error("Review sandbox rejects linked .git entries");
+    let checkoutGitMetadata: string;
     if (gitMetadata.isFile()) {
       const text = await readFile(git, "utf8");
       if (text.length > 4096 || !/^gitdir: [^\n]+\n?$/.test(text)) throw new Error("Invalid review gitdir");
@@ -129,7 +130,12 @@ export async function buildGjcReviewSandbox(input: {
       } catch (error) {
         if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
       }
-    } else if (!gitMetadata.isDirectory()) throw new Error("Invalid review .git metadata");
+      checkoutGitMetadata = git;
+    } else if (gitMetadata.isDirectory()) {
+      const canonicalGit = await canonical(git);
+      if (canonicalGit !== git) throw new Error("Invalid review .git metadata");
+      checkoutGitMetadata = git;
+    } else throw new Error("Invalid review .git metadata");
     if ((input.executionPath === undefined) !== (input.terminalSocket === undefined))
       throw new Error("Incomplete review sandbox handoff");
     const exceptions: string[] = [];
@@ -173,6 +179,14 @@ export async function buildGjcReviewSandbox(input: {
           throw new Error("Overlapping review sandbox bindings");
       }
     }
+    if (
+      contains(checkoutGitMetadata, protectedRoot) ||
+      contains(protectedRoot, checkoutGitMetadata) ||
+      selected.some(
+        (root) => root !== cwd && (contains(root, checkoutGitMetadata) || contains(checkoutGitMetadata, root)),
+      )
+    )
+      throw new Error("Unsafe review sandbox binding");
     const args = [
       "--die-with-parent",
       "--unshare-user",
@@ -232,6 +246,9 @@ export async function buildGjcReviewSandbox(input: {
     args.push("--ro-bind", "/proc", "/proc", "--dev", "/dev");
     if (input.executionPath) args.push("--dir", protectedRoot, "--chmod", "0700", protectedRoot);
     for (const root of writable) args.push("--bind", root, root);
+    // Checkout working-tree files stay writable, but Git metadata is remounted
+    // read-only on top of the writable checkout bind.
+    args.push("--ro-bind", checkoutGitMetadata, checkoutGitMetadata);
     // These MUST follow the provider bind; aliases point at the same canonical
     // mount view. Failed log writes are best-effort SDK diagnostics, not retained
     // review evidence, and must fail before an error journal append can happen.

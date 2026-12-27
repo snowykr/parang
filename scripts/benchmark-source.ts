@@ -37,11 +37,7 @@ import {
   releaseRepositoryEvidence,
   repositoryCacheDirectoryName,
 } from "../src/runtime/repository-object-cache.js";
-import {
-  agentWorktreeMarker,
-  DIRECT_HOST_PREPARATIONS,
-  DIRECT_REPOSITORY_PREPARATIONS,
-} from "../src/runtime/review-agent-protocol.js";
+import { agentWorktreeMarker, DIRECT_HOST_PREPARATIONS } from "../src/runtime/review-agent-protocol.js";
 import { reviewObjectGitCommand } from "../src/runtime/review-object-transfer.js";
 import { fetchReviewSource } from "../src/runtime/review-source-fetch.js";
 import type { ReviewSourceIdentity } from "../src/runtime/review-source-identity.js";
@@ -1326,7 +1322,7 @@ async function runJob(
           releaseSlot();
         }
       } else {
-        releasePermit = await acquirePermit(() => ctx.permits.acquire(repo.nodeId, signal), arrival);
+        releasePermit = await acquirePermit(() => ctx.permits.acquire(signal), arrival);
         ctx.collector.phase(ctx.role, "admission_wait", "ok", state.permitWaitMs);
         state.cacheEntryPresentAtStart = await exists(residentCachePath(ctx, repo));
         const identity: ReviewSourceIdentity = {
@@ -1546,7 +1542,7 @@ const UNKNOWNS = [
   "Session setup and sandbox startup are not measured; every attempt stops after checkout verification.",
   "SSH checkout runs the resident's materializeVerifiedReviewCheckout; the custody ledger, supervisor, disk guard and journal admission around it are not exercised.",
   "Unexported module bounds (controller cache pack limit, resident source cache size/count/age limits, resident pack limit and cache wait) are not observable here; observedCommandLimits lists only bounds carried by actual command requests.",
-  "SSH preparation admission mirrors DIRECT_HOST_PREPARATIONS/DIRECT_REPOSITORY_PREPARATIONS with a queue; the journal rejects with a capacity error instead.",
+  "SSH preparation admission mirrors the shared host preparation pool (DIRECT_HOST_PREPARATIONS) with a queue; the journal rejects with a capacity error instead.",
   "admissionWait is the wait at the lane gate only; for SSH it starts after permit wait and preparation. arrivalToAdmission is arrival to lane admission for every role (SSH: permit wait + preparation + lane wait). The job deadline (--job-timeout-ms) bounds lane, permit and evidence-slot waits and the SSH checkout; a job that times out before admission is never admitted, so admission-bounded capacity steps may not advance.",
   "Controller evidence role measures controller custody only; remote execution time is not simulated, so lanes are released right after evidence is released.",
   "Cleanup is direct removal, not quarantine-authorized custody reclaim.",
@@ -1738,7 +1734,7 @@ async function main(): Promise<void> {
               runner,
               limits,
               evidenceSlots: new ControllerEvidenceSlots(),
-              permits: new PreparationPermits(DIRECT_HOST_PREPARATIONS, DIRECT_REPOSITORY_PREPARATIONS),
+              permits: new PreparationPermits(DIRECT_HOST_PREPARATIONS),
               clockTicks,
             };
             log(`${set} ${workload.spec.pattern} ${role} ${capacity.label} repeat ${repeat}`);
@@ -1836,7 +1832,6 @@ async function main(): Promise<void> {
       limits: {
         controllerEvidenceSlots: CONTROLLER_EVIDENCE_SLOTS,
         directHostPreparations: DIRECT_HOST_PREPARATIONS,
-        directRepositoryPreparations: DIRECT_REPOSITORY_PREPARATIONS,
         maxFixtureBytes: options.maxFixtureBytes,
         fixtureBytesUsed: options.maxFixtureBytes - budget.remaining,
         unobservable: [

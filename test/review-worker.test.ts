@@ -145,7 +145,7 @@ test("persists safe evidence rejection in existing job and attempt failure detai
     const job = enqueue(f.control);
     const analysis = parseNativeReviewAnalysis(
       JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
         headSha: job.headSha,
         baseSha: job.baseSha,
         verdict: "APPROVED",
@@ -153,7 +153,7 @@ test("persists safe evidence rejection in existing job and attempt failure detai
         verification: [],
         limitations: [],
         axes: Object.fromEntries(
-          ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Inspected" }]),
+          ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Inspected" }]),
         ),
         findings: [
           {
@@ -169,6 +169,21 @@ test("persists safe evidence rejection in existing job and attempt failure detai
               startLine: 1,
               endLine: 1,
               quote: "github_pat_private",
+            },
+            attribution: {
+              trigger: "The admitted change introduces the reviewed behavior.",
+              before: "The behavior was absent at the merge base.",
+              after: "The behavior exists at the admitted head.",
+              causalPath: "The admitted change modifies the reviewed path.",
+              anchors: [
+                {
+                  revision: "head",
+                  path: "src/app.ts",
+                  startLine: 1,
+                  endLine: 1,
+                  quote: "one",
+                },
+              ],
             },
           },
         ],
@@ -3669,8 +3684,8 @@ test("lane-free sealed recovery does not scan ordinary queued jobs or mutate the
     const candidateSql = queries.mock.calls.map(([sql]) => sql).find((sql) => sql.startsWith("SELECT review_jobs.id"));
     expect(candidateSql).toBeDefined();
     const plan = f.workerDb.sqlite
-      .query<{ detail: string }, [string, string, number, number]>(`EXPLAIN QUERY PLAN ${candidateSql}`)
-      .all("[]", new Date().toISOString(), 16, 0)
+      .query<{ detail: string }, [string, number, number]>(`EXPLAIN QUERY PLAN ${candidateSql}`)
+      .all(new Date().toISOString(), 16, 0)
       .map((row) => row.detail);
     expect(plan).toContain("SEARCH sealed USING INDEX action_reservations_reconciliation (state=?)");
     expect(plan).toContain("SEARCH review_jobs USING INDEX sqlite_autoindex_review_jobs_1 (id=?)");

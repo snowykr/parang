@@ -1,6 +1,7 @@
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import { sha256Hex } from "../contracts/canonical.js";
+import { REVIEW_AXES, type ReviewAxis } from "../review/axes.js";
 import {
   emptyReviewControlRecovery,
   REVIEW_CONTROL_ACTIONS,
@@ -9,12 +10,10 @@ import {
   REVIEW_CONTROL_PROOFS,
   REVIEW_CONTROL_RECOVERY_LIMIT,
   REVIEW_CONTROL_WATCHDOG_REASONS,
-  REVIEW_CRITIC_AXES,
   REVIEW_CRITIC_FAILURE_CAUSES,
   REVIEW_CRITIC_REJECTIONS,
   REVIEW_PROVIDER_FAILURE_CLASSES,
   REVIEW_TASK_REFUSALS,
-  type ReviewCriticAxis,
   type ReviewCriticEvidenceSummary,
 } from "./gjc-review-evidence.js";
 import {
@@ -144,7 +143,7 @@ export interface ReviewExecutionDiagnostics {
   /**
    * Critics the review process's watchdog cancelled, by reason (`stall`,
    * `runtime`). The gate counts the same critic by its own cause, normally
-   * `interrupted`, when it was one of the five axes. Absent in files written
+   * `interrupted`, when it was one of the required axes. Absent in files written
    * before the field existed.
    */
   criticWatchdog?: ReviewCriticWatchdogCounts;
@@ -340,7 +339,7 @@ export class ReviewDiagnosticsObserver {
   }
 
   /** Records required axes the evidence gate accepted; never synthetic or rejected yields. */
-  observeAcceptedAxes(axes: readonly ReviewCriticAxis[]): void {
+  observeAcceptedAxes(axes: readonly ReviewAxis[]): void {
     if (this.progress.observeAcceptedAxes(axes, this.elapsed())) this.dirty = true;
   }
 
@@ -588,7 +587,7 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     let previous = -1;
     for (const value of input) {
       if (typeof value !== "string") return invalid();
-      const index = REVIEW_CRITIC_AXES.findIndex((axis) => axis === value);
+      const index = REVIEW_AXES.findIndex((axis) => axis === value);
       if (index <= previous) invalid();
       previous = index;
       result.push(value);

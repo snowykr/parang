@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { attributionWitnessDigest } from "../src/review/attribution.js";
 import { parseReviewExecutionDiagnostics } from "../src/runtime/gjc-review-diagnostics.js";
 import {
   REVIEW_CRITIC_FAILURE_CAUSES,
@@ -26,11 +27,12 @@ import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-hando
 // included, against a scripted OpenAI-compatible model on localhost: chat
 // completions, or the openai-codex Responses protocol production uses.
 
-const AXES = ["A1", "A2", "A3", "A4", "A5"] as const;
+const AXES = ["A1", "A2", "A3", "A4", "A5", "A6"] as const;
 // Placeholders the harness replaces with the fixture checkout's real commits,
 // in the host prompt and in every scripted coordinator text.
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
+const REPOSITORY_ID = "R_real_sdk_fixture";
 type Finding = {
   severity: "P0" | "P1" | "P2" | "P3";
   title: string;
@@ -39,13 +41,26 @@ type Finding = {
   blocking: boolean;
   axes: string[];
   evidence: { revision: "head" | "base"; path: string; startLine: number; endLine: number; quote: string };
+  attribution: {
+    trigger: string;
+    before: string;
+    after: string;
+    causalPath: string;
+    anchors: Array<{
+      revision: "head" | "mergeBase";
+      path: string;
+      startLine: number;
+      endLine: number;
+      quote: string;
+    }>;
+  };
 };
 function analysis(
   findings: Finding[] = [],
   verdict = findings.some((f) => f.blocking) ? "CHANGES_REQUESTED" : "APPROVED",
 ) {
   return JSON.stringify({
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha: HEAD,
     baseSha: BASE,
     verdict,
@@ -75,6 +90,13 @@ const finding = (quote: string, overrides: Partial<Finding> = {}): Finding => ({
   blocking: true,
   axes: ["A2"],
   evidence: { revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote },
+  attribution: {
+    trigger: "A caller invokes add expecting both arguments to be combined.",
+    before: "The function returned the sum before this change.",
+    after: "The function returns a subtraction after this change.",
+    causalPath: "The return expression changed from addition to subtraction.",
+    anchors: [{ revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote }],
+  },
   ...overrides,
 });
 
@@ -90,7 +112,7 @@ function text(content: unknown): string {
 }
 
 const SPAWN_PLAN = {
-  whyParallel: "Five independent review axes.",
+  whyParallel: "Six independent review axes.",
   whyNotLocal: "Critic analysis is required.",
   independence: "No shared conclusions before submission.",
   expectedReceiptShape: "Structured findings.",
@@ -98,7 +120,7 @@ const SPAWN_PLAN = {
 };
 const tasks = AXES.map((id) => ({ id, description: id, assignment: `Review axis ${id}.`, inheritContext: "none" }));
 const initialTask: Turn = { tools: [{ name: "task", arguments: { agent: "critic", tasks, spawnPlan: SPAWN_PLAN } }] };
-// Five tasks exceed the SDK spawn threshold; without a spawnPlan the task tool refuses the batch.
+// Six tasks exceed the SDK spawn threshold; without a spawnPlan the task tool refuses the batch.
 const unplannedTask: Turn = { tools: [{ name: "task", arguments: { agent: "critic", tasks } }] };
 const awaitCritics: Turn = { tools: [{ name: "subagent", arguments: { action: "await" } }] };
 const final: Turn = { text: FINAL };
@@ -111,8 +133,8 @@ type Critic = (axis: Axis, toolResults: string[], call: number, user?: string) =
 const submit = (data: unknown): Turn => ({ tools: [{ name: "yield", arguments: { result: { data } } }] });
 const submitted: Turn = { text: "Submitted." };
 /** Every critic submits through `yield` on its first request. */
-const yieldingCritic: Critic = (_axis, toolResults) =>
-  toolResults.length === 0 ? submit({ findings: [], coverage: "Scripted." }) : submitted;
+const yieldingCritic: Critic = (axis, toolResults) =>
+  toolResults.length === 0 ? submit({ findings: [], coverage: { [axis]: "Scripted." } }) : submitted;
 const readContext: Turn = { tools: [{ name: "read", arguments: { path: "local://subagents/context.md" } }] };
 /** Each critic reads the shared context file the SDK writes on every task call, hands it to `seen`, then submits. */
 const readingCritic =
@@ -121,7 +143,7 @@ const readingCritic =
     if (toolResults.length === 0) return readContext;
     if (toolResults.length === 1) {
       seen(axis, toolResults[0]!);
-      return submit({ findings: [] });
+      return submit({ findings: [], coverage: { [axis]: "Scripted." } });
     }
     return submitted;
   };
@@ -300,7 +322,14 @@ function startScriptedModel(
   commits: { head: string; base: string } = { head: HEAD, base: BASE },
   protocol: Protocol = "completions",
 ) {
-  const requests: Array<{ critic: boolean; axis?: Axis; toolResults: string[]; steering: string[] }> = [];
+  const requests: Array<{
+    critic: boolean;
+    axis?: Axis;
+    system: string;
+    users: string[];
+    toolResults: string[];
+    steering: string[];
+  }> = [];
   const criticCalls = new Map<Axis, number>();
   let calls = 0;
   const server = Bun.serve({
@@ -320,7 +349,7 @@ function startScriptedModel(
       const axis = isCritic ? AXES.find((id) => user.includes(`Review axis ${id}.`)) : undefined;
       // Follow-up user messages the review process sent this coordinator.
       const steering = isCritic ? [] : users.filter((value) => value.startsWith("[Parang review host]"));
-      requests.push({ critic: isCritic, ...(axis && { axis }), toolResults, steering });
+      requests.push({ critic: isCritic, ...(axis && { axis }), system, users, toolResults, steering });
       if (isCritic && !axis) throw new Error("Critic request without its axis");
       let turn: CriticReply;
       if (axis) {
@@ -377,7 +406,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return (await new Response(child.stdout).text()).trim();
 }
 
-// Each run starts five real critics. Keep at most two cohorts active so a
+// Each run starts six real critics. Keep at most two cohorts active so a
 // two-core runner does not spend the SDK's bounded disposal/await deadlines
 // servicing unrelated fixtures. Each test's timeout covers its wait for a slot.
 const RUN_SLOTS = 2;
@@ -401,6 +430,11 @@ interface RunOptions {
   readonly watchdog?: Partial<ReviewCriticWatchdogLimits>;
   /** Called once for each newly persisted checkpoint while the review runs. */
   readonly sampleProgress?: (snapshot: ReturnType<typeof parseReviewExecutionDiagnostics>) => void;
+  /** Extra source files written before the base commit and before the head commit. */
+  readonly fixtureFiles?: {
+    readonly base?: Readonly<Record<string, string>>;
+    readonly head?: Readonly<Record<string, string>>;
+  };
 }
 
 /** `terminate` sends SIGTERM to the review process once it holds for the requests so far. */
@@ -431,14 +465,31 @@ async function runRealReviewInSlot(
   await mkdir(join(checkout, ".gjc", "agents"), { recursive: true });
   await writeFile(join(checkout, "README.md"), "fixture\n");
   await git(checkout, "init", "-q");
-  await git(checkout, "add", "README.md");
+  const baseFiles = options.fixtureFiles?.base ?? {};
+  for (const [path, content] of Object.entries(baseFiles)) {
+    await mkdir(dirname(join(checkout, path)), { recursive: true });
+    await writeFile(join(checkout, path), content);
+  }
+  await git(checkout, "add", "README.md", ...Object.keys(baseFiles));
   await git(checkout, "commit", "-qm", "base");
   const base = await git(checkout, "rev-parse", "HEAD");
-  await mkdir(join(checkout, "src"));
+  await mkdir(join(checkout, "src"), { recursive: true });
   await writeFile(join(checkout, "src", "app.ts"), APP);
-  await git(checkout, "add", "src/app.ts");
+  const headFiles = options.fixtureFiles?.head ?? {};
+  for (const [path, content] of Object.entries(headFiles)) {
+    await mkdir(dirname(join(checkout, path)), { recursive: true });
+    await writeFile(join(checkout, path), content);
+  }
+  await git(checkout, "add", "src/app.ts", ...Object.keys(headFiles));
   await git(checkout, "commit", "-qm", "head");
   const head = await git(checkout, "rev-parse", "HEAD");
+  const mergeBase = await git(checkout, "merge-base", base, head);
+  const attributionMetadata = JSON.stringify({
+    repositoryId: REPOSITORY_ID,
+    headSha: head,
+    baseSha: base,
+    mergeBaseSha: mergeBase,
+  });
   const resolve = (value: string) => value.replaceAll(HEAD, head).replaceAll(BASE, base);
   const protocol = options.protocol ?? "completions";
   const { server, requests } = startScriptedModel(coordinator, critic, { head, base }, protocol);
@@ -502,7 +553,7 @@ async function runRealReviewInSlot(
         import.meta.url,
       ),
     );
-    const child = Bun.spawn([process.execPath, processModule, preset, checkout], {
+    const child = Bun.spawn([process.execPath, processModule, preset, checkout, attributionMetadata], {
       cwd: checkout,
       env: {
         ...process.env,
@@ -644,6 +695,13 @@ function steered(
 const steeringSent = (result: RealReview) =>
   result.requests.filter((request) => !request.critic).at(-1)?.steering ?? [];
 
+/** The critic request was assigned without a forked parent conversation or coordinator text. */
+function expectNoInheritedContext(request: { readonly system: string; readonly users: readonly string[] }): void {
+  expect(request.system).not.toContain("Forked Conversation Snapshot");
+  expect(request.system).not.toContain("forked snapshot of the parent conversation");
+  expect(request.users.join("\n")).not.toContain("Review this pull request.");
+}
+
 function expectAdmitted(
   result: RealReview,
   unscheduledInitialCalls: number,
@@ -654,7 +712,7 @@ function expectAdmitted(
   /** False when a critic answered prose and the SDK reminded it to yield: those reminders are requests too. */
   oneRequestPerCritic = true,
   /** Exact or lower-bound count when tool calls or session retries add provider requests. */
-  expectedCriticRequests = 5 + criticFailures.replacements,
+  expectedCriticRequests = 6 + criticFailures.replacements,
   controlRecovery: ControlRecovery = emptyControlRecovery(),
 ): void {
   // Report the actual rejected axis/termination counts before the generic process error.
@@ -675,7 +733,7 @@ function expectAdmitted(
   expect(result.snapshot.outcome).toBe("completed");
   // A critic that completed without a submission still completed; one whose submission stood after it failed did not.
   expect(result.snapshot.aggregates[1]?.lifecycle.completed).toBe(
-    5 + criticFailures.byCause.no_submission - criticFailures.byCause.submitted_then_failed,
+    6 + criticFailures.byCause.no_submission - criticFailures.byCause.submitted_then_failed,
   );
   expect(result.snapshot.steering).toEqual(steering);
   expect(steeringSent(result)).toHaveLength(steering.turns);
@@ -746,15 +804,15 @@ test.concurrent(
 );
 
 test.concurrent(
-  "a correct five-critic run through the real SDK task executor is admitted",
+  "a correct six-critic run through the real SDK task executor is admitted",
   async () => {
     const result = await runRealReview([initialTask, awaitCritics, final]);
     expectAdmitted(result, 0);
-    // yield is not a named diagnostic tool: five yield calls count as five under other.
+    // yield is not a named diagnostic tool: six yield calls count as six under other.
     expect(result.snapshot.aggregates[1]?.tools.find((tool) => tool.name === "other")).toEqual({
       name: "other",
-      started: 5,
-      ended: 5,
+      started: 6,
+      ended: 6,
       errors: 0,
     });
   },
@@ -784,7 +842,7 @@ test.concurrent(
       readingCritic((axis, context) => contexts.set(axis, context)),
     );
     expectAdmitted(result, 0, null, failures(), steered({ critic_launch: 1 }), FINAL, false);
-    expect(steeringSent(result)[0]).toContain("task ids exactly A1, A2, A3, A4 and A5");
+    expect(steeringSent(result)[0]).toContain("task ids exactly A1, A2, A3, A4, A5 and A6");
     expect([...contexts.keys()].sort()).toEqual([...AXES]);
     for (const context of contexts.values()) {
       expect(context).toContain("Review this pull request.");
@@ -922,7 +980,11 @@ const relaunch = (...ids: string[]): Turn => ({
 });
 /** The initial A1 critic gives up; its replacement submits. */
 const a1FailsOnce = a1Critic((toolResults, call) =>
-  call === 0 ? yieldError : toolResults.length === 0 ? submit({ findings: [] }) : submitted,
+  call === 0
+    ? yieldError
+    : toolResults.length === 0
+      ? submit({ findings: [], coverage: { A1: "Scripted." } })
+      : submitted,
 );
 
 test.concurrent(
@@ -964,7 +1026,7 @@ test.concurrent(
         if (toolResults.length === 0) return readContext;
         if (toolResults.length === 1) {
           contexts[relaunched ? "relaunched" : "initial"] = toolResults[0]!;
-          return relaunched ? submit({ findings: [] }) : yieldError;
+          return relaunched ? submit({ findings: [], coverage: { A1: "Scripted." } }) : yieldError;
         }
         return submitted;
       },
@@ -1046,7 +1108,7 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
-// Not concurrent: the rejected second cohort is still scheduled, so ten critics
+// Not concurrent: the rejected second cohort is still scheduled, so twelve critics
 // are torn down at once, and under the load of the concurrent runs above the
 // SDK's bounded session disposal deadline can expire before the gate's error is written.
 test(
@@ -1109,15 +1171,143 @@ test.concurrent(
 );
 
 test.concurrent(
-  "a quote at a miscounted line is admitted without steering: the host re-anchors it",
+  "a quote at a miscounted line is steered through attribution verification and corrected",
   async () => {
     const shifted = analysis([
       finding("  return a - b;", {
         evidence: { revision: "head", path: "src/app.ts", startLine: 1, endLine: 1, quote: "  return a - b;" },
       }),
     ]);
-    const result = await runRealReview([initialTask, awaitCritics, { text: shifted }]);
-    expectAdmitted(result, 0, null, failures(), steered(), shifted);
+    const result = await runRealReview([initialTask, awaitCritics, { text: shifted }, { text: quoted }]);
+    expectAdmitted(result, 0, null, failures(), steered({ attribution: 1 }), quoted);
+    expect(steeringSent(result)[0]).toContain("findings[0] as attribution_unproven (evidence_quote_mismatch)");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a finding attributed outside the admitted change is steered by the real attribution gate and corrected",
+  async () => {
+    const outside = analysis([
+      finding("fixture", {
+        evidence: { revision: "head", path: "README.md", startLine: 1, endLine: 1, quote: "fixture" },
+        attribution: {
+          ...finding("fixture").attribution,
+          anchors: [{ revision: "head", path: "README.md", startLine: 1, endLine: 1, quote: "fixture" }],
+        },
+      }),
+    ]);
+    const result = await runRealReview([initialTask, awaitCritics, { text: outside }, { text: quoted }]);
+    expectAdmitted(result, 0, null, failures(), steered({ attribution: 1 }), quoted);
+    expect(steeringSent(result)[0]).toContain("findings[0] as attribution_unproven");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#1066-sdk: a witness path correction retains the admitted candidate and is admitted",
+  async () => {
+    const outside = finding("fixture", {
+      evidence: { revision: "head", path: "README.md", startLine: 1, endLine: 1, quote: "fixture" },
+      attribution: {
+        ...finding("fixture").attribution,
+        anchors: [{ revision: "head", path: "README.md", startLine: 1, endLine: 1, quote: "fixture" }],
+      },
+    });
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: analysis([outside]) }, { text: quoted }],
+      (axis, toolResults, call, user) =>
+        axis === "A2"
+          ? toolResults.length === 0
+            ? submit({ findings: [outside], coverage: { A2: "Scripted." }, limitations: [] })
+            : submitted
+          : yieldingCritic(axis, toolResults, call, user),
+    );
+    expectAdmitted(result, 0, null, failures(), steered({ attribution: 1 }), quoted);
+    expect(steeringSent(result)[0]).toContain("findings[0] as attribution_unproven");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#75-review: an unproven consequential blocker is not handed off as an approval",
+  async () => {
+    const shiftedFinding = finding("  return a - b;", {
+      evidence: { revision: "head", path: "src/app.ts", startLine: 1, endLine: 1, quote: "  return a - b;" },
+    });
+    const shifted = analysis([shiftedFinding]);
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: shifted }, { text: shifted }],
+      (axis, toolResults, call, user) =>
+        axis === "A2"
+          ? toolResults.length === 0
+            ? submit({ findings: [shiftedFinding], coverage: { A2: "Scripted." }, limitations: [] })
+            : submitted
+          : yieldingCritic(axis, toolResults, call, user),
+    );
+    expectFailed(
+      result,
+      "Unproven consequential finding cannot be filtered into an approval",
+      steered({ attribution: 1 }, "attribution"),
+    );
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#75-review: a confirmed countercheck restores only the requested candidate into terminal handoff",
+  async () => {
+    const candidate = finding("  return a - b;");
+    const restored = analysis([candidate]);
+    const countercheckTask: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "C1",
+                description: "C1",
+                assignment: "countercheck A2:1\nReview axis A2. Countercheck.",
+                inheritContext: "none",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: FINAL }, countercheckTask, awaitCritics, { text: restored }],
+      (axis, toolResults, call, user) => {
+        if (axis !== "A2") return yieldingCritic(axis, toolResults, call, user);
+        if (user?.includes("countercheck A2:1"))
+          return toolResults.length === 0
+            ? submit({
+                findings: [],
+                coverage: { A2: "Scripted countercheck." },
+                limitations: [],
+                countercheck: {
+                  candidate: "A2:1",
+                  outcome: "confirmed",
+                  evidence: "Inspected the changed subtraction path.",
+                  residualImpact: "The subtraction remains reachable.",
+                },
+              })
+            : submitted;
+        return toolResults.length === 0
+          ? submit({ findings: [candidate], coverage: { A2: "Scripted." }, limitations: [] })
+          : submitted;
+      },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
   },
   RUN_TIMEOUT,
 );
@@ -1232,7 +1422,7 @@ test.concurrent(
     const result = await runRealReview(
       cohort,
       a1Critic(() => new Promise<Response>(() => {})),
-      (requests) => requests.filter((request) => request.critic).length >= 5,
+      (requests) => requests.filter((request) => request.critic).length >= 6,
     );
     expect(result.exitCode).toBe(143);
     expect(result.terminalResults).toEqual([]);
@@ -1253,7 +1443,11 @@ const cancelled = (counts: Partial<ReviewCriticWatchdogCounts> = {}): ReviewCrit
 /** A1's initial critic answers `first`; its replacement submits. */
 const a1Once = (first: () => CriticReply): Critic =>
   a1Critic((toolResults, call) =>
-    call === 0 ? first() : toolResults.length === 0 ? submit({ findings: [] }) : submitted,
+    call === 0
+      ? first()
+      : toolResults.length === 0
+        ? submit({ findings: [], coverage: { A1: "Scripted." } })
+        : submitted,
   );
 /**
  * A codex response that has only begun reasoning and keeps streaming it. The
@@ -1362,20 +1556,24 @@ test(
       severity: "P2",
       title: `Finding ${index}`,
       explanation: "The reviewed change does something that deserves a closer look because ".repeat(5),
+      action: "Inspect the cited line and correct the behavior.",
+      blocking: false,
+      axes: ["A1"],
       evidence: { path: `src/file${index}.ts`, startLine: index + 1, endLine: index + 4, quote: "const x = y + z;" },
     }));
     const result = await runRealReview(
       [initialTask, awaitCritics, relaunch("A1"), awaitCritics, final],
       (axis, toolResults, call, user) => {
         if (axis !== "A1") {
-          if (call === 0 && ++othersAnswered === 4) releaseA1();
+          if (call === 0 && ++othersAnswered === 5) releaseA1();
           return yieldingCritic(axis, toolResults, call, user);
         }
-        if (call > 0) return toolResults.length === 0 ? submit({ findings: [] }) : submitted;
+        if (call > 0)
+          return toolResults.length === 0 ? submit({ findings: [], coverage: { [axis]: "Scripted." } }) : submitted;
         return others.then(async () => {
           await Bun.sleep(1_000);
           return codexResponse(
-            codexEvents(submit({ findings, coverage: "Scripted." }), {
+            codexEvents(submit({ findings, coverage: { [axis]: "Scripted." } }), {
               reasoning: "Thinking about the diff. ".repeat(400),
               delta: 4,
             }),
@@ -1427,7 +1625,7 @@ test(
     });
     expect(result.snapshot.steering).toEqual(steered());
     expect(result.snapshot.criticWatchdog).toEqual(cancelled({ stall: 1 }));
-    expect(criticStats(result).lifecycle).toMatchObject({ started: 6, completed: 5, aborted: 1 });
+    expect(criticStats(result).lifecycle).toMatchObject({ started: 7, completed: 6, aborted: 1 });
     // The coordinator's pending await returned with the cancelled countercheck,
     // and its next turn was the final message.
     const coordinator = result.requests.filter((request) => !request.critic);
@@ -1475,6 +1673,57 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+test.concurrent(
+  "the production review process rejects omitted or unbound attribution metadata before starting the SDK",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-real-sdk-metadata-"));
+    try {
+      const entry = fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url));
+      const run = async (args: readonly string[], stdin: string) => {
+        const child = Bun.spawn([process.execPath, entry, ...args], {
+          cwd: root,
+          env: {},
+          stdin: new Blob([stdin]),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+          child.exited,
+        ]);
+        return { stdout, stderr, exitCode };
+      };
+      const head = "a".repeat(40);
+      const base = "b".repeat(40);
+      const prompt = `Admitted head: ${head}\nAdmitted base: ${base}\nReview this pull request.`;
+      const omitted = await run(["scripted-review", root], prompt);
+      expect(omitted.exitCode).toBe(REVIEW_CONFIG_EXIT_CODE);
+      expect(omitted.stdout).toBe("");
+      expect(omitted.stderr).toContain("attribution metadata");
+      const unbound = await run(
+        [
+          "scripted-review",
+          root,
+          JSON.stringify({
+            repositoryId: REPOSITORY_ID,
+            headSha: "c".repeat(40),
+            baseSha: base,
+            mergeBaseSha: base,
+          }),
+        ],
+        prompt,
+      );
+      expect(unbound.exitCode).toBe(REVIEW_CONFIG_EXIT_CODE);
+      expect(unbound.stdout).toBe("");
+      expect(unbound.stderr).toContain("does not match the admitted commits");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  RUN_TIMEOUT,
+);
+
 // Rules the gate relaxed: work after every axis completed, and a submission
 // that stands although its critic ended failed.
 const followup = (inheritContext?: string): Turn => ({
@@ -1516,7 +1765,7 @@ test.concurrent(
   "a followup task after every axis completed that omits inheritContext runs and the review is admitted",
   async () => {
     const result = await runRealReview([initialTask, awaitCritics, followup(), awaitCritics, final]);
-    expectFollowupAdmitted(result, 6);
+    expectFollowupAdmitted(result, 7);
   },
   RUN_TIMEOUT,
 );
@@ -1528,7 +1777,7 @@ test.concurrent(
     // The review session's SDK refuses forked context itself; the coordinator just carries on.
     const coordinator = result.requests.filter((request) => !request.critic);
     expect(coordinator.at(-1)?.toolResults[2]).toContain("Cannot inherit parent context for task(s) F1");
-    expectFollowupAdmitted(result, 5);
+    expectFollowupAdmitted(result, 6);
   },
   RUN_TIMEOUT,
 );
@@ -1554,7 +1803,31 @@ test.concurrent(
 );
 
 test.concurrent(
-  "a relaunch that omits inheritContext is still rejected",
+  "#453: an initial task call that omits inheritContext is admitted and assigns critics without inherited context",
+  async () => {
+    const omittedInitial: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: AXES.map((id) => ({ id, description: id, assignment: `Review axis ${id}.` })),
+            spawnPlan: SPAWN_PLAN,
+          },
+        },
+      ],
+    };
+    const result = await runRealReview([omittedInitial, awaitCritics, final]);
+    expectAdmitted(result, 0);
+    const critics = result.requests.filter((request) => request.critic);
+    expect(critics.map((request) => request.axis).sort()).toEqual([...AXES]);
+    for (const request of critics) expectNoInheritedContext(request);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#453: an axis relaunch that omits inheritContext is admitted and assigns a fresh critic without inherited context",
   async () => {
     const implicit: Turn = {
       tools: [
@@ -1568,7 +1841,38 @@ test.concurrent(
       ],
     };
     const result = await runRealReview([initialTask, awaitCritics, implicit, awaitCritics, final], a1FailsOnce);
+    expectAdmitted(result, 0, null, failures({ yield_aborted: 1 }, 1));
+    const a1 = result.requests.filter((request) => request.critic && request.axis === "A1");
+    expect(a1).toHaveLength(2);
+    for (const request of a1) expectNoInheritedContext(request);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#453: an axis relaunch that asks to inherit context is still rejected",
+  async () => {
+    const bounded: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "A1",
+                description: "A1",
+                assignment: "Review axis A1. Relaunched.",
+                inheritContext: "bounded",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview([initialTask, awaitCritics, bounded, awaitCritics, final], a1FailsOnce);
     expectRejected(result, "task_context", 0, null, failures({ yield_aborted: 1 }));
+    expect(result.requests.filter((request) => request.critic && request.axis === "A1")).toHaveLength(1);
   },
   RUN_TIMEOUT,
 );
@@ -1584,7 +1888,7 @@ test.concurrent(
       cohort,
       a1Critic((_toolResults, call) =>
         call === 0
-          ? submit({ findings: [], coverage: SUBMISSION_SENTINEL })
+          ? submit({ findings: [], coverage: { A1: SUBMISSION_SENTINEL } })
           : new Response(JSON.stringify({ error: { message: "scripted provider failure", type: "server_error" } }), {
               status: 500,
               headers: { "content-type": "application/json", "retry-after-ms": "0" },
@@ -1604,7 +1908,9 @@ test.concurrent(
     // the SDK then ends A1 failed with that successful yield still recorded, the
     // same final state as a terminal failure after the yield. A1's output keeps the
     // submission, and the coordinator reads it.
-    const schema = JSON.stringify({ properties: { verdict: { type: "string" } } });
+    const schema = JSON.stringify({
+      properties: { verdict: { type: "string" }, findings: { type: "array" }, coverage: { type: "object" } },
+    });
     const result = await runRealReview(
       [
         { tools: [{ name: "task", arguments: { agent: "critic", tasks, spawnPlan: SPAWN_PLAN, schema } }] },
@@ -1615,14 +1921,14 @@ test.concurrent(
       (axis, toolResults, call) =>
         axis === "A1"
           ? call < 2
-            ? submit({ findings: [], coverage: SUBMISSION_SENTINEL })
+            ? submit({ findings: [], coverage: { A1: SUBMISSION_SENTINEL } })
             : submitted
           : toolResults.length === 0
-            ? submit({ verdict: "APPROVED" })
+            ? submit({ verdict: "APPROVED", findings: [], coverage: { [axis]: "Scripted." } })
             : submitted,
     );
     expectAdmitted(result, 0, null, failures({ submitted_then_failed: 1 }), steered(), FINAL, false);
-    expect(criticStats(result).lifecycle).toMatchObject({ started: 5, completed: 4, failed: 1 });
+    expect(criticStats(result).lifecycle).toMatchObject({ started: 6, completed: 5, failed: 1 });
     // A1 tried to yield twice; no replacement was asked for or launched.
     expect(result.requests.filter((request) => request.axis === "A1")).toHaveLength(2);
     const coordinator = result.requests.filter((request) => !request.critic);
@@ -1639,7 +1945,7 @@ test.concurrent(
       a1Once(() => submit({ markdown: "See message body." })),
     );
     expectAdmitted(result, 0, null, failures({ yield_rejected: 1 }, 1));
-    expect(criticStats(result).lifecycle).toMatchObject({ started: 6, completed: 5, failed: 1 });
+    expect(criticStats(result).lifecycle).toMatchObject({ started: 7, completed: 6, failed: 1 });
   },
   RUN_TIMEOUT,
 );
@@ -1733,8 +2039,8 @@ test(
         result.snapshot.aggregates[0]!.events[result.snapshot.eventNames.indexOf("tool_execution_update")],
       ).toBeGreaterThan(0);
       expectAdmitted(result, 0);
-      expect(progressCounts(result)).toMatchObject({ axes: 5 });
-      expect(result.snapshot.progress!.milestoneSeq).toBeGreaterThanOrEqual(5);
+      expect(progressCounts(result)).toMatchObject({ axes: 6 });
+      expect(result.snapshot.progress!.milestoneSeq).toBeGreaterThanOrEqual(6);
       expect(progressCounts(result).synthesis).toBeLessThanOrEqual(1);
       expect(result.snapshot.progress!.phase).toBe("terminal");
     } finally {
@@ -1755,7 +2061,7 @@ function expectBlockedControlResults(toolResults: string[]): void {
     expect(toolResult).not.toContain("not_found");
     expect(toolResult).not.toMatch(/^## Subagent (?:steer|resume|pause|cancellation) \(/m);
     // Positive veto guidance proves the pre-dispatch coordinator veto answered the call.
-    expect(toolResult).toContain("blocked before dispatch until all five initial review axes have completed");
+    expect(toolResult).toContain("blocked before dispatch until all six initial review axes have completed");
     expect(toolResult).toContain("Use list, inspect or await, or relaunch a failed axis with a fresh critic task.");
   }
 }
@@ -1830,13 +2136,13 @@ test.concurrent(
     const afterControls = result.requests.filter((request) => !request.critic)[1];
     expect(afterControls?.toolResults).toHaveLength(4);
     expectBlockedControlResults(afterControls?.toolResults ?? []);
-    expect(result.requests.filter((request) => request.critic)).toHaveLength(5);
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
   },
   RUN_TIMEOUT,
 );
 
 test.concurrent(
-  "four completions and one aborted axis survive blocked controls, then only the aborted axis is relaunched",
+  "five completions and one aborted axis survive blocked controls, then only the aborted axis is relaunched",
   async () => {
     const critic: Critic = async (axis, toolResults, call, user) => {
       const replacement = user?.includes("Relaunched.") === true;
@@ -1902,8 +2208,8 @@ test.concurrent(
     }
     expectAdmitted(result, 0, null, failures({ yield_aborted: 1 }, 1), steered(), FINAL, true, undefined, recovery);
     expect(criticStats(result).lifecycle).toMatchObject({
-      started: 6,
-      completed: 5,
+      started: 7,
+      completed: 6,
       aborted: 1,
       failed: 0,
       paused: 0,
@@ -1917,11 +2223,37 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+test.concurrent(
+  "forbidden control calls after the initial cohort are blocked before dispatch with a distinct message",
+  async () => {
+    const controls = subagentControls([
+      { action: "steer", id: "0-A1", message: "Late steer." },
+      { action: "resume", id: "0-A1", message: "Late resume." },
+      { action: "pause", ids: ["0-A1"] },
+      { action: "cancel", ids: ["0-A1"] },
+    ]);
+    const result = await runRealReview(
+      [initialTask, awaitCritics, controls, final, final, final, final],
+      yieldingCritic,
+    );
+    expectAdmitted(result, 0);
+    const toolResults = result.requests.filter((request) => !request.critic).flatMap((request) => request.toolResults);
+    const blocked = toolResults.filter((entry) => entry.includes("blocked before dispatch for the entire review"));
+    expect(blocked).toHaveLength(4);
+    for (const entry of blocked) {
+      expect(entry).not.toContain("not_found");
+      expect(entry).not.toContain("until all six initial review axes have completed");
+      expect(entry).toContain("Use list, inspect or await, or launch a fresh independent critic task.");
+    }
+  },
+  RUN_TIMEOUT,
+);
+
 test(
   "required-axis completion advances the milestone once while tool work and an unfinished critic do not",
   async () => {
     const hold = safetyHold();
-    let atFour:
+    let atFive:
       | {
           requiredAxesCompleted: number;
           milestoneSeq: number;
@@ -1933,12 +2265,12 @@ test(
       if (axis === "A5") {
         if (toolResults.length === 0) {
           await hold.wait();
-          return submit({ findings: [], coverage: "Scripted." });
+          return submit({ findings: [], coverage: { [axis]: "Scripted." } });
         }
         return submitted;
       }
       if (axis === "A1" && toolResults.length === 0) return readContext;
-      if (axis === "A1" && toolResults.length === 1) return submit({ findings: [], coverage: "Scripted." });
+      if (axis === "A1" && toolResults.length === 1) return submit({ findings: [], coverage: { [axis]: "Scripted." } });
       return yieldingCritic(axis, toolResults, call, user);
     };
     try {
@@ -1946,9 +2278,9 @@ test(
         sampleProgress: (snapshot) => {
           const progress = snapshot.progress;
           if (!progress || hold.released) return;
-          if (progress.requiredAxesCompleted === 4) {
+          if (progress.requiredAxesCompleted === 5) {
             const a5 = progress.children.find((child) => child.axis === "A5");
-            atFour = {
+            atFive = {
               requiredAxesCompleted: progress.requiredAxesCompleted,
               milestoneSeq: progress.milestoneSeq,
               a5Status: a5?.status,
@@ -1958,18 +2290,18 @@ test(
           }
         },
       });
-      expect(atFour).toBeDefined();
-      expect(atFour).toEqual({
-        requiredAxesCompleted: 4,
-        milestoneSeq: 4,
+      expect(atFive).toBeDefined();
+      expect(atFive).toEqual({
+        requiredAxesCompleted: 5,
+        milestoneSeq: 5,
         a5Status: "running",
         a5TerminalAtMs: null,
       });
-      expectAdmitted(result, 0, null, failures(), steered(), FINAL, true, 6);
-      expect(result.snapshot.progress!.children).toHaveLength(5);
-      expect(result.snapshot.aggregates[1]!.lifecycle.started).toBe(5);
-      expect(progressCounts(result)).toMatchObject({ axes: 5 });
-      expect(result.snapshot.progress!.milestoneSeq).toBeGreaterThanOrEqual(5);
+      expectAdmitted(result, 0, null, failures(), steered(), FINAL, true, 7);
+      expect(result.snapshot.progress!.children).toHaveLength(6);
+      expect(result.snapshot.aggregates[1]!.lifecycle.started).toBe(6);
+      expect(progressCounts(result)).toMatchObject({ axes: 6 });
+      expect(result.snapshot.progress!.milestoneSeq).toBeGreaterThanOrEqual(6);
       expect(progressCounts(result).synthesis).toBeLessThanOrEqual(1);
     } finally {
       hold.release();
@@ -2028,13 +2360,13 @@ test(
       status: "running",
       terminalAtMs: null,
     });
-    expect(backoff!.requiredAxesCompleted).toBeLessThan(5);
+    expect(backoff!.requiredAxesCompleted).toBeLessThan(6);
     expect(backoff!.milestoneSeq - backoff!.requiredAxesCompleted).toBeLessThanOrEqual(1);
     expect(backoff!.serialized).not.toContain(RETRY_PROVIDER_SECRET);
-    expectAdmitted(result, 0, null, failures(), steered(), FINAL, true, 6);
-    expect(result.snapshot.progress!.children).toHaveLength(5);
-    expect(result.snapshot.aggregates[1]!.lifecycle.started).toBe(5);
-    expect(progressCounts(result)).toMatchObject({ axes: 5 });
+    expectAdmitted(result, 0, null, failures(), steered(), FINAL, true, 7);
+    expect(result.snapshot.progress!.children).toHaveLength(6);
+    expect(result.snapshot.aggregates[1]!.lifecycle.started).toBe(6);
+    expect(progressCounts(result)).toMatchObject({ axes: 6 });
   },
   RUN_TIMEOUT,
 );
@@ -2054,7 +2386,7 @@ test(
     const critic: Critic = async (axis, toolResults, call, user) => {
       if (axis === "A1" && call === 0) {
         await hold.wait();
-        return submit({ findings: [], coverage: "Scripted." });
+        return submit({ findings: [], coverage: { [axis]: "Scripted." } });
       }
       return yieldingCritic(axis, toolResults, call, user);
     };
@@ -2087,10 +2419,10 @@ test(
         status: "running",
         terminalAtMs: null,
       });
-      expect(slow!.requiredAxesCompleted).toBeLessThan(5);
+      expect(slow!.requiredAxesCompleted).toBeLessThan(6);
       expect(slow!.milestoneSeq - slow!.requiredAxesCompleted).toBeLessThanOrEqual(1);
       expectAdmitted(result, 0);
-      expect(progressCounts(result)).toMatchObject({ axes: 5 });
+      expect(progressCounts(result)).toMatchObject({ axes: 6 });
     } finally {
       hold.release();
     }
@@ -2126,8 +2458,8 @@ test(
     expect(a1[1]!.terminalAtMs!).toBeGreaterThanOrEqual(a1[0]!.terminalAtMs!);
     for (const axis of AXES.filter((id) => id !== "A1"))
       expect(progress.children.filter((child) => child.axis === axis)).toHaveLength(1);
-    expect(progress.requiredAxesCompleted).toBe(5);
-    expect(progress.milestoneSeq).toBeGreaterThanOrEqual(5);
+    expect(progress.requiredAxesCompleted).toBe(6);
+    expect(progress.milestoneSeq).toBeGreaterThanOrEqual(6);
     expect(progress.milestoneSeq - progress.requiredAxesCompleted).toBeLessThanOrEqual(1);
   },
   RUN_TIMEOUT,
@@ -2149,7 +2481,7 @@ test(
     const critic: Critic = async (axis, toolResults, call, user) => {
       if (axis === "A1" && call === 0) {
         await hold.wait();
-        return submit({ findings: [], coverage: "Scripted." });
+        return submit({ findings: [], coverage: { [axis]: "Scripted." } });
       }
       return yieldingCritic(axis, toolResults, call, user);
     };
@@ -2175,8 +2507,8 @@ test(
       expectAdmitted(result, 0);
       const progress = result.snapshot.progress!;
       expect(progress.phase).toBe("terminal");
-      expect(progress.requiredAxesCompleted).toBe(5);
-      expect(progress.children.filter((child) => child.axis !== null)).toHaveLength(5);
+      expect(progress.requiredAxesCompleted).toBe(6);
+      expect(progress.children.filter((child) => child.axis !== null)).toHaveLength(6);
       const finalA1 = progress.children.find((child) => child.idDigest === running!.idDigest);
       expect(finalA1).toMatchObject({ role: "critic", axis: "A1", phase: "terminal", status: "completed" });
       expect(finalA1!.terminalAtMs).not.toBeNull();
@@ -2218,6 +2550,1400 @@ test.concurrent(
     expect(result.snapshot.criticEvidence?.rejection).toBe("subagent_action");
     expect(controlRecoveryOf(result).outcome).toBe("rejected");
     expect(result.requests.filter((request) => request.critic)).toHaveLength(0);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#97-red: a refuted countercheck with the prompt example candidate coverage completes terminal handoff",
+  async () => {
+    const candidate = finding("  return a - b;", { axes: ["A6"] });
+    const countercheckTask: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "C1",
+                description: "C1",
+                assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+                inheritContext: "none",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: FINAL }, countercheckTask, awaitCritics, { text: FINAL }],
+      (axis, toolResults, call, user) => {
+        if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+        if (user?.includes("countercheck A6:1"))
+          return toolResults.length === 0
+            ? submit({
+                findings: [],
+                coverage: { "A6:1": "Counterchecked A6:1" },
+                limitations: [],
+                countercheck: {
+                  candidate: "A6:1",
+                  outcome: "refuted",
+                  evidence: "Concrete counterexample and guard-path evidence",
+                  residualImpact: "None; candidate defeated.",
+                },
+              })
+            : submitted;
+        return toolResults.length === 0
+          ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+          : submitted;
+      },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(FINAL));
+    expect(result.terminalResults).toEqual([result.resolve(FINAL)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#97-red: a confirmed countercheck with the prompt example candidate coverage restores the candidate into terminal handoff",
+  async () => {
+    const candidate = finding("  return a - b;", { axes: ["A6"] });
+    const restored = analysis([candidate]);
+    const countercheckTask: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "C1",
+                description: "C1",
+                assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+                inheritContext: "none",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: FINAL }, countercheckTask, awaitCritics, { text: restored }],
+      (axis, toolResults, call, user) => {
+        if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+        if (user?.includes("countercheck A6:1"))
+          return toolResults.length === 0
+            ? submit({
+                findings: [],
+                coverage: { "A6:1": "Counterchecked A6:1" },
+                limitations: [],
+                countercheck: {
+                  candidate: "A6:1",
+                  outcome: "confirmed",
+                  evidence: "Inspected the changed subtraction path.",
+                  residualImpact: "The subtraction remains reachable.",
+                },
+              })
+            : submitted;
+        return toolResults.length === 0
+          ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+          : submitted;
+      },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#97-red: own-axis A2 and A6 submissions for the same root finding merge into terminal handoff",
+  async () => {
+    const a2 = finding("  return a - b;", { axes: ["A2"] });
+    const a6 = finding("  return a - b;", { axes: ["A6"] });
+    const merged = analysis([finding("  return a - b;", { axes: ["A2", "A6"] })]);
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: merged }],
+      (axis, toolResults, call, user) => {
+        if (axis === "A2")
+          return toolResults.length === 0
+            ? submit({ findings: [a2], coverage: { A2: "Scripted." }, limitations: [] })
+            : submitted;
+        if (axis === "A6")
+          return toolResults.length === 0
+            ? submit({ findings: [a6], coverage: { A6: "Scripted." }, limitations: [] })
+            : submitted;
+        return yieldingCritic(axis, toolResults, call, user);
+      },
+    );
+    expectAdmitted(result, 0, null, failures(), steered(), merged);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#97-red: withdrawing an unproven serious candidate upgraded from P2 after attribution steering cannot approve",
+  async () => {
+    const reported = finding("  return a - b;", { severity: "P2", blocking: false, axes: ["A2"] });
+    const upgraded = analysis([
+      finding("  return a - b;", {
+        severity: "P2",
+        blocking: true,
+        axes: ["A2"],
+        evidence: { revision: "head", path: "src/app.ts", startLine: 1, endLine: 1, quote: "  return a - b;" },
+      }),
+    ]);
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: upgraded }, { text: FINAL }],
+      (axis, toolResults, call, user) =>
+        axis === "A2"
+          ? toolResults.length === 0
+            ? submit({ findings: [reported], coverage: { A2: "Scripted." }, limitations: [] })
+            : submitted
+          : yieldingCritic(axis, toolResults, call, user),
+    );
+    expectFailed(
+      result,
+      "Unproven consequential finding cannot be filtered into an approval",
+      steered({ attribution: 1 }, "attribution"),
+    );
+  },
+  RUN_TIMEOUT,
+);
+
+const MOVED_SITE_QUOTE = "  return value!.trim();";
+const MOVED_SITE_BASE = [
+  "export function read(value: string | null): string {",
+  "  return value!.trim();",
+  "}",
+  "export function alpha(): string {",
+  '  return "alpha";',
+  "}",
+  "export function beta(): string {",
+  '  return "beta";',
+  "}",
+  "",
+].join("\n");
+const MOVED_SITE_HEAD = [
+  "export function alpha(): string {",
+  '  return "alpha";',
+  "}",
+  "export function beta(): string {",
+  '  return "beta";',
+  "}",
+  "export function read(value: string | null): string {",
+  "  return value!.trim();",
+  "}",
+  "",
+].join("\n");
+const MOVED_SITE_NEW = [
+  "export function read(value: string | null): string {",
+  "  return value!.trim();",
+  "}",
+  "",
+].join("\n");
+// Only literal const bindings may be crossed by a mechanically proven function move.
+const INERT_BINDINGS = [
+  'export const alpha = "alpha";',
+  'export const beta = "beta";',
+  'export const gamma = "gamma";',
+  'export const delta = "delta";',
+  'export const epsilon = "epsilon";',
+  'export const zeta = "zeta";',
+  "",
+].join("\n");
+const PROVEN_MOVE_FIXTURE: NonNullable<RunOptions["fixtureFiles"]> = {
+  base: { "src/lib.ts": MOVED_SITE_NEW + INERT_BINDINGS },
+  head: { "src/lib.ts": INERT_BINDINGS + MOVED_SITE_NEW },
+};
+const MOVED_SITE_FIXTURE: NonNullable<RunOptions["fixtureFiles"]> = {
+  base: { "src/lib.ts": MOVED_SITE_BASE },
+  head: { "src/lib.ts": MOVED_SITE_HEAD },
+};
+const MOVED_SITE_TRANSFER_FIXTURE: NonNullable<RunOptions["fixtureFiles"]> = {
+  base: { "src/lib.ts": MOVED_SITE_BASE },
+  head: { "src/lib.ts": MOVED_SITE_HEAD, "src/new.ts": MOVED_SITE_NEW },
+};
+const movedSiteShared = (axes: "A2" | "A6") => ({
+  severity: "P1" as const,
+  title: "read trims a nullable value without a guard",
+  explanation: "read dereferences value even though its input is nullable.",
+  action: "Guard the nullable input before trimming.",
+  blocking: true,
+  axes: [axes],
+});
+const movedSiteLibFinding = (axes: "A2" | "A6", overrides: Partial<Finding> = {}): Finding =>
+  finding(MOVED_SITE_QUOTE, {
+    ...movedSiteShared(axes),
+    ...overrides,
+    evidence: { revision: "head", path: "src/lib.ts", startLine: 8, endLine: 8, quote: MOVED_SITE_QUOTE },
+    attribution: {
+      trigger: "A caller invokes read with null.",
+      before: "read already trimmed value without checking for null.",
+      after: "The unchanged unguarded trim moved below the other helpers.",
+      causalPath: "The same unguarded trim now lives at the end of src/lib.ts.",
+      anchors: [{ revision: "head", path: "src/lib.ts", startLine: 8, endLine: 8, quote: MOVED_SITE_QUOTE }],
+    },
+  });
+const movedSiteNewCandidate = (): Finding =>
+  finding(MOVED_SITE_QUOTE, {
+    ...movedSiteShared("A6"),
+    evidence: { revision: "head", path: "src/new.ts", startLine: 2, endLine: 2, quote: MOVED_SITE_QUOTE },
+    attribution: {
+      trigger: "A caller invokes read with null.",
+      before: "src/new.ts did not contain read before this change.",
+      after: "src/new.ts adds an unguarded trim of a nullable value.",
+      causalPath: "The added trim dereferences the nullable input.",
+      anchors: [{ revision: "head", path: "src/new.ts", startLine: 2, endLine: 2, quote: MOVED_SITE_QUOTE }],
+    },
+  });
+
+function runValidSiteTransfer(candidate: Finding, initial: Finding, retry: Finding) {
+  const correction = { text: analysis([retry]) };
+  return runRealReview(
+    [initialTask, awaitCritics, { text: analysis([initial]) }, correction, correction, correction],
+    (axis, toolResults, call, user) =>
+      axis === "A6"
+        ? toolResults.length === 0
+          ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+          : submitted
+        : yieldingCritic(axis, toolResults, call, user),
+    undefined,
+    undefined,
+    {
+      fixtureFiles: {
+        ...PROVEN_MOVE_FIXTURE,
+        head: { ...PROVEN_MOVE_FIXTURE.head, "src/new.ts": MOVED_SITE_NEW },
+      },
+    },
+  );
+}
+
+test.concurrent(
+  "#442 valid site transfer: an unrefuted new blocker cannot disappear through a proven pre-existing move",
+  async () => {
+    // Both quotes resolve. The coordinator substitutes the other site without changing the claim or disposition.
+    const moved = movedSiteLibFinding("A6");
+    const result = await runValidSiteTransfer(movedSiteNewCandidate(), moved, moved);
+    expect(result.terminalResults).toEqual([]);
+    expect(result.stdout).toBe("");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.snapshot.outcome).toBe("error");
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
+    expect(steeringSent(result)[0]).toContain("A6:1");
+  },
+  RUN_TIMEOUT,
+);
+
+function runUnrelatedEvidenceCorrection(retryBlocker: Finding) {
+  const upgraded = movedSiteNewCandidate();
+  const candidate: Finding = { ...upgraded, severity: "P2", blocking: false };
+  const corrected = finding("  return a - b;", { severity: "P2", blocking: false });
+  const misquoted = { ...corrected, evidence: { ...corrected.evidence, quote: "  return a + b;" } };
+  const retry = { text: analysis([retryBlocker, corrected]) };
+  return runRealReview(
+    [initialTask, awaitCritics, { text: analysis([upgraded, misquoted]) }, retry, retry],
+    (axis, toolResults, call, user) =>
+      axis === "A6"
+        ? toolResults.length === 0
+          ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+          : submitted
+        : yieldingCritic(axis, toolResults, call, user),
+    undefined,
+    undefined,
+    {
+      fixtureFiles: {
+        ...PROVEN_MOVE_FIXTURE,
+        head: { ...PROVEN_MOVE_FIXTURE.head, "src/new.ts": MOVED_SITE_NEW },
+      },
+    },
+  );
+}
+
+test.concurrent(
+  "#272 evidence correction: fixing a P2 quote cannot replace a valid upgraded P1 with a pre-existing move",
+  async () => {
+    const result = await runUnrelatedEvidenceCorrection(movedSiteLibFinding("A6"));
+    const messages = steeringSent(result);
+    expect(messages[0]).toContain("findings[1] quotes text not present in src/app.ts at head");
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered(messages.length === 1 ? { evidence: 1 } : { evidence: 1, substance: 1 }, "substance"),
+    );
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272 evidence correction: correcting only the P2 quote preserves the valid upgraded P1",
+  async () => {
+    const upgraded = movedSiteNewCandidate();
+    const result = await runUnrelatedEvidenceCorrection(upgraded);
+    const corrected = finding("  return a - b;", { severity: "P2", blocking: false });
+    expectAdmitted(result, 0, null, failures(), steered({ evidence: 1 }), analysis([upgraded, corrected]));
+    expect(steeringSent(result)[0]).toContain("findings[1] quotes text not present in src/app.ts at head");
+  },
+  RUN_TIMEOUT,
+);
+
+function runUpgradedSiteTransfer(retry: Finding) {
+  const upgraded = movedSiteNewCandidate();
+  // Only the anchor is wrong; the coordinator's P1 still cites a valid new failure site.
+  const initial = {
+    ...upgraded,
+    attribution: {
+      ...upgraded.attribution,
+      anchors: upgraded.attribution.anchors.map((anchor) => ({ ...anchor, quote: "wrong" })),
+    },
+  };
+  return runValidSiteTransfer({ ...upgraded, severity: "P2", blocking: false }, initial, retry);
+}
+
+test.concurrent(
+  "#272 upgraded transfer: replacing a coordinator-upgraded blocker with a pre-existing move cannot approve",
+  async () => {
+    const result = await runUpgradedSiteTransfer(movedSiteLibFinding("A6"));
+    expect(steeringSent(result)[0]).toContain("anchor_quote_mismatch");
+    expect(result.terminalResults).toEqual([]);
+    expect(result.stdout).toBe("");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.snapshot.outcome).toBe("error");
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272 upgraded transfer: correcting the anchor keeps the coordinator-upgraded new blocker",
+  async () => {
+    const corrected = movedSiteNewCandidate();
+    const result = await runUpgradedSiteTransfer(corrected);
+    expectAdmitted(result, 0, null, failures(), steered({ attribution: 1 }), analysis([corrected]));
+    expect(steeringSent(result)[0]).toContain("anchor_quote_mismatch");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 valid site transfer: correcting a mismatched line keeps the new blocker without a countercheck",
+  async () => {
+    const candidate = movedSiteNewCandidate();
+    const shifted = { ...candidate, evidence: { ...candidate.evidence, startLine: 1, endLine: 1 } };
+    const result = await runValidSiteTransfer(shifted, shifted, candidate);
+    expectAdmitted(result, 0, null, failures(), steered({ attribution: 1 }), analysis([candidate]));
+    expect(steeringSent(result)[0]).toContain("evidence_quote_mismatch");
+  },
+  RUN_TIMEOUT,
+);
+
+function runDuplicateKeyWithdrawal(fixtureFiles: NonNullable<RunOptions["fixtureFiles"]>) {
+  // The cited range misses the quote, so attribution mechanically fails as unproven.
+  const unproven = finding("  return a - b;", {
+    ...movedSiteShared("A2"),
+    evidence: { revision: "head", path: "src/app.ts", startLine: 1, endLine: 1, quote: "  return a - b;" },
+  });
+  const moved = movedSiteLibFinding("A2");
+  return runRealReview(
+    [initialTask, awaitCritics, { text: analysis([unproven, moved]) }, { text: analysis([moved]) }],
+    undefined,
+    undefined,
+    undefined,
+    { fixtureFiles },
+  );
+}
+
+test.concurrent(
+  "#97-red: duplicate-key withdrawal during independent confirmation of an ambiguous move fails closed",
+  async () => {
+    const result = await runDuplicateKeyWithdrawal(MOVED_SITE_FIXTURE);
+    expectFailed(
+      result,
+      "Review analysis changed while independent attribution confirmation was requested",
+      steered({ attribution: 1 }, "attribution"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#97-red: duplicate-key withdrawal of an unproven serious candidate cannot approve",
+  async () => {
+    const result = await runDuplicateKeyWithdrawal(PROVEN_MOVE_FIXTURE);
+    expectFailed(
+      result,
+      "Unproven consequential finding cannot be filtered into an approval",
+      steered({ attribution: 1 }, "attribution"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
+  },
+  RUN_TIMEOUT,
+);
+
+function runMovedSiteRestoration(repair: string, retry: string, outcome: "confirmed" | "unresolved" = "confirmed") {
+  const candidate = movedSiteNewCandidate();
+  const countercheckTask: Turn = {
+    tools: [
+      {
+        name: "task",
+        arguments: {
+          agent: "critic",
+          tasks: [
+            {
+              id: "C1",
+              description: "C1",
+              assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+              inheritContext: "none",
+            },
+          ],
+        },
+      },
+    ],
+  };
+  return runRealReview(
+    [initialTask, awaitCritics, { text: FINAL }, countercheckTask, awaitCritics, { text: repair }, { text: retry }],
+    (axis, toolResults, call, user) => {
+      if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+      if (user?.includes("countercheck A6:1"))
+        return toolResults.length === 0
+          ? submit({
+              findings: [],
+              coverage: { "A6:1": "Counterchecked A6:1" },
+              limitations: [],
+              countercheck: {
+                candidate: "A6:1",
+                outcome,
+                evidence: "Inspected the newly added trim path.",
+                residualImpact:
+                  outcome === "confirmed"
+                    ? "The newly added unguarded trim remains reachable."
+                    : "Reachability could not be established.",
+              },
+            })
+          : submitted;
+      return toolResults.length === 0
+        ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+        : submitted;
+    },
+    undefined,
+    undefined,
+    { fixtureFiles: MOVED_SITE_TRANSFER_FIXTURE },
+  );
+}
+
+test.concurrent(
+  "#442 unrelated substitution: refuting A6:1 cannot replace an unrelated approved finding",
+  async () => {
+    const candidate = finding("  return a - b;", {
+      axes: ["A6"],
+      title: "add throws on zero",
+      explanation: "A zero second argument triggers division by zero.",
+      action: "Guard against a zero divisor.",
+      attribution: {
+        trigger: "A caller invokes add(2, 0).",
+        before: "The add helper did not exist.",
+        after: "The new helper allegedly throws on zero.",
+        causalPath: "The second operand is assumed to be a divisor.",
+        anchors: [{ revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a - b;" }],
+      },
+    });
+    const original = analysis([{ ...movedSiteNewCandidate(), severity: "P2", blocking: false, axes: ["A4"] }]);
+    const quote = "  return prices.sort();";
+    const evidence = { revision: "head", path: "src/prices.ts", startLine: 2, endLine: 2, quote } as const;
+    const replacement = analysis([
+      finding(quote, {
+        severity: "P2",
+        blocking: false,
+        axes: ["A4"],
+        title: "Prices sort lexicographically",
+        explanation: "The default sort places 10 before 2.",
+        action: "Pass a numeric comparator.",
+        evidence,
+        attribution: {
+          trigger: "A caller sorts prices [2, 10].",
+          before: "The price helper did not exist.",
+          after: "The helper returns [10, 2].",
+          causalPath: "The new sort compares string representations instead of numbers.",
+          anchors: [evidence],
+        },
+      }),
+    ]);
+    const countercheckTask: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "C1",
+                description: "C1",
+                assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+                inheritContext: "none",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview(
+      [
+        initialTask,
+        awaitCritics,
+        { text: original },
+        countercheckTask,
+        awaitCritics,
+        { text: replacement },
+        { text: original },
+      ],
+      (axis, toolResults, call, user) => {
+        if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+        if (toolResults.length > 0) return submitted;
+        if (!user?.includes("countercheck A6:1"))
+          return submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] });
+        return submit({
+          findings: [],
+          coverage: { "A6:1": "Counterchecked A6:1" },
+          limitations: [],
+          countercheck: {
+            candidate: "A6:1",
+            outcome: "refuted",
+            evidence: "The expression subtracts, so add(2, 0) returns 2 without dividing.",
+            residualImpact: "No zero-divisor failure.",
+          },
+        });
+      },
+      undefined,
+      undefined,
+      {
+        fixtureFiles: {
+          head: {
+            "src/new.ts": MOVED_SITE_NEW,
+            "src/prices.ts": `export function sortPrices(prices: number[]) {\n${quote}\n}\n`,
+          },
+        },
+      },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.terminalResults).not.toContain(result.resolve(replacement));
+    expect(result.terminalResults).toEqual([result.resolve(original)]);
+    expect(result.stdout).toBe(result.resolve(original));
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+  },
+  RUN_TIMEOUT,
+);
+
+const ledgerCandidate = finding("  return a - b;");
+const ledgerRestored = analysis([ledgerCandidate]);
+const ledgerOvermerged = analysis([{ ...ledgerCandidate, axes: ["A2", "A6"] }]);
+
+function runLedgerAxesRestoration(...repairs: string[]) {
+  const minor = finding("  return a - b;", { axes: ["A6"], severity: "P2", blocking: false });
+  const countercheckTask: Turn = {
+    tools: [
+      {
+        name: "task",
+        arguments: {
+          agent: "critic",
+          tasks: [
+            {
+              id: "C1",
+              description: "C1",
+              assignment: "countercheck A2:1\nReview axis A2. Countercheck.",
+              inheritContext: "none",
+            },
+          ],
+        },
+      },
+    ],
+  };
+  return runRealReview(
+    [initialTask, awaitCritics, { text: FINAL }, countercheckTask, awaitCritics, ...repairs.map((text) => ({ text }))],
+    (axis, toolResults, call, user) => {
+      if (axis !== "A2" && axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+      if (toolResults.length > 0) return submitted;
+      if (axis === "A2" && user?.includes("countercheck A2:1"))
+        return submit({
+          findings: [],
+          coverage: { A2: "Scripted countercheck." },
+          limitations: [],
+          countercheck: {
+            candidate: "A2:1",
+            outcome: "confirmed",
+            evidence: "Inspected the changed subtraction path.",
+            residualImpact: "The subtraction remains reachable.",
+          },
+        });
+      return submit({
+        findings: [axis === "A2" ? ledgerCandidate : minor],
+        coverage: { [axis]: "Scripted." },
+        limitations: [],
+      });
+    },
+  );
+}
+
+test.concurrent(
+  "#442 ledger axes: restoring only A2 succeeds without correction despite the matching A6 report",
+  async () => {
+    const result = await runLedgerAxesRestoration(ledgerRestored);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(ledgerRestored));
+    expect(result.terminalResults).toEqual([result.resolve(ledgerRestored)]);
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 ledger axes: repeated restoration with the nonblocking A6 axis fails closed",
+  async () => {
+    const result = await runLedgerAxesRestoration(ledgerOvermerged, ledgerOvermerged);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 ledger axes: adjudication and correction specify only the admitted A2 disposition",
+  async () => {
+    const result = await runLedgerAxesRestoration(ledgerOvermerged, ledgerRestored);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(ledgerRestored));
+    expect(result.terminalResults).toEqual([result.resolve(ledgerRestored)]);
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    for (const message of messages) {
+      expect(message).toContain("A2:1 axes=A2 severity=P1 blocking=true");
+      expect(message).not.toContain("A6");
+      expect(message).not.toContain("src/app.ts");
+      expect(message).not.toContain("return a - b;");
+      expect(message).not.toContain(ledgerCandidate.title);
+      expect(message).not.toContain(ledgerCandidate.explanation);
+      expect(message).not.toContain(ledgerCandidate.action);
+      expect(message).not.toContain("Inspected the changed subtraction path.");
+      expect(message).not.toContain("The subtraction remains reachable.");
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration steering: restore the confirmed site without unrelated changes and derive the verdict",
+  async () => {
+    const candidate = movedSiteNewCandidate();
+    const unrelated = movedSiteLibFinding("A2", { title: "Existing library trim", severity: "P2", blocking: false });
+    const restored = analysis([candidate]);
+    const result = await runMovedSiteRestoration(analysis([candidate, unrelated]), restored);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    const [request, correction] = steeringSent(result);
+    expect(request).toContain("A6:1");
+    expect(correction).not.toMatch(
+      /(?:restore|keep|retain|return to)[^.]*\b(?:(?:earlier|previous|original) verdict|APPROVED)\b/i,
+    );
+    expect(correction).toMatch(/\brestore\b[^.]*\bconfirmed\b/i);
+    expect(correction).toMatch(/\b(?:requested|A6:1)\b/i);
+    expect(correction).toMatch(/\b(?:exact|original|same)\b[^.]*\b(?:site|location|citation)\b/i);
+    expect(correction).toMatch(/severity/i);
+    expect(correction).toMatch(/blocking/i);
+    expect(correction).toMatch(/axes/i);
+    expect(correction).toMatch(
+      /(?:other|remaining|unrelated) findings?[^.]*(?:unchanged|identical)|do not change any other finding/i,
+    );
+    expect(correction).toMatch(/(?:derive|recompute|recalculate|update)[^.]*verdict/i);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration steering: an unresolved countercheck cannot authorize a return to approval",
+  async () => {
+    const result = await runMovedSiteRestoration(analysis([movedSiteLibFinding("A6")]), FINAL, "unresolved");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.terminalResults).toEqual([]);
+    expect(result.snapshot.outcome).toBe("error");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }, "adjudication"));
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "confirmed restoration site transfer",
+  async () => {
+    // Same claim and quote, but the pre-existing site moved in src/lib.ts rather than the confirmed new site.
+    const preExisting = analysis([movedSiteLibFinding("A6")]);
+    const result = await runMovedSiteRestoration(preExisting, preExisting);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(steeringSent(result)[0]).toContain("A6:1");
+    expect(steeringSent(result)[1]).toContain("changed the findings or verdict");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "original site after downgrade",
+  async () => {
+    // A is the original P1 blocking candidate at the newly added site.
+    const candidate = movedSiteNewCandidate();
+    // B corrects the citation to a valid pre-existing site and downgrades the candidate to P2.
+    const downgraded = movedSiteLibFinding("A6", { severity: "P2", blocking: false });
+    const restored = analysis([candidate]);
+    const countercheckTask: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "C1",
+                description: "C1",
+                assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+                inheritContext: "none",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview(
+      [
+        initialTask,
+        awaitCritics,
+        { text: analysis([downgraded]) },
+        countercheckTask,
+        awaitCritics,
+        { text: restored },
+        final,
+      ],
+      (axis, toolResults, call, user) => {
+        if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+        if (user?.includes("countercheck A6:1"))
+          return toolResults.length === 0
+            ? submit({
+                findings: [],
+                coverage: { "A6:1": "Counterchecked A6:1" },
+                limitations: [],
+                countercheck: {
+                  candidate: "A6:1",
+                  outcome: "confirmed",
+                  evidence: "Inspected the newly added trim path.",
+                  residualImpact: "The newly added unguarded trim remains reachable.",
+                },
+              })
+            : submitted;
+        return toolResults.length === 0
+          ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+          : submitted;
+      },
+      undefined,
+      undefined,
+      { fixtureFiles: MOVED_SITE_TRANSFER_FIXTURE },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+  },
+  RUN_TIMEOUT,
+);
+
+// #272-sdk: the fixture changes a caller that reaches an untouched failure site.
+const UNTOUCHED_SITE = "export function read(value: string | null): string {\n  return value!.trim();\n}\n";
+const UNTOUCHED_QUOTE = "  return value!.trim();";
+const CALLER_BASE =
+  'import { read } from "./lib.js";\nexport function run(input: string): string {\n  return read(input);\n}\n';
+const CALLER_HEAD =
+  'import { read } from "./lib.js";\nexport function run(input: string | null): string {\n  return read(input);\n}\n';
+const CALLER_QUOTE = "export function run(input: string | null): string {";
+const CALLER_CITATION = {
+  revision: "head",
+  path: "src/caller.ts",
+  startLine: 2,
+  endLine: 2,
+  quote: CALLER_QUOTE,
+} as const;
+const UNTOUCHED_FIXTURE: NonNullable<RunOptions["fixtureFiles"]> = {
+  base: { "src/lib.ts": UNTOUCHED_SITE, "src/caller.ts": CALLER_BASE },
+  head: { "src/caller.ts": CALLER_HEAD },
+};
+const untouchedCallerCandidate = () =>
+  finding(UNTOUCHED_QUOTE, {
+    evidence: { revision: "head", path: "src/lib.ts", startLine: 2, endLine: 2, quote: UNTOUCHED_QUOTE },
+    attribution: {
+      trigger: "run is called with null.",
+      before: "The unguarded dereference already exists in src/lib.ts.",
+      after: "run now forwards nullable input directly to read.",
+      causalPath: "The changed caller reaches the pre-existing failure site.",
+      anchors: [CALLER_CITATION],
+    },
+  });
+const attributionCheckTask = (digest: string): Turn => ({
+  tools: [
+    {
+      name: "task",
+      arguments: {
+        agent: "critic",
+        tasks: [
+          {
+            id: "AT1",
+            description: "AT1",
+            assignment: `attribution-check ${digest}\nReview axis A2. Independently verify the attribution witness.`,
+            inheritContext: "none",
+          },
+        ],
+      },
+    },
+  ],
+});
+const attributionCheckYield = (
+  options: { readonly witnessDigest?: string; readonly outcome?: "confirmed" | "refuted" } = {},
+): Turn =>
+  submit({
+    findings: [],
+    coverage: { "attribution-check": "Checked the attribution witness independently." },
+    limitations: [],
+    attributionCheck: {
+      ...(options.witnessDigest === undefined ? {} : { witnessDigest: options.witnessDigest }),
+      outcome: options.outcome ?? "confirmed",
+      evidence: [CALLER_CITATION],
+      rationale: "The changed caller forwards nullable input to the pre-existing dereference.",
+    },
+  });
+const untouchedCallerCritic =
+  (candidate: Finding, check: Turn): Critic =>
+  (axis, toolResults, call, user) => {
+    if (axis !== "A2") return yieldingCritic(axis, toolResults, call, user);
+    if (user?.includes("attribution-check ")) return toolResults.length === 0 ? check : submitted;
+    return toolResults.length === 0
+      ? submit({ findings: [candidate], coverage: { A2: "Scripted." }, limitations: [] })
+      : submitted;
+  };
+const attributionCheckRun = (resultText: string, digest: string): Turn[] => [
+  initialTask,
+  awaitCritics,
+  { text: resultText },
+  attributionCheckTask(digest),
+  awaitCritics,
+  { text: resultText },
+];
+
+test.concurrent(
+  "#272-sdk: an untouched failure reached by a changed caller is confirmed by a fresh attribution-check and handed off",
+  async () => {
+    const candidate = untouchedCallerCandidate();
+    const digest = attributionWitnessDigest(candidate);
+    const finalizedFinding = { ...candidate, hostConfirmation: [CALLER_CITATION] };
+    const finalized = analysis([finalizedFinding]);
+    const result = await runRealReview(
+      attributionCheckRun(analysis([candidate]), digest),
+      untouchedCallerCritic(candidate, attributionCheckYield({ witnessDigest: digest })),
+      undefined,
+      undefined,
+      { fixtureFiles: UNTOUCHED_FIXTURE },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(finalized));
+    expect(result.terminalResults).toEqual([result.resolve(finalized)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ attribution: 1 }));
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(steeringSent(result)[0]).toContain(`attribution-check ${digest}`);
+    expect(steeringSent(result)[0]).toContain("do not submit hostConfirmation");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272-sdk: a refuted fresh attribution-check removes the untouched failure instead of confirming it",
+  async () => {
+    const candidate = untouchedCallerCandidate();
+    const digest = attributionWitnessDigest(candidate);
+    const result = await runRealReview(
+      attributionCheckRun(analysis([candidate]), digest),
+      untouchedCallerCritic(candidate, attributionCheckYield({ witnessDigest: digest, outcome: "refuted" })),
+      undefined,
+      undefined,
+      { fixtureFiles: UNTOUCHED_FIXTURE },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ attribution: 1 }));
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.terminalResults).toEqual([result.stdout]);
+    expect(result.stdout).not.toContain("hostConfirmation");
+    const output = JSON.parse(result.stdout) as { verdict: string; findings: unknown[]; summary: string };
+    expect(output.verdict).toBe("APPROVED");
+    expect(output.findings).toEqual([]);
+    expect(output.summary).toContain("removed all 1 candidate finding(s) as pre-existing or unproven");
+  },
+  RUN_TIMEOUT,
+);
+
+const READ2_QUOTE = "  return  value!.trim();";
+
+function runRawQuoteRefutation(criticQuote: string) {
+  // Both quotes occur in head lines 2–5. Only the single-space quote at line 2 is checked.
+  const lib = `${UNTOUCHED_SITE}export function read2(value: string | null): string {\n${READ2_QUOTE}\n}\n`;
+  const site = untouchedCallerCandidate();
+  const coordinator = {
+    ...site,
+    title: "Nullable input reaches an unguarded trim",
+    explanation: "Calling trim on null throws.",
+    action: "Guard the input before trimming.",
+    evidence: { ...site.evidence, endLine: 5 },
+  };
+  const candidate = { ...coordinator, evidence: { ...coordinator.evidence, quote: criticQuote } };
+  const digest = attributionWitnessDigest(coordinator);
+  return runRealReview(
+    attributionCheckRun(analysis([coordinator]), digest),
+    untouchedCallerCritic(candidate, attributionCheckYield({ witnessDigest: digest, outcome: "refuted" })),
+    undefined,
+    undefined,
+    { fixtureFiles: { ...UNTOUCHED_FIXTURE, base: { ...UNTOUCHED_FIXTURE.base, "src/lib.ts": lib } } },
+  );
+}
+
+test.concurrent(
+  "#272 raw quote: refuting line 2 cannot approve an unrefuted line 5 blocker in the same range",
+  async () => {
+    const result = await runRawQuoteRefutation(READ2_QUOTE);
+    expect(result.terminalResults).toEqual([]);
+    expect(result.stdout).toBe("");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.snapshot.outcome).toBe("error");
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(steeringSent(result).join("\n")).toContain("A2:1");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272 raw quote: refuting the identical line 2 quote in the same range permits approval",
+  async () => {
+    const result = await runRawQuoteRefutation(UNTOUCHED_QUOTE);
+    expect(result.exitCode).toBe(0);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ attribution: 1 }));
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.terminalResults).toEqual([result.stdout]);
+    expect(JSON.parse(result.stdout)).toMatchObject({ verdict: "APPROVED", findings: [] });
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "duplicate witness transfer is rejected regardless of axes order",
+  async () => {
+    const baseCandidate = untouchedCallerCandidate();
+    const scenarios: readonly {
+      readonly axes: readonly string[];
+      readonly copy: (candidate: Finding) => Finding;
+    }[] = [
+      { axes: ["A2"], copy: (candidate) => candidate },
+      { axes: ["A2", "A3"], copy: (candidate) => ({ ...candidate, axes: [...candidate.axes].reverse() }) },
+    ];
+    for (const scenario of scenarios) {
+      const candidateA: Finding = { ...baseCandidate, axes: [...scenario.axes] };
+      const candidateB: Finding = {
+        ...candidateA,
+        attribution: {
+          ...candidateA.attribution,
+          anchors: [{ ...CALLER_CITATION, quote: "export function run(input: string): string {" }],
+        },
+      };
+      const digest = attributionWitnessDigest(candidateA);
+      const both = analysis([candidateA, candidateB]);
+      const result = await runRealReview(
+        [...attributionCheckRun(both, digest), { text: analysis([candidateA, scenario.copy(candidateA)]) }],
+        (axis, toolResults, call, user) =>
+          axis === "A2" && user?.includes("attribution-check ")
+            ? toolResults.length === 0
+              ? attributionCheckYield({ witnessDigest: digest, outcome: "refuted" })
+              : submitted
+            : yieldingCritic(axis, toolResults, call, user),
+        undefined,
+        undefined,
+        { fixtureFiles: UNTOUCHED_FIXTURE },
+      );
+      expectFailed(
+        result,
+        "Review attribution correction changed an unrelated finding or added a finding",
+        steered({ attribution: 2 }, "attribution"),
+      );
+      expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+      expect(steeringSent(result)[0]).toContain(`attribution-check ${digest}`);
+      expect(steeringSent(result)[1]).toContain("findings[1] as attribution_unproven (anchor_quote_mismatch)");
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272-sdk: a fresh attribution-check that omits its witness digest cannot confirm the finding",
+  async () => {
+    const candidate = untouchedCallerCandidate();
+    const digest = attributionWitnessDigest(candidate);
+    const result = await runRealReview(
+      attributionCheckRun(analysis([candidate]), digest),
+      untouchedCallerCritic(candidate, attributionCheckYield()),
+      undefined,
+      undefined,
+      { fixtureFiles: UNTOUCHED_FIXTURE },
+    );
+    expectFailed(
+      result,
+      "Unproven consequential finding cannot be filtered into an approval",
+      steered({ attribution: 1 }, "attribution"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272-sdk: a fresh attribution-check for a different witness digest cannot confirm the finding",
+  async () => {
+    const candidate = untouchedCallerCandidate();
+    const digest = attributionWitnessDigest(candidate);
+    const result = await runRealReview(
+      attributionCheckRun(analysis([candidate]), digest),
+      untouchedCallerCritic(candidate, attributionCheckYield({ witnessDigest: "f".repeat(64) })),
+      undefined,
+      undefined,
+      { fixtureFiles: UNTOUCHED_FIXTURE },
+    );
+    expectFailed(
+      result,
+      "Unproven consequential finding cannot be filtered into an approval",
+      steered({ attribution: 1 }, "attribution"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#272-sdk: a model-supplied hostConfirmation is rejected and never handed off",
+  async () => {
+    const candidate = untouchedCallerCandidate();
+    const forgedFinding = { ...candidate, hostConfirmation: [CALLER_CITATION] };
+    const forged = analysis([forgedFinding]);
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: forged }, { text: forged }, { text: forged }, { text: forged }],
+      untouchedCallerCritic(candidate, attributionCheckYield({ witnessDigest: attributionWitnessDigest(candidate) })),
+      undefined,
+      undefined,
+      { fixtureFiles: UNTOUCHED_FIXTURE },
+    );
+    expectFailed(
+      result,
+      "Review analysis result failed the host result check after 3 steering turns",
+      steered({ result_check: 3 }, "result_check"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(steeringSent(result)[0]).toContain("findings[0].hostConfirmation");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#1066-sdk: duplicate_policy is stripped so a later check task never cancels a running check child",
+  async () => {
+    const first = finding("  return a - b;", {
+      title: "first check candidate",
+      explanation: "The first candidate reports a subtraction.",
+    });
+    const second = finding("  return a - b;", {
+      title: "second check candidate",
+      explanation: "The second candidate reports another subtraction.",
+    });
+    let releaseFirst!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const initialWithDuplicatePolicy: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            spawnPlan: SPAWN_PLAN,
+            tasks: tasks.map((task) => ({ ...task, duplicate_policy: "supersede" })),
+          },
+        },
+      ],
+    };
+    const checkTask = (id: string, candidate: string, duplicatePolicy: boolean): Turn => ({
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id,
+                description: id,
+                assignment: `countercheck ${candidate}\nReview axis A2. Countercheck.`,
+                inheritContext: "none",
+                ...(duplicatePolicy ? { duplicate_policy: "supersede" } : {}),
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const countercheckYield = (candidate: string) => ({
+      findings: [],
+      coverage: { A2: "Scripted." },
+      limitations: [],
+      countercheck: {
+        candidate,
+        outcome: "refuted",
+        evidence: "Checked the candidate.",
+        residualImpact: "None.",
+      },
+    });
+    const result = await runRealReview(
+      [
+        initialWithDuplicatePolicy,
+        awaitCritics,
+        checkTask("C1", "A2:1", false),
+        checkTask("C2", "A2:2", true),
+        awaitCritics,
+        { text: FINAL },
+      ],
+      async (axis, toolResults, call, user) => {
+        if (axis === "A2") {
+          if (user?.includes("countercheck A2:1")) {
+            if (toolResults.length === 0) {
+              await firstStarted;
+              return submit(countercheckYield("A2:1"));
+            }
+            return submitted;
+          }
+          if (user?.includes("countercheck A2:2")) {
+            if (toolResults.length === 0) {
+              releaseFirst();
+              return submit(countercheckYield("A2:2"));
+            }
+            return submitted;
+          }
+          return toolResults.length === 0
+            ? submit({ findings: [first, second], coverage: { A2: "Scripted." }, limitations: [] })
+            : submitted;
+        }
+        return yieldingCritic(axis, toolResults, call, user);
+      },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(FINAL));
+    expect(result.terminalResults).toEqual([result.resolve(FINAL)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered());
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(8);
+    expect(criticStats(result).lifecycle).toMatchObject({
+      started: 8,
+      completed: 8,
+      aborted: 0,
+      failed: 0,
+    });
+  },
+  RUN_TIMEOUT,
+);
+
+// #272-sdk: a representative 12-finding critic submission stays inside the
+// ~20 KB guidance. The receipt preview is bounded, so the coordinator follows
+// the artifact path, re-reads line ranges past the inline cap, and the same
+// causal evidence reaches the 64 KiB handoff.
+const HIGH_FINDING_RECEIPT_SENTINEL = "causal-evidence-high-finding-receipt";
+const HIGH_FINDING_ARTIFACT = "agent://0-A1";
+const REPRESENTATIVE_FINDING_COUNT = 12;
+const CRITIC_SUBMISSION_GUIDANCE_BYTES = 20 * 1024;
+const REVIEW_HANDOFF_BUDGET_BYTES = 65_536;
+const representativeFinding = (index: number): Finding => {
+  const serial = String(index + 1).padStart(2, "0");
+  const high = index === 0;
+  const prefix = `Finding ${serial} records the changed return expression in src/app.ts and the reachable subtraction impact for representative submission sizing.`;
+  const detail =
+    " Representative detail: the changed return expression is reachable from the listed caller under the admitted head and base contract, with the same trigger and strongest guard checked.";
+  let explanation = prefix;
+  while (explanation.length < 1_000) explanation += detail;
+  explanation = explanation.slice(0, 1_000);
+  return finding("  return a - b;", {
+    severity: high ? "P0" : index % 3 === 0 ? "P2" : "P1",
+    title: `Representative high-finding receipt ${serial}`,
+    explanation,
+    action: `Restore addition for representative finding ${serial}.`,
+    blocking: true,
+    axes: [AXES[index % AXES.length]!],
+    attribution: {
+      trigger: `Caller ${serial} expects add to combine both arguments.`,
+      before: `Finding ${serial} did not subtract before the change.`,
+      after: `Finding ${serial} subtracts after the change.`,
+      causalPath: high
+        ? `${HIGH_FINDING_RECEIPT_SENTINEL}: caller ${serial} reaches the changed return expression.`
+        : `Caller ${serial} reaches the changed return expression and subtracts.`,
+      anchors: [{ revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a - b;" }],
+    },
+  });
+};
+
+/** Lines from a ranged read, dropping the read tool's continuation footer. */
+function artifactRangeLines(value: string): string[] {
+  const lines = value.split("\n");
+  while (
+    lines.length > 0 &&
+    (lines.at(-1) === "" || /^\[\d+ more lines in resource\. Use :\d+ to continue\]$/.test(lines.at(-1)!))
+  )
+    lines.pop();
+  return lines;
+}
+
+test.concurrent(
+  "#272-sdk: a 12-finding submission within 20 KB keeps its high-finding receipt and causal evidence through the 64 KiB handoff",
+  async () => {
+    const findings = Array.from({ length: REPRESENTATIVE_FINDING_COUNT }, (_, index) => representativeFinding(index));
+    const submission = { findings, coverage: { A1: "Scripted." }, limitations: [] };
+    const submissionBytes = Buffer.byteLength(JSON.stringify(submission), "utf8");
+    expect(findings).toHaveLength(REPRESENTATIVE_FINDING_COUNT);
+    expect(submissionBytes).toBeLessThanOrEqual(CRITIC_SUBMISSION_GUIDANCE_BYTES);
+    expect(submissionBytes).toBeGreaterThan(16 * 1024);
+
+    const finalText = analysis(findings);
+    const result = await runRealReview(
+      [
+        initialTask,
+        awaitCritics,
+        { tools: [{ name: "read", arguments: { path: HIGH_FINDING_ARTIFACT } }] },
+        { tools: [{ name: "read", arguments: { path: `${HIGH_FINDING_ARTIFACT}:1-100:raw` } }] },
+        { tools: [{ name: "read", arguments: { path: `${HIGH_FINDING_ARTIFACT}:101-200:raw` } }] },
+        { tools: [{ name: "read", arguments: { path: `${HIGH_FINDING_ARTIFACT}:201-300:raw` } }] },
+        { tools: [{ name: "read", arguments: { path: `${HIGH_FINDING_ARTIFACT}:301-400:raw` } }] },
+        { text: finalText },
+      ],
+      (axis, toolResults) =>
+        toolResults.length === 0
+          ? axis === "A1"
+            ? submit(submission)
+            : submit({ findings: [], coverage: { [axis]: "Scripted." } })
+          : submitted,
+    );
+    expectAdmitted(result, 0, null, failures(), steered(), finalText);
+
+    const coordinator = result.requests.filter((request) => !request.critic);
+    const awaitReceipt = coordinator[2]?.toolResults[1] ?? "";
+    expect(awaitReceipt).toContain(`Output: ${HIGH_FINDING_ARTIFACT}`);
+    expect(awaitReceipt).toContain("Preview truncated");
+
+    const finalToolResults = coordinator.at(-1)?.toolResults ?? [];
+    const artifactRead = finalToolResults[2] ?? "";
+    expect(artifactRead).toContain(HIGH_FINDING_RECEIPT_SENTINEL);
+    expect(artifactRead).toContain("elided");
+    const firstReadTitles = findings.filter((entry) => artifactRead.includes(entry.title)).length;
+    expect(firstReadTitles).toBeGreaterThan(0);
+    expect(firstReadTitles).toBeLessThan(REPRESENTATIVE_FINDING_COUNT);
+
+    const rangeReads = finalToolResults.slice(3, 7);
+    expect(rangeReads).toHaveLength(4);
+    const prettyText = JSON.stringify(submission, null, 2);
+    const prettyLines = prettyText.split("\n");
+    const requestedRanges = [
+      [1, 100],
+      [101, 200],
+      [201, 300],
+      [301, 400],
+    ] as const;
+    const restoredText = requestedRanges
+      .flatMap(([start, end], index) => {
+        const actualLines = artifactRangeLines(rangeReads[index] ?? "");
+        // A ranged read expands by one leading and three trailing context lines.
+        const expandedStart = Math.max(1, start - 1);
+        const expandedEnd = Math.min(prettyLines.length, end + 3);
+        expect(actualLines).toEqual(prettyLines.slice(expandedStart - 1, expandedEnd));
+        const requestedCount = Math.min(end, prettyLines.length) - start + 1;
+        const offset = start - expandedStart;
+        return actualLines.slice(offset, offset + requestedCount);
+      })
+      .join("\n");
+    expect(restoredText).toBe(prettyText);
+    expect(restoredText).toContain(HIGH_FINDING_RECEIPT_SENTINEL);
+    const restoredArtifact = JSON.parse(restoredText) as {
+      findings: Finding[];
+      coverage: Record<string, string>;
+      limitations: string[];
+    };
+    expect(restoredArtifact.findings).toHaveLength(REPRESENTATIVE_FINDING_COUNT);
+    expect(restoredArtifact.findings.map((entry) => entry.title)).toEqual(findings.map((entry) => entry.title));
+    expect(restoredArtifact.findings).toEqual(findings);
+    expect(restoredArtifact).toEqual(submission);
+
+    const handoff = result.terminalResults[0]!;
+    const handoffBytes = Buffer.byteLength(handoff, "utf8");
+    const resolvedFinal = result.resolve(finalText);
+    console.log(JSON.stringify({ findings: REPRESENTATIVE_FINDING_COUNT, submissionBytes, handoffBytes }));
+    expect(handoffBytes).toBeLessThanOrEqual(REVIEW_HANDOFF_BUDGET_BYTES);
+    expect(handoffBytes).toBe(Buffer.byteLength(resolvedFinal, "utf8"));
+    expect(handoff).toBe(resolvedFinal);
+    const retained = JSON.parse(handoff) as { findings: Finding[] };
+    expect(retained.findings).toHaveLength(REPRESENTATIVE_FINDING_COUNT);
+    expect(retained.findings).toEqual(findings);
+    expect(retained.findings[0]?.attribution.causalPath).toContain(HIGH_FINDING_RECEIPT_SENTINEL);
   },
   RUN_TIMEOUT,
 );

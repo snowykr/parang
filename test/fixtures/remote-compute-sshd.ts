@@ -364,7 +364,7 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
   const { createAgentReviewExecutor } = await import("../../src/runtime/agent-review-execution.js");
   const { gjcReviewPolicyDigest } = await import("../../src/runtime/gjc-review-session.js");
   const { canonicalizeJson } = await import("../../src/contracts/canonical.js");
-  const { nativeAnalysisDigest, parseNativeReviewAnalysis } = await import("../../src/review/analysis.js");
+  const { nativeAnalysisDigest, parseNativeReviewAnalysis, REVIEW_AXES } = await import("../../src/review/analysis.js");
   const { verifyReviewObjectGraph, runReviewObjectGit } = await import("../../src/runtime/review-object-transfer.js");
   const { sha256Hex } = await import("../../src/contracts/canonical.js");
   const runtimeRoot = join(root, "agent");
@@ -475,7 +475,7 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
       const graph = await verifyReviewObjectGraph({ gitDir, headSha: descriptor.headSha, baseSha: descriptor.baseSha });
       const quote = await runReviewObjectGit(gitDir, "show", `${descriptor.headSha}:value.ts`);
       const analysis = JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
         headSha: descriptor.headSha,
         baseSha: descriptor.baseSha,
         verdict: "APPROVED",
@@ -490,15 +490,19 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
             blocking: false,
             axes: ["A1"],
             evidence: { revision: "head", path: "value.ts", startLine: 1, endLine: 1, quote },
+            attribution: {
+              trigger: "The admitted head updates value.ts to export value = 2.",
+              before: "The admitted base exported value = 1 from value.ts.",
+              after: "The admitted head exports value = 2 from value.ts.",
+              causalPath: "The changed line in value.ts is both the reviewed behavior and the cited evidence.",
+              anchors: [{ revision: "head", path: "value.ts", startLine: 1, endLine: 1, quote }],
+            },
           },
         ],
         verification: ["Fetched and verified real immutable Git objects on the remote host."],
         limitations: ["Deterministic fixture provider, not a model review."],
         axes: Object.fromEntries(
-          ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
-            axis,
-            { verdict: "APPROVED", coverage: "Controlled integration coverage." },
-          ]),
+          REVIEW_AXES.map((axis) => [axis, { verdict: "APPROVED", coverage: "Controlled integration coverage." }]),
         ),
       });
       return {

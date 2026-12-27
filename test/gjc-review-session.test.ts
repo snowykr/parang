@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -9,15 +10,21 @@ import type { PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
 import type { CommandRequest } from "../src/github-user/types.js";
 import { StructuredLogger } from "../src/observability/logger.js";
+import { AttributionGateError } from "../src/review/attribution-gate.js";
+import { ChangeInventoryError } from "../src/review/change-inventory.js";
 import { renderFormalReview } from "../src/review/renderer.js";
 import { BUN_UNTRUSTED_CWD_ARGS, REVIEW_PROCESS_START_DIRECTORY } from "../src/runtime/bun-untrusted-cwd.js";
+import { REVIEW_ADJUDICATION_ERROR, ReviewAdjudicationError } from "../src/runtime/gjc-review-adjudication.js";
+import { REVIEW_CRITIC_EVIDENCE_ERROR } from "../src/runtime/gjc-review-evidence.js";
 import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "../src/runtime/gjc-review-policy.js";
 import {
   GJC_REVIEW_CRITIC,
+  GJC_REVIEW_FAILURE_KINDS,
   GJC_REVIEW_FAILURE_TAIL_CHARS,
   GJC_REVIEW_PROMPT,
   GJC_REVIEW_PROMPT_DIGEST,
   GJC_REVIEW_PROTOCOL,
+  type GjcReviewFailureKind,
   GjcReviewSessionConfigError,
   GjcReviewSessionExitError,
   type GjcReviewSessionInput,
@@ -34,6 +41,59 @@ import {
   renderCheckoutPolicyNotice,
 } from "../src/storage/repository-types.js";
 
+const EMPTY_GIT_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const FIXTURE_GIT_IDENTITY = "Parang Fixture <fixture@example.invalid> 1704067200 +0000";
+
+function fixtureCommitContent(parent: string | undefined, message: string): string {
+  return [
+    `tree ${EMPTY_GIT_TREE}`,
+    ...(parent === undefined ? [] : [`parent ${parent}`]),
+    `author ${FIXTURE_GIT_IDENTITY}`,
+    `committer ${FIXTURE_GIT_IDENTITY}`,
+    "",
+    message,
+    "",
+  ].join("\n");
+}
+
+function fixtureCommitSha(content: string): string {
+  return createHash("sha1")
+    .update(`commit ${Buffer.byteLength(content, "utf8")}\0`)
+    .update(content, "utf8")
+    .digest("hex");
+}
+
+const mergeBaseSha = fixtureCommitSha(fixtureCommitContent(undefined, "fixture merge base"));
+const base = fixtureCommitSha(fixtureCommitContent(mergeBaseSha, "fixture base"));
+const head = fixtureCommitSha(fixtureCommitContent(mergeBaseSha, "fixture head"));
+const repositoryId = "fixture";
+
+function reviewAttributionArgument(
+  headSha: string = head,
+  baseSha: string = base,
+  mergeBase: string = mergeBaseSha,
+): string {
+  return JSON.stringify({ repositoryId, headSha, baseSha, mergeBaseSha: mergeBase });
+}
+
+/** Writes the exact empty-tree commits the fixture SHAs name into this checkout. */
+function seedFixtureGitHistory(cwd: string): void {
+  const git = (args: readonly string[], stdin: string): string => {
+    const result = Bun.spawnSync(["git", ...args], { cwd, stdin: Buffer.from(stdin, "utf8") });
+    if (result.exitCode !== 0) throw new Error(`fixture git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+    return result.stdout.toString().trim();
+  };
+  if (git(["mktree"], "") !== EMPTY_GIT_TREE) throw new Error("fixture git mktree did not produce the empty tree");
+  for (const [content, expected] of [
+    [fixtureCommitContent(undefined, "fixture merge base"), mergeBaseSha],
+    [fixtureCommitContent(mergeBaseSha, "fixture base"), base],
+    [fixtureCommitContent(mergeBaseSha, "fixture head"), head],
+  ] as const) {
+    const written = git(["hash-object", "-w", "-t", "commit", "--stdin"], content);
+    if (written !== expected) throw new Error("fixture git commit hash drifted from the fixture identity");
+  }
+}
+
 async function withCheckout<T>(run: (cwd: string) => Promise<T>): Promise<T> {
   const root = await mkdtemp(join(tmpdir(), "parang-review-critic-test-"));
   const cwd = join(root, "checkout");
@@ -41,14 +101,28 @@ async function withCheckout<T>(run: (cwd: string) => Promise<T>): Promise<T> {
     await mkdir(cwd, { mode: 0o700 });
     await mkdir(join(root, "provider-state"), { mode: 0o700 });
     expect(Bun.spawnSync(["git", "init", "--quiet", cwd]).exitCode).toBe(0);
+    seedFixtureGitHistory(cwd);
     return await run(cwd);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 }
 
-const head = "a".repeat(40);
-const base = "b".repeat(40);
+function acceptedReviewResult(headSha: string, baseSha: string): string {
+  return JSON.stringify({
+    schemaVersion: 2,
+    headSha,
+    baseSha,
+    verdict: "APPROVED",
+    summary: "Read-only analysis completed.",
+    findings: [],
+    verification: ["Inspected the admitted revisions."],
+    limitations: [],
+    axes: Object.fromEntries(
+      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Inspected." }]),
+    ),
+  });
+}
 
 async function capture(commits: { headSha?: string; baseSha?: string } = {}): Promise<CommandRequest> {
   return withCheckout(async (cwd) => {
@@ -62,8 +136,10 @@ async function capture(commits: { headSha?: string; baseSha?: string } = {}): Pr
       agentDir: join(dirname(cwd), "provider-state"),
       preset: "review-low",
       pullRequestUrl: "https://github.com/acme/widget/pull/7",
+      repositoryId,
       headSha: commits.headSha ?? head,
       baseSha: commits.baseSha ?? base,
+      mergeBaseSha,
       readonlyContext: "Host-observed CI: passed.",
       environment: {
         PATH: "/usr/bin",
@@ -108,7 +184,7 @@ test("uses SDK subprocess transport with admitted commits, read-only context and
   expect(request.command).toMatch(/(?:^|\/)bwrap$/);
   // The process starts outside the checkout with Bun's cwd loaders disabled,
   // and is handed the checkout to change into after its imports.
-  expect(request.args.slice(-9)).toEqual([
+  expect(request.args.slice(-10)).toEqual([
     "--chdir",
     REVIEW_PROCESS_START_DIRECTORY,
     "--",
@@ -117,6 +193,7 @@ test("uses SDK subprocess transport with admitted commits, read-only context and
     fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
     "review-low",
     request.cwd!,
+    reviewAttributionArgument(),
   ]);
   expect(request.args).not.toContain("--unshare-pid");
   expect(request.args).not.toContain("--new-session");
@@ -176,7 +253,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       formatCompactContext: () => "",
       settings: { override: () => {} },
       prompt: async (prompt) => {
-        const axes = ["A1", "A2", "A3", "A4", "A5"];
+        const axes = ["A1", "A2", "A3", "A4", "A5", "A6"];
         listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
           agent: "critic", tasks: axes.map(id => ({ id, description: id, assignment: "Inspect admitted source", inheritContext: "none" })),
           spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic analysis required", independence: "No shared conclusions", expectedReceiptShape: "Structured findings", maxInlineTokens: 2000 },
@@ -184,12 +261,14 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
         for (const [index, axis] of axes.entries()) {
           const id = index + "-" + axis;
           handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "started", index: 0 });
-          handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [] } }] } } });
+          handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [], coverage: { [axis]: "Inspected." } } }] } } });
           handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "completed", index: 0 });
         }
         statuses = axes.map(() => "completed");
         const final = { role: "assistant", stopReason: "stop", content: [
-          { type: "text", text: JSON.stringify({ digest: createHash("sha256").update(prompt).digest("hex"),
+          { type: "text", text: JSON.stringify({
+            ...JSON.parse(${JSON.stringify(acceptedReviewResult(head, base))}),
+            digest: createHash("sha256").update(prompt).digest("hex"),
             searchModel: process.env.GJC_OPENAI_CODE_WEB_SEARCH_MODEL,
             credentialsPresent: ["GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "PARANG_DASHBOARD_PASSWORD", "GJC_UNRELATED_SETTING"].some(key => process.env[key] !== undefined),
             stdinTarget: (() => {
@@ -215,7 +294,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     const result = await runGjcReviewSession({
       ...sessionInput(cwd, async (request) => {
         expect(request.command).toMatch(/(?:^|\/)bwrap$/);
-        expect(request.args.slice(-9)).toEqual([
+        expect(request.args.slice(-10)).toEqual([
           "--chdir",
           REVIEW_PROCESS_START_DIRECTORY,
           "--",
@@ -224,6 +303,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
           fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
           "review-low",
           cwd,
+          reviewAttributionArgument(),
         ]);
         expect(request.args.every((argument) => Buffer.byteLength(argument) < 1_024)).toBeTrue();
         expect(request.signal).toBe(controller.signal);
@@ -259,6 +339,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     });
     expect(result).toEqual({
       stdout: JSON.stringify({
+        ...JSON.parse(acceptedReviewResult(head, base)),
         digest: sha256Hex(transportedPrompt),
         searchModel: "gpt-6-luna",
         credentialsPresent: false,
@@ -315,7 +396,7 @@ test("a broker-mode review child resolves startup auth from the host envelope, n
       const preload = join(cwd, "startup-auth-fixture.ts");
       await writeFile(preload, startupAuthProbePreload());
       const result = await runGjcReviewSession(sessionInput(cwd, reviewProcessWithPreload(preload)));
-      expect(result.stdout).toBe('{"schemaVersion":1}');
+      expect(result.stdout).toBe(acceptedReviewResult(head, base));
       const probe = JSON.parse(await readFile(join(cwd, "startup-auth-probe.json"), "utf8"));
       expect(probe).toEqual({
         fallbackResolved: false,
@@ -381,7 +462,7 @@ test("an id: credential pin bound to the configured broker store identity stays 
       const preload = join(cwd, "startup-auth-fixture.ts");
       await writeFile(preload, startupAuthProbePreload());
       const result = await runGjcReviewSession(sessionInput(cwd, reviewProcessWithPreload(preload)));
-      expect(result.stdout).toBe('{"schemaVersion":1}');
+      expect(result.stdout).toBe(acceptedReviewResult(head, base));
       const probe = JSON.parse(await readFile(join(cwd, "startup-auth-probe.json"), "utf8"));
       expect(probe).toEqual({
         fallbackResolved: false,
@@ -441,7 +522,7 @@ test("a local id: credential pin keeps the real provider store identity in the r
     const preload = join(cwd, "startup-auth-fixture.ts");
     await writeFile(preload, startupAuthProbePreload());
     const result = await runGjcReviewSession(sessionInput(cwd, reviewProcessWithPreload(preload)));
-    expect(result.stdout).toBe('{"schemaVersion":1}');
+    expect(result.stdout).toBe(acceptedReviewResult(head, base));
     const probe = JSON.parse(await readFile(join(cwd, "startup-auth-probe.json"), "utf8"));
     expect(probe).toEqual({
       fallbackResolved: false,
@@ -637,11 +718,28 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
 }, 30_000);
 
 test.each([
-  { args: [], diagnostic: "Expected review preset and checkout only" },
-  { args: ["review-low"], diagnostic: "Expected review preset and checkout only" },
-  { args: ["review-low", "legacy host prompt"], diagnostic: "host prompt must use stdin" },
-  { args: ["review-low", tmpdir(), "legacy host prompt"], diagnostic: "host prompt must use stdin" },
-  { args: ["review-low", tmpdir()], diagnostic: "Expected host prompt on stdin" },
+  { args: [], diagnostic: "Expected review preset, checkout and attribution metadata only" },
+  { args: ["review-low"], diagnostic: "Expected review preset, checkout and attribution metadata only" },
+  {
+    args: ["review-low", "legacy host prompt"],
+    diagnostic: "Expected review preset, checkout and attribution metadata only",
+  },
+  {
+    args: ["review-low", tmpdir()],
+    diagnostic: "Expected review preset, checkout and attribution metadata only",
+  },
+  {
+    args: ["review-low", tmpdir(), "legacy host prompt"],
+    diagnostic: "Review attribution metadata is not valid JSON",
+  },
+  {
+    args: ["review-low", tmpdir(), reviewAttributionArgument()],
+    diagnostic: "Expected host prompt on stdin",
+  },
+  {
+    args: ["review-low", tmpdir(), reviewAttributionArgument(), "legacy host prompt"],
+    diagnostic: "host prompt must use stdin",
+  },
 ])("SDK adapter rejects invalid input transport $args", async ({ args, diagnostic }) => {
   const result = await bunCommandRunner({
     command: process.execPath,
@@ -658,23 +756,55 @@ test.each([
 test("an SDK adapter without its provider state directory exits with the configuration status", async () => {
   const result = await bunCommandRunner({
     command: process.execPath,
-    args: [fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)), "review-low", tmpdir()],
+    args: [
+      fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
+      "review-low",
+      tmpdir(),
+      reviewAttributionArgument(),
+    ],
     env: {},
-    stdin: "host prompt",
+    stdin: `Admitted head: ${head}\nAdmitted base: ${base}\nhost prompt`,
   });
   expect(result.exitCode).toBe(REVIEW_CONFIG_EXIT_CODE);
   expect(result.stderr).toContain("Review SDK requires its dedicated provider state directory");
 });
 
+test.each([
+  { stage: "initial", start: "Use ONE initial task call", end: "\n2. Require each initial critic" },
+  { stage: "relaunch", start: "Put only the axes whose critic failed in one task call", end: "\n3. Reconcile" },
+])("#453 context contract for the $stage critic batch", async ({ start, end }) => {
+  const prompt = promptOf(await capture());
+  const from = prompt.indexOf(start);
+  const until = prompt.indexOf(end, from);
+  expect(from).toBeGreaterThanOrEqual(0);
+  expect(until).toBeGreaterThan(from);
+  const instructions = prompt.slice(from, until);
+  expect(instructions).toContain("explicit inheritContext none");
+  expect(instructions).toContain("Omit the top-level `context` key entirely, even when null or empty.");
+  expect(instructions).toContain("Put shared facts in each task's `assignment`.");
+});
+
 test("requires complete critic analysis and structured final JSON without external mutations or PR execution", async () => {
   const prompt = promptOf(await capture());
   expect(prompt).toContain("All substantive code analysis MUST be performed by critic subagents");
-  expect(prompt).toContain("exactly FIVE initial task subagents, all with agent critic");
-  expect(prompt).toContain("one distinct primary axis each: A1, A2, A3, A4 and A5");
+  expect(prompt).toContain("exactly SIX initial task subagents, all with agent critic");
+  expect(prompt).toContain("one distinct primary axis each: A1, A2, A3, A4, A5 and A6");
   expect(prompt).toContain("Wait for EVERY required critic to complete successfully");
-  expect(prompt).toContain("Use ONE initial task call with task IDs exactly A1, A2, A3, A4 and A5");
+  expect(prompt).toContain("Use ONE initial task call with task IDs exactly A1, A2, A3, A4, A5 and A6");
   expect(prompt).toContain("explicit inheritContext none on every task");
   expect(prompt).toContain("successful yield.result.data; prose-only completion is insufficient");
+  expect(prompt).toContain("at most about 20 KB JSON and 12 findings");
+  expect(prompt).toContain(
+    "An abbreviated receipt or a read result with omitted or truncated content is not completion evidence",
+  );
+  expect(prompt).toContain("Use the exact output ref the SDK provides");
+  expect(prompt).toContain(
+    "if needed finding bodies, citations, attribution, coverage or limitations are omitted, restore them with scoped line ranges and `:raw` on that same ref, taking care with nested selectors",
+  );
+  expect(prompt).toContain(
+    "If restoration is impossible, the submission is incomplete and the review cannot be approved",
+  );
+  expect(prompt).toContain("Never substitute separate analysis or construct arbitrary output paths");
   expect(prompt).toContain("A failed, aborted or paused critic task does not end the review");
   expect(prompt).toContain("relaunch that axis with a fresh critic task");
   expect(prompt).toContain("Put only the axes whose critic failed in one task call");
@@ -691,6 +821,7 @@ test("requires complete critic analysis and structured final JSON without extern
   expect(prompt).toContain("Return exactly one JSON object as the final assistant text");
   expect(prompt).toContain("No Markdown fences, prose outside JSON");
   expect(prompt).toContain("headSha and baseSha MUST exactly equal the admitted commits");
+  expect(prompt).toContain("Total final JSON must fit 65536 UTF-8 bytes");
   expect(prompt).toContain("host rejects invalid, noisy, incomplete and wrong-head results without publishing");
   expect(prompt).toContain("Do not execute PR code, tests, builds, package scripts, hooks or dependency installation");
   expect(prompt).toContain("NEVER publish, draft, edit, dismiss, approve or request changes on GitHub yourself");
@@ -701,7 +832,7 @@ test("requires complete critic analysis and structured final JSON without extern
 });
 
 // Prompt contracts below verify instructions, not empirical review quality or model behavior.
-test("requires independent five-axis coverage without shrinking evidence investigation", () => {
+test("requires independent six-axis coverage without shrinking evidence investigation", () => {
   expect(GJC_REVIEW_PROMPT).toContain(
     "Require each initial critic to submit its independent initial analysis before sharing conclusions with other critics",
   );
@@ -714,7 +845,7 @@ test("requires independent five-axis coverage without shrinking evidence investi
       "Necessary evidence investigation must not shrink to meet coordination or brevity targets",
     );
   }
-  for (const axis of ["A1", "A2", "A3", "A4", "A5"]) {
+  for (const axis of ["A1", "A2", "A3", "A4", "A5", "A6"]) {
     expect(GJC_REVIEW_PROMPT).toContain(`${axis} —`);
     expect(GJC_REVIEW_PROMPT).toContain(`"${axis}": {"verdict": "APPROVED", "coverage":`);
   }
@@ -734,10 +865,58 @@ test("bounds evidence followups without replacing independent adjudication or ap
     expect(instructions).toContain("incomplete mandatory evidence");
     expect(instructions).toContain("as approval or only an informational limitation");
   }
-  expect(GJC_REVIEW_PROMPT).toContain("successful analysis for all five axes, by the initial or a relaunched critic");
+  expect(GJC_REVIEW_PROMPT).toContain("successful analysis for all six axes, by the initial or a relaunched critic");
   expect(GJC_REVIEW_PROMPT).toContain("any necessary followups or counterchecks");
   expect(GJC_REVIEW_PROMPT).toContain("no publishable structured result is available and the host must fail closed");
   expect(GJC_REVIEW_PROMPT).toContain("Unavailable optional evidence may be an honest limitation");
+});
+
+test("pins the explicit fresh countercheck candidate-key and yield contract", () => {
+  for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
+    expect(instructions).toContain("Fresh countercheck contract");
+    expect(instructions).toContain("1-based position");
+    expect(instructions).toContain("final accepted successful critic yield `findings` array");
+    expect(instructions).toContain("superseded, failed or stale axis submissions never supply keys");
+    expect(instructions).toContain("`countercheck <axis>:<n>`");
+    expect(instructions).toContain("`countercheck A6:1`");
+    expect(instructions).toContain('`inheritContext: "none"`');
+    expect(instructions).toContain("`yield.result.data`");
+    expect(instructions).toContain(
+      '`yield.data.countercheck = {"candidate":"A6:1","outcome":"refuted"|"confirmed"|"unresolved","evidence":"...","residualImpact":"..."}`',
+    );
+    expect(instructions).toContain("must equal the requested key");
+    expect(instructions).toContain("`evidence` and `residualImpact` must be nonempty");
+    expect(instructions).toContain("material candidate (blocking, or severity P0/P1)");
+    expect(instructions).toContain("`refuted`");
+    expect(instructions).toContain("`confirmed` or `unresolved`");
+    expect(instructions).toContain("non-empty `coverage`");
+  }
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "For every material candidate (blocking, or severity P0/P1) proposed for omission or downgrade",
+  );
+  expect(GJC_REVIEW_PROMPT).toContain('launch a separate fresh critic task with `inheritContext: "none"`');
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "its assignment first line must be exactly `countercheck <axis>:<n>` naming the requested candidate key",
+  );
+  expect(GJC_REVIEW_PROMPT).toContain("Only `refuted` satisfies omission or downgrade");
+  expect(GJC_REVIEW_CRITIC).toContain("only `refuted` permits omission or downgrade");
+  expect(GJC_REVIEW_PROMPT).toContain("one candidate per task");
+  expect(GJC_REVIEW_PROMPT).toContain("generic submission, unrelated followup, failed or cancelled child");
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "Without `refuted`, retain the candidate at its submitted blocking/severity disposition",
+  );
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "A countercheck task never replaces or counts toward an axis's initial successful submission",
+  );
+  expect(GJC_REVIEW_CRITIC).toContain("whose first line is exactly `countercheck <axis>:<n>`");
+  expect(GJC_REVIEW_CRITIC).toContain(
+    "normal compact shape (`findings` array, non-empty `coverage`, optional `limitations`)",
+  );
+  expect(GJC_REVIEW_CRITIC).toContain(
+    "for a fresh `countercheck <axis>:<n>` assignment, add the required `yield.data.countercheck` object",
+  );
+  expect(GJC_REVIEW_CRITIC).toContain("names the counterchecked candidate scope rather than a new axis review");
+  expect(GJC_REVIEW_CRITIC).toContain("never replacing the initial axis submission");
 });
 
 test("requires actual lifecycle and downstream evidence while preserving immutable host-owned analysis", () => {
@@ -910,8 +1089,22 @@ function canonicalBody(sha: string, verdict: "APPROVED" | "CHANGES_REQUESTED" = 
     findings: [],
     verification: ["Inspected admitted revisions."],
     limitations: [],
-    axisCoverage: { A1: "Inspected", A2: "Inspected", A3: "Inspected", A4: "Inspected", A5: "Inspected" },
-    axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+    axisCoverage: {
+      A1: "Inspected",
+      A2: "Inspected",
+      A3: "Inspected",
+      A4: "Inspected",
+      A5: "Inspected",
+      A6: "Inspected",
+    },
+    axisVerdicts: {
+      A1: "APPROVED",
+      A2: "APPROVED",
+      A3: "APPROVED",
+      A4: "APPROVED",
+      A5: "APPROVED",
+      A6: "APPROVED",
+    },
     reviewedHeadSha: sha,
     baseSha: base,
     evidenceDigest: "e".repeat(64),
@@ -1126,8 +1319,10 @@ test("propagates unsuccessful GJC execution", async () => {
         agentDir: join(dirname(cwd), "provider-state"),
         preset: "all-astra",
         pullRequestUrl: "https://github.com/acme/widget/pull/7",
+        repositoryId,
         headSha: head,
         baseSha: base,
+        mergeBaseSha,
         readonlyContext: "Host-observed CI: passed.",
         environment: {},
       }),
@@ -1140,8 +1335,10 @@ test("propagates unsuccessful GJC execution", async () => {
         agentDir: join(dirname(cwd), "provider-state"),
         preset: "all-astra",
         pullRequestUrl: "https://github.com/acme/widget/pull/7",
+        repositoryId,
         headSha: head,
         baseSha: base,
+        mergeBaseSha,
         readonlyContext: "Host-observed CI: passed.",
         environment: {},
       }),
@@ -1153,8 +1350,10 @@ test("propagates unsuccessful GJC execution", async () => {
       agentDir: join(dirname(cwd), "provider-state"),
       preset: "all-astra",
       pullRequestUrl: "https://github.com/acme/widget/pull/7",
+      repositoryId,
       headSha: head,
       baseSha: base,
+      mergeBaseSha,
       readonlyContext: "Host-observed CI: passed.",
       environment: {},
     });
@@ -1164,20 +1363,162 @@ test("propagates unsuccessful GJC execution", async () => {
   });
 });
 
-/** Runs a review whose process fails with the given output, returning the thrown error and journal entries. */
+/** Capture a failed review in memory, using either fixed output or a child runner. */
 async function failedSessionJournal(
   cwd: string,
-  output: { readonly stdout: string; readonly stderr: string },
+  output: { readonly stdout: string; readonly stderr: string } | GjcReviewSessionInput["runner"],
+  diagnostics?: GjcReviewSessionInput["diagnostics"],
 ): Promise<{ readonly error: Error; readonly entries: readonly Record<string, unknown>[] }> {
   const lines: string[] = [];
   const logger = new StructuredLogger({ write: (line) => lines.push(line) });
   const error = await runGjcReviewSession({
-    ...sessionInput(cwd, async () => ({ exitCode: 1, ...output })),
+    ...sessionInput(cwd, typeof output === "function" ? output : async () => ({ exitCode: 1, ...output })),
+    ...(diagnostics ? { diagnostics } : {}),
     logger,
   }).catch((cause: unknown) => cause);
-  expect(error).toBeInstanceOf(Error);
-  return { error: error as Error, entries: lines.map((line) => JSON.parse(line) as Record<string, unknown>) };
+  if (!(error instanceof Error)) throw new Error("Expected review failure");
+  return { error, entries: lines.map((line) => JSON.parse(line) as Record<string, unknown>) };
 }
+
+test("#461 first tool task_shape rejection reaches the exit classifier through a real Bun child", async () => {
+  for (const scenario of ["task_shape", "prompt_error"] as const) {
+    await withCheckout(async (cwd) => {
+      const preload = join(cwd, "failure-fixture.ts");
+      await writeFile(preload, startupAuthProbePreload(scenario));
+      const diagnostic = createReviewDiagnosticStore({
+        workspaceRoot: dirname(cwd),
+        checkoutName: "checkout",
+        jobId: "job-1",
+        attemptId: "attempt-1",
+        headSha: head,
+        baseSha: base,
+        environment: {},
+      });
+      const { error, entries } = await failedSessionJournal(cwd, reviewProcessWithPreload(preload), {
+        executionPath: diagnostic.executionPath,
+        retainTerminalAnalysis: diagnostic.captureResult,
+        rejectTerminalResult: diagnostic.rejectTerminalResult,
+      });
+      expect(await Bun.file(join(cwd, "prompt-entered")).exists()).toBeTrue();
+      const snapshot = await Bun.file(diagnostic.executionPath).json();
+      const rejected = scenario === "task_shape";
+      expect(snapshot.criticEvidence.rejection === (rejected ? "task_shape" : null)).toBeTrue();
+      expect(snapshot.observedEvents).toBe(0);
+      expect(error instanceof GjcReviewSessionExitError && error.failureKind).toBe(
+        rejected ? "review_critic_evidence_error" : "unknown",
+      );
+      expect(JSON.stringify([snapshot, error.message, entries]).includes("TASK-ARG-CANARY")).toBeFalse();
+    });
+  }
+}, 60_000);
+
+for (const scenario of ["adjudication", "prompt_error"] as const) {
+  test(`#461 adjudication exit through a real Bun child: ${scenario}`, async () => {
+    await withCheckout(async (cwd) => {
+      const preload = join(cwd, "failure-fixture.ts");
+      await writeFile(preload, startupAuthProbePreload(scenario));
+      const run = reviewProcessWithPreload(preload);
+      let exitCode: number | null | undefined;
+      let stdoutBytes: number | undefined;
+      let namedLines = 0;
+      let genericLines = 0;
+      let promptFailure = false;
+      const { error } = await failedSessionJournal(cwd, async (request) => {
+        const result = await run(request);
+        exitCode = result.exitCode;
+        stdoutBytes = Buffer.byteLength(result.stdout);
+        promptFailure = result.stderr.includes("Synthetic prompt failure");
+        for (const line of Bun.stripANSI(result.stderr).split(/\r?\n/)) {
+          if (line === `${ReviewAdjudicationError.name}: ${REVIEW_ADJUDICATION_ERROR}`) namedLines++;
+          if (line === `error: ${REVIEW_ADJUDICATION_ERROR}`) genericLines++;
+        }
+        return result;
+      });
+      expect(await Bun.file(join(cwd, "prompt-entered")).exists()).toBeTrue();
+      if (scenario === "prompt_error") expect(promptFailure).toBeTrue();
+      expect(error.message.includes(REVIEW_ADJUDICATION_ERROR)).toBeFalse();
+      expect(error.message.includes("Synthetic prompt failure")).toBeFalse();
+      const failureKind = error instanceof GjcReviewSessionExitError && error.failureKind;
+      expect({ exitCode, stdoutBytes, namedLines, genericLines, failureKind }).toEqual({
+        exitCode: 1,
+        stdoutBytes: 0,
+        namedLines: scenario === "adjudication" ? 1 : 0,
+        genericLines: 0,
+        failureKind: scenario === "adjudication" ? "review_adjudication_error" : "unknown",
+      });
+    });
+  }, 60_000);
+}
+
+test("classifies a failed review only from exact fixed stderr lines after Bun ANSI stripping", async () => {
+  await withCheckout(async (cwd) => {
+    const cases: readonly (readonly [string, GjcReviewFailureKind])[] = [
+      [
+        `\u001b[0m\u001b[31m${ReviewAdjudicationError.name}\u001b[0m\u001b[2m:\u001b[0m \u001b[1m${REVIEW_ADJUDICATION_ERROR}\u001b[0m`,
+        "review_adjudication_error",
+      ],
+      [`error: ${REVIEW_CRITIC_EVIDENCE_ERROR}`, "review_critic_evidence_error"],
+      [
+        `${AttributionGateError.name}: Unproven consequential finding cannot be filtered into an approval`,
+        "attribution_gate_error",
+      ],
+      [`${ChangeInventoryError.name}: Pinned source snapshot could not be verified`, "change_inventory_error"],
+      ["error: Review session was aborted", "review_execution_error"],
+    ];
+    for (const [line, expected] of cases) {
+      const { error } = await failedSessionJournal(cwd, { stdout: "", stderr: `${line}\n` });
+      expect(error).toBeInstanceOf(GjcReviewSessionExitError);
+      expect((error as GjcReviewSessionExitError).failureKind).toBe(expected);
+    }
+  });
+});
+
+test("falls back to unknown for partial, stdout-only and model-like failure output without exposing it", async () => {
+  await withCheckout(async (cwd) => {
+    const providerKey = `sk-ant-api03-${"S".repeat(40)}`;
+    const modelText = "Model narrative must never become a failure classification";
+    const stderr = [
+      `\u001b[32mprefix ${ReviewAdjudicationError.name}: ${REVIEW_ADJUDICATION_ERROR}\u001b[0m`,
+      `${AttributionGateError.name}: Unproven consequential finding cannot be filtered into an approval extra`,
+      `error: ${REVIEW_CRITIC_EVIDENCE_ERROR} `,
+      `comment: ${ChangeInventoryError.name}: Pinned source snapshot could not be verified`,
+      `request headers: x-api-key=${providerKey}`,
+      "    at ProviderClient.send (provider.ts:12:3)",
+      modelText,
+    ].join("\n");
+    const { error } = await failedSessionJournal(cwd, { stdout: "", stderr });
+    expect(error).toBeInstanceOf(GjcReviewSessionExitError);
+    expect((error as GjcReviewSessionExitError).failureKind).toBe("unknown");
+    expect(error.message).toBe(
+      `GJC review session exited with code 1: ${JSON.stringify({ stderrBytes: Buffer.byteLength(stderr), stderrDigest: sha256Hex(stderr) })}`,
+    );
+    for (const sensitive of [providerKey, modelText, "ProviderClient.send", REVIEW_ADJUDICATION_ERROR])
+      expect(error.message).not.toContain(sensitive);
+
+    const stdoutOnly = await failedSessionJournal(cwd, {
+      stdout: `error: ${REVIEW_CRITIC_EVIDENCE_ERROR}\n`,
+      stderr: "",
+    });
+    expect((stdoutOnly.error as GjcReviewSessionExitError).failureKind).toBe("unknown");
+  });
+});
+
+test("keeps the config refusal boundary and defaults host-created exit errors to unknown", async () => {
+  expect(GJC_REVIEW_FAILURE_KINDS).toContain("unknown");
+  expect(new GjcReviewSessionExitError("host failure").failureKind).toBe("unknown");
+  expect(new GjcReviewSessionExitError("host failure", "model text" as never).failureKind).toBe("unknown");
+  await withCheckout(async (cwd) => {
+    const refused = runGjcReviewSession({
+      ...sessionInput(cwd, async () => ({
+        exitCode: REVIEW_CONFIG_EXIT_CODE,
+        stdout: "",
+        stderr: `${ReviewAdjudicationError.name}: ${REVIEW_ADJUDICATION_ERROR}\n`,
+      })),
+    });
+    await expect(refused).rejects.toBeInstanceOf(GjcReviewSessionConfigError);
+    await expect(refused).rejects.not.toBeInstanceOf(GjcReviewSessionExitError);
+  });
+});
 
 test("SDK failure keeps a size-and-digest error and journals a bounded, redacted stderr tail", async () => {
   await withCheckout(async (cwd) => {
@@ -1298,7 +1639,7 @@ process.on("exit", () => writeFileSync("./environment-probe.json", JSON.stringif
         return withFixtures({ ...request, args });
       }),
     );
-    expect(result.stdout).toBe('{"schemaVersion":1}');
+    expect(result.stdout).toBe(acceptedReviewResult(head, base));
     // The host fixtures ran, so the process really started in this checkout.
     expect(JSON.parse(await readFile(join(cwd, "environment-probe.json"), "utf8"))).toEqual({
       atStart: { canary: null, proxy: null },
@@ -1390,8 +1731,10 @@ function sessionInput(cwd: string, runner: GjcReviewSessionInput["runner"]): Gjc
     agentDir: join(dirname(cwd), "provider-state"),
     preset: "review-low",
     pullRequestUrl: "https://github.com/acme/widget/pull/7",
+    repositoryId,
     headSha: head,
     baseSha: base,
+    mergeBaseSha,
     readonlyContext: "Host-observed CI: passed.",
     environment: {},
   };
@@ -1414,9 +1757,11 @@ function reviewProcessWithPreload(preload: string): GjcReviewSessionInput["runne
  * The pinned SDK bootstraps startup auth with
  * `options.startupAuthConfig ?? resolveStartupAuthConfig(agentDir)`. This
  * fixture keeps that exact expression so the child proves which authority it
- * actually used, then emits one accepted five-axis critic cohort.
+ * actually used. By default it emits one accepted six-axis critic cohort.
  */
-function startupAuthProbePreload(): string {
+function startupAuthProbePreload(
+  scenario: "accepted" | "task_shape" | "prompt_error" | "adjudication" = "accepted",
+): string {
   return `import { mock } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1462,7 +1807,20 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       formatCompactContext: () => "",
       settings: { override: () => {} },
       prompt: async () => {
-        const axes = ["A1", "A2", "A3", "A4", "A5"];
+        const scenario = ${JSON.stringify(scenario)};
+        if (scenario !== "accepted") writeFileSync(join(process.cwd(), "prompt-entered"), "1");
+        if (scenario === "prompt_error") throw new Error("Synthetic prompt failure");
+        if (scenario === "adjudication") {
+          const { ReviewAdjudicationError } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-adjudication.ts", import.meta.url)))});
+          throw new ReviewAdjudicationError("countercheck_incomplete");
+        }
+        if (scenario === "task_shape") {
+          listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
+            agent: "critic", tasks: [{ id: "A1", assignment: ["TASK", "ARG", "CANARY"].join("-") }],
+          } });
+          return;
+        }
+        const axes = ["A1", "A2", "A3", "A4", "A5", "A6"];
         listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
           agent: "critic", tasks: axes.map(id => ({ id, description: id, assignment: "Inspect admitted source", inheritContext: "none" })),
           spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic analysis required", independence: "No shared conclusions", expectedReceiptShape: "Structured findings", maxInlineTokens: 2000 },
@@ -1470,11 +1828,11 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
         for (const [index, axis] of axes.entries()) {
           const id = index + "-" + axis;
           handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "started", index: 0 });
-          handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [] } }] } } });
+          handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [], coverage: { [axis]: "Inspected." } } }] } } });
           handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "completed", index: 0 });
         }
         statuses = axes.map(() => "completed");
-        const final = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "{\\"schemaVersion\\":1}" }] };
+        const final = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: ${JSON.stringify(acceptedReviewResult(head, base))} }] };
         session.state.messages.push(final);
         listener({ type: "message_end", message: final });
       },

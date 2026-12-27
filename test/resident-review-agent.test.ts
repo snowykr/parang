@@ -820,7 +820,9 @@ test("direct capacity bounds prepared snapshots independently of the execution l
   });
   const preparations: string[] = [];
   const executions: string[] = [];
-  const attempts = ["capacity-first", "capacity-second", "capacity-third"].map(directDescriptor);
+  const attempts = ["capacity-first", "capacity-second", "capacity-third", "capacity-fourth", "capacity-fifth"].map(
+    directDescriptor,
+  );
   const identities = attempts.map((d) => ({
     attemptId: d.attemptId,
     descriptorDigest: reviewAttemptDescriptorDigest(d),
@@ -847,15 +849,15 @@ test("direct capacity bounds prepared snapshots independently of the execution l
       descriptorDigest: identities[index]!.descriptorDigest,
     });
   try {
-    for (const index of [0, 1]) {
+    for (const index of [0, 1, 2, 3]) {
       prepare(index);
       expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identities[index]! });
     }
     expect(executions).toEqual([]);
-    prepare(2);
-    expect(await f.peer.next("direct_busy")).toEqual({ version: 1, type: "direct_busy", ...identities[2]! });
+    prepare(4);
+    expect(await f.peer.next("direct_busy")).toEqual({ version: 1, type: "direct_busy", ...identities[4]! });
     expect(f.peer.socket.destroyed).toBe(false);
-    expect(preparations).toEqual([attempts[0]!.attemptId, attempts[1]!.attemptId]);
+    expect(preparations).toEqual(attempts.slice(0, 4).map((d) => d.attemptId));
 
     f.peer.send({
       version: 1,
@@ -864,8 +866,8 @@ test("direct capacity bounds prepared snapshots independently of the execution l
       descriptorDigest: identities[0]!.descriptorDigest,
     });
     expect(await f.peer.next("start_ack")).toMatchObject({ ...identities[0], state: "running" });
-    prepare(2);
-    expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identities[2]! });
+    prepare(4);
+    expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identities[4]! });
     expect(preparations).toEqual(attempts.map((d) => d.attemptId));
     expect(executions).toEqual([attempts[0]!.attemptId]);
   } finally {
@@ -2345,17 +2347,17 @@ test("preparing reserves once and only its first exact start launches", async ()
     expect(journal.prepare(d, 1, "agent-1").attempt.state).toBe("preparing");
     expect(journal.prepare(d, 1, "agent-1").replayed).toBe(true);
     expect(journal.occupied(d.environmentId)).toBe(1);
-    // Preparation is bounded per repository, independently of the single execution lane.
-    const second = { ...d, attemptId: "second" };
-    expect(journal.prepare(second, 1, "agent-1").replayed).toBe(false);
-    expect(() => journal.prepare({ ...d, attemptId: "third" }, 1, "agent-1")).toThrow("capacity exhausted");
+    // Preparation is bounded by the host total, independently of the single execution lane.
+    const prepared = [d, { ...d, attemptId: "second" }, { ...d, attemptId: "third" }, { ...d, attemptId: "fourth" }];
+    for (const item of prepared.slice(1)) expect(journal.prepare(item, 1, "agent-1").replayed).toBe(false);
+    expect(() => journal.prepare({ ...d, attemptId: "fifth" }, 1, "agent-1")).toThrow("capacity exhausted");
     expect(() => journal.start(d, 1, Date.now(), "agent-1")).toThrow("has not entered its owner");
-    for (const item of [d, second])
+    for (const item of prepared)
       journal.enterPreparation(item.attemptId, reviewAttemptDescriptorDigest(item), "agent-1");
     expect(journal.start(d, 1, Date.now(), "agent-1").replayed).toBe(false);
     expect(journal.start(d, 1, Date.now(), "agent-1").replayed).toBe(true);
     expect(journal.get(d.attemptId)?.state).toBe("running");
-    expect(() => journal.start(second, 1, Date.now(), "agent-1")).toThrow("free lane");
+    expect(() => journal.start(prepared[1]!, 1, Date.now(), "agent-1")).toThrow("free lane");
   } finally {
     journal.close();
   }
@@ -4336,14 +4338,17 @@ for (const checkpoint of [
       await f.close();
       const d = descriptor();
       const analysis = JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
         headSha: d.headSha,
         baseSha: d.baseSha,
+        verdict: "APPROVED",
         summary: "Controlled terminal candidate, not published",
         findings: [],
         verification: [],
         limitations: [],
-        axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+        axes: Object.fromEntries(
+          ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "fixture" }]),
+        ),
       });
       expect(parseNativeReviewAnalysis(analysis, d.headSha, d.baseSha).verdict).toBe("APPROVED");
       const script = `
@@ -5662,14 +5667,17 @@ test("authorization expiry preserves usable analysis already retained before dra
   const { nativeAnalysisDigest, parseNativeReviewAnalysis } = await import("../src/review/analysis.js");
   const d = descriptor();
   const analysis = JSON.stringify({
-    schemaVersion: 1,
+    schemaVersion: 2,
     headSha: d.headSha,
     baseSha: d.baseSha,
+    verdict: "APPROVED",
     summary: "Usable retained analysis",
     findings: [],
     verification: [],
     limitations: [],
-    axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+    axes: Object.fromEntries(
+      ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "fixture" }]),
+    ),
   });
   const result = {
     category: "analysis_completed" as const,
@@ -6063,14 +6071,17 @@ for (const scenario of [
       const operatorStop = scenario === "operator-stop" || scenario.startsWith("checkpoint-stop-");
       const diagnosticScenario = scenario.startsWith("diagnostic-") || (checkpointScenario && !operatorStop);
       const validAnalysis = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         headSha,
         baseSha,
+        verdict: "APPROVED",
         summary: "Reviewed",
         findings: [],
         verification: [],
         limitations: [],
-        axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+        axes: Object.fromEntries(
+          ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "fixture" }]),
+        ),
       };
       // #380: a valid terminal handoff whose analysis the worker rejects at the parse boundary.
       const wrongSha = "d".repeat(headSha.length);
@@ -6085,7 +6096,7 @@ for (const scenario of [
               : scenario === "diagnostic-head-rejected"
                 ? JSON.stringify({ ...validAnalysis, headSha: wrongSha })
                 : scenario === "diagnostic-invalid-result"
-                  ? JSON.stringify({ ...validAnalysis, schemaVersion: 2 })
+                  ? JSON.stringify({ ...validAnalysis, schemaVersion: 1 })
                   : JSON.stringify(validAnalysis);
       const expectedDiagnostic: Partial<Record<typeof scenario, string>> = {
         "diagnostic-success": "",
@@ -6290,14 +6301,20 @@ for (const scenario of [
           expect(await Bun.file(`${diagnosticPath}.tmp`).exists()).toBeFalse();
           expect(result.result.analysis).toBe(
             JSON.stringify({
-              schemaVersion: 1,
+              schemaVersion: 2,
               headSha,
               baseSha,
+              verdict: "APPROVED",
               summary: "Reviewed",
               findings: [],
               verification: [],
               limitations: [],
-              axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+              axes: Object.fromEntries(
+                ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [
+                  axis,
+                  { verdict: "APPROVED", coverage: "fixture" },
+                ]),
+              ),
             }),
           );
           expect(result.resultDigest).toBe(reviewAgentResultDigest(result.result));

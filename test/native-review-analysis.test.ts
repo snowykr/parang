@@ -21,7 +21,7 @@ const noFile = async (): Promise<string> => {
 };
 const marker = `<!-- parang:pub.v2:${"c".repeat(64)} -->`;
 const fixture = () => ({
-  schemaVersion: 1,
+  schemaVersion: 2,
   headSha: head,
   baseSha: base,
   verdict: "APPROVED",
@@ -30,7 +30,7 @@ const fixture = () => ({
   verification: ["Inspected exact-head tests; did not execute PR code."],
   limitations: ["CI unavailable."],
   axes: Object.fromEntries(
-    ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+    ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [
       axis,
       { verdict: "APPROVED", coverage: `${axis}: source and consumers inspected.` },
     ]),
@@ -44,6 +44,21 @@ const finding = () => ({
   blocking: true,
   axes: ["A2"],
   evidence: { revision: "head", path: "src/handler.ts", startLine: 2, endLine: 2, quote: "update();" },
+  attribution: {
+    trigger: "An unauthorized caller updates the changed handler.",
+    before: "The handler rejected the update before this change.",
+    after: "The handler calls update() without checking ownership.",
+    causalPath: "The ownership guard is removed from the changed handler.",
+    anchors: [
+      {
+        revision: "head",
+        path: "src/handler.ts",
+        startLine: 2,
+        endLine: 2,
+        quote: "- if (!owner) return;",
+      },
+    ],
+  },
 });
 function parse(value: unknown) {
   return parseNativeReviewAnalysis(JSON.stringify(value), head, base);
@@ -143,7 +158,7 @@ const REJECTIONS: Record<ReviewResultErrorCode, readonly (readonly [stdout: stri
     [json({ ...fixture(), headSha: "d".repeat(40), summary: undefined }), "headSha"],
   ],
   schema_version: [
-    [json({ ...fixture(), schemaVersion: 2 }), "schemaVersion"],
+    [json({ ...fixture(), schemaVersion: 1 }), "schemaVersion"],
     [json(without(fixture(), "schemaVersion")), "schemaVersion"],
   ],
   not_list: [
@@ -183,7 +198,7 @@ const REJECTIONS: Record<ReviewResultErrorCode, readonly (readonly [stdout: stri
   blocking: [[json(withFinding({ blocking: "yes" })), "findings[0].blocking"]],
   axes_empty: [[json(withFinding({ axes: [] })), "findings[0].axes"]],
   axis_unknown: [
-    [json(withFinding({ axes: ["A6"] })), "findings[0].axes[0]"],
+    [json(withFinding({ axes: ["A7"] })), "findings[0].axes[0]"],
     [json(withFinding({ axes: ["A2", "a3"] })), "findings[0].axes[1]"],
   ],
   evidence_revision: [[json(withEvidence({ revision: "HEAD" })), "findings[0].evidence.revision"]],
@@ -340,7 +355,7 @@ test("ignores keys the schema does not name", () => {
       body: "model-controlled review",
       marker,
       notes: [],
-      axes: { ...extra.axes, A2: { ...extra.axes.A2, notes: "x" }, A6: { verdict: "APPROVED", coverage: "x" } },
+      axes: { ...extra.axes, A2: { ...extra.axes.A2, notes: "x" }, A7: { verdict: "APPROVED", coverage: "x" } },
     }),
     perfect,
   );
@@ -672,13 +687,21 @@ test("formal and native rendering require no presentation identity and share the
     findings: [],
     verification: [],
     limitations: [],
-    axisCoverage: { A1: "Reviewed", A2: "Reviewed", A3: "Reviewed", A4: "Reviewed", A5: "Reviewed" },
+    axisCoverage: {
+      A1: "Reviewed",
+      A2: "Reviewed",
+      A3: "Reviewed",
+      A4: "Reviewed",
+      A5: "Reviewed",
+      A6: "Reviewed",
+    },
     axisVerdicts: {
       A1: analysis.verdict,
       A2: analysis.verdict,
       A3: analysis.verdict,
       A4: analysis.verdict,
       A5: analysis.verdict,
+      A6: analysis.verdict,
     },
     reviewedHeadSha: head,
     baseSha: base,
@@ -881,8 +904,22 @@ test("shared renderer fails closed for oversized findings without disposition me
       ],
       verification: [],
       limitations: [],
-      axisCoverage: { A1: "Reviewed", A2: "Reviewed", A3: "Reviewed", A4: "Reviewed", A5: "Reviewed" },
-      axisVerdicts: { A1: "APPROVED", A2: "CHANGES_REQUESTED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+      axisCoverage: {
+        A1: "Reviewed",
+        A2: "Reviewed",
+        A3: "Reviewed",
+        A4: "Reviewed",
+        A5: "Reviewed",
+        A6: "Reviewed",
+      },
+      axisVerdicts: {
+        A1: "APPROVED",
+        A2: "CHANGES_REQUESTED",
+        A3: "APPROVED",
+        A4: "APPROVED",
+        A5: "APPROVED",
+        A6: "APPROVED",
+      },
       reviewedHeadSha: head,
       baseSha: base,
       evidenceDigest: sha256Hex("evidence"),
@@ -1007,7 +1044,7 @@ test("a private key marker in one field cannot make the publication boundary era
       evidence: { ...finding().evidence, quote: `quote ${opening}` },
     },
   ];
-  for (const axis of ["A1", "A2", "A3", "A4", "A5"]) everywhere.axes[axis]!.coverage = `Coverage ${opening}`;
+  for (const axis of ["A1", "A2", "A3", "A4", "A5", "A6"]) everywhere.axes[axis]!.coverage = `Coverage ${opening}`;
   everywhere.limitations = [`Limitation ${opening}`, "Closing -----END RSA PRIVATE KEY----- marker."];
   const everywhereBody = renderNativeReview(parse(everywhere), sha256Hex("evidence"), marker, []);
   expect(everywhereBody).not.toContain("BEGIN RSA PRIVATE KEY");
@@ -1021,4 +1058,347 @@ test("a private key marker in one field cannot make the publication boundary era
   expect(truncatedBody).not.toContain("b3BlbnNzaC1rZXktdjEA");
   expect(truncatedBody).toContain("redacted private key");
   expect(redactCredentialMaterial(truncatedBody)).toBe(truncatedBody);
+});
+
+// #442: schema v2 adds the independent A6 axis and causal attribution to every finding.
+const v2Axes = ["A1", "A2", "A3", "A4", "A5", "A6"] as const;
+
+function v2Fixture() {
+  return {
+    schemaVersion: 2,
+    headSha: head,
+    baseSha: base,
+    verdict: "APPROVED",
+    summary: "No verified blocking defects.",
+    findings: [] as unknown[],
+    verification: ["Inspected exact-head tests; did not execute PR code."],
+    limitations: ["CI unavailable."],
+    axes: Object.fromEntries(
+      v2Axes.map((axis) => [axis, { verdict: "APPROVED", coverage: `${axis}: source and consumers inspected.` }]),
+    ),
+  };
+}
+
+function v2Finding() {
+  return {
+    severity: "P2",
+    title: "Missing guard",
+    explanation: "The changed handler permits the operation before checking ownership.",
+    action: "Validate ownership before changing state.",
+    blocking: true,
+    axes: ["A2"],
+    evidence: {
+      revision: "head" as const,
+      path: "src/handler.ts",
+      startLine: 2,
+      endLine: 2,
+      quote: "update();",
+    },
+    attribution: {
+      trigger: "An unauthorized caller invokes the changed handler.",
+      before: "The handler rejected the call before this change.",
+      after: "The handler reaches update() without checking ownership.",
+      causalPath: "The security guard is deleted from the handler path.",
+      anchors: [
+        {
+          revision: "head" as const,
+          path: "src/handler.ts",
+          startLine: 2,
+          endLine: 2,
+          quote: "- if (!owner) return;",
+        },
+      ],
+    },
+  };
+}
+
+function expectParseRejection(value: unknown, code: ReviewResultErrorCode, path: string) {
+  const checked = checkNativeReviewAnalysis(json(value), head, base);
+  if (!("error" in checked)) throw new Error("expected rejection");
+  expect({ code: checked.error.code, path: checked.error.path }).toEqual({ code, path });
+  expect(() => parse(value)).toThrow(checked.error);
+}
+
+test("#442 parses a v2 result with six approved axes including A6", () => {
+  const result = parse(v2Fixture());
+  expect(result.schemaVersion).toBe(2);
+  expect(result.verdict).toBe("APPROVED");
+  expect(Object.keys(result.axes)).toEqual(["A1", "A2", "A3", "A4", "A5", "A6"]);
+  expect(result.axes.A6).toEqual({ verdict: "APPROVED", coverage: "A6: source and consumers inspected." });
+});
+
+test("#442 flips only A6 and the overall verdict for an A6-only blocking finding", () => {
+  const value = v2Fixture();
+  value.findings = [{ ...v2Finding(), axes: ["A6"] }];
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A6!.verdict = "CHANGES_REQUESTED";
+  const result = parse(value);
+  expect(result.verdict).toBe("CHANGES_REQUESTED");
+  expect(result.findings).toHaveLength(1);
+  expect(result.findings[0]!.axes).toEqual(["A6"]);
+  expect(result.axes.A6!.verdict).toBe("CHANGES_REQUESTED");
+  for (const axis of ["A1", "A2", "A3", "A4", "A5"] as const) expect(result.axes[axis].verdict).toBe("APPROVED");
+  expect(renderNativeReview(result, sha256Hex("evidence"), marker, [])).toContain(
+    "| A6. Product Experience & Usability | CHANGES_REQUESTED |",
+  );
+
+  const nonBlocking = v2Fixture();
+  nonBlocking.findings = [{ ...v2Finding(), axes: ["A6"], blocking: false }];
+  const approved = parse(nonBlocking);
+  expect(approved.verdict).toBe("APPROVED");
+  expect(approved.axes.A6!.verdict).toBe("APPROVED");
+});
+
+test("#442 rejects unknown or missing v2 axes while keeping duplicate finding axes normalized", () => {
+  const unknown = v2Fixture();
+  unknown.findings = [{ ...v2Finding(), blocking: false, axes: ["A7"] }];
+  expectParseRejection(unknown, "axis_unknown", "findings[0].axes[0]");
+
+  const missing = v2Fixture();
+  delete (missing.axes as Record<string, unknown>).A6;
+  expectParseRejection(missing, "missing_field", "axes.A6");
+
+  const duplicated = v2Fixture();
+  duplicated.findings = [{ ...v2Finding(), blocking: false, axes: ["A6", "A6"] }];
+  expect(parse(duplicated).findings[0]!.axes).toEqual(["A6"]);
+});
+
+test("#442 rejects a v1 five-axis result for new publication", () => {
+  const legacy = {
+    ...fixture(),
+    schemaVersion: 1,
+    axes: Object.fromEntries(
+      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+        axis,
+        { verdict: "APPROVED", coverage: `${axis}: source and consumers inspected.` },
+      ]),
+    ),
+  };
+  expectParseRejection(legacy, "schema_version", "schemaVersion");
+});
+
+test("#442 renders six axis rows including A6 Product Experience & Usability", () => {
+  const value = v2Fixture();
+  value.axes.A6!.coverage = "A6: traced the user journey.";
+  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, []);
+  const axisSection = body.slice(body.indexOf("## Axis Coverage"), body.indexOf("## Limitations"));
+  const rows = axisSection.split("\n").filter((line) => /^\| A[1-6]\./.test(line));
+  expect(rows).toHaveLength(6);
+  expect(rows.map((line) => line.split("|")[1]!.trim())).toEqual([
+    "A1. Intent / Policy / Contract",
+    "A2. Architecture / Correctness / Failure",
+    "A3. Security / Privacy / Trust",
+    "A4. Verification / Tests / CI",
+    "A5. Context / Compatibility / Platform",
+    "A6. Product Experience & Usability",
+  ]);
+  expect(rows.at(-1)).toBe("| A6. Product Experience & Usability | APPROVED | A6: traced the user journey. |");
+});
+
+test("#442 preserves v2 attribution and anchors alongside existing evidence", () => {
+  const value = v2Fixture();
+  value.findings = [{ ...v2Finding(), blocking: false }];
+  const result = parse(value);
+  expect(result.findings[0]!.evidence).toEqual(v2Finding().evidence);
+  expect(result.findings[0]!.attribution).toEqual(v2Finding().attribution);
+
+  const mergeBase = v2Fixture();
+  mergeBase.findings = [
+    {
+      ...v2Finding(),
+      blocking: false,
+      attribution: {
+        ...v2Finding().attribution,
+        anchors: [{ ...v2Finding().attribution.anchors[0]!, revision: "mergeBase" }],
+      },
+    },
+  ];
+  expect(parse(mergeBase).findings[0]!.attribution.anchors[0]!.revision).toBe("mergeBase");
+});
+
+test("#442 rejects malformed v2 attribution at its field path", () => {
+  const missingAttribution = v2Fixture();
+  missingAttribution.findings = [{ ...without(v2Finding(), "attribution"), blocking: false }];
+  expectParseRejection(missingAttribution, "missing_field", "findings[0].attribution");
+
+  const missingCausalPath = v2Fixture();
+  missingCausalPath.findings = [
+    { ...v2Finding(), blocking: false, attribution: without(v2Finding().attribution, "causalPath") },
+  ];
+  expectParseRejection(missingCausalPath, "missing_field", "findings[0].attribution.causalPath");
+
+  const blankBefore = v2Fixture();
+  blankBefore.findings = [
+    { ...v2Finding(), blocking: false, attribution: { ...v2Finding().attribution, before: "   " } },
+  ];
+  expectParseRejection(blankBefore, "text_empty", "findings[0].attribution.before");
+
+  const anchorsNotList = v2Fixture();
+  anchorsNotList.findings = [
+    { ...v2Finding(), blocking: false, attribution: { ...v2Finding().attribution, anchors: "head:src/handler.ts:2" } },
+  ];
+  expectParseRejection(anchorsNotList, "not_list", "findings[0].attribution.anchors");
+
+  const anchor = v2Finding().attribution.anchors[0]!;
+  const badRevision = v2Fixture();
+  badRevision.findings = [
+    {
+      ...v2Finding(),
+      blocking: false,
+      attribution: { ...v2Finding().attribution, anchors: [{ ...anchor, revision: "base" }] },
+    },
+  ];
+  expectParseRejection(badRevision, "evidence_revision", "findings[0].attribution.anchors[0].revision");
+
+  const badPath = v2Fixture();
+  badPath.findings = [
+    {
+      ...v2Finding(),
+      blocking: false,
+      attribution: { ...v2Finding().attribution, anchors: [{ ...anchor, path: "../outside" }] },
+    },
+  ];
+  expectParseRejection(badPath, "evidence_path", "findings[0].attribution.anchors[0].path");
+
+  const badLine = v2Fixture();
+  badLine.findings = [
+    {
+      ...v2Finding(),
+      blocking: false,
+      attribution: { ...v2Finding().attribution, anchors: [{ ...anchor, startLine: 0 }] },
+    },
+  ];
+  expectParseRejection(badLine, "evidence_line", "findings[0].attribution.anchors[0].startLine");
+
+  const badRange = v2Fixture();
+  badRange.findings = [
+    {
+      ...v2Finding(),
+      blocking: false,
+      attribution: { ...v2Finding().attribution, anchors: [{ ...anchor, endLine: 1 }] },
+    },
+  ];
+  expectParseRejection(badRange, "evidence_range", "findings[0].attribution.anchors[0].endLine");
+
+  const emptyQuote = v2Fixture();
+  emptyQuote.findings = [
+    {
+      ...v2Finding(),
+      blocking: false,
+      attribution: { ...v2Finding().attribution, anchors: [{ ...anchor, quote: " " }] },
+    },
+  ];
+  expectParseRejection(emptyQuote, "text_empty", "findings[0].attribution.anchors[0].quote");
+
+  const noAnchors = v2Fixture();
+  noAnchors.findings = [{ ...v2Finding(), blocking: false, attribution: { ...v2Finding().attribution, anchors: [] } }];
+  const checked = checkNativeReviewAnalysis(json(noAnchors), head, base);
+  if (!("error" in checked)) throw new Error("expected rejection");
+  expect(checked.error.path).toBe("findings[0].attribution.anchors");
+});
+
+function hostConfirmationCitations() {
+  return [
+    { revision: "head" as const, path: "src/handler.ts", startLine: 2, endLine: 2, quote: "update();" },
+    { revision: "base" as const, path: "src/handler.ts", startLine: 2, endLine: 2, quote: "update();" },
+    { revision: "mergeBase" as const, path: "src/handler.ts", startLine: 1, endLine: 1, quote: "old handler" },
+    { revision: "head" as const, path: "src/handler.ts", startLine: 2, endLine: 2, quote: "update();" },
+  ];
+}
+
+function withHostConfirmation(hostConfirmation: unknown) {
+  const value = v2Fixture();
+  value.findings = [{ ...v2Finding(), blocking: false, hostConfirmation }];
+  return value;
+}
+
+function expectParseRejectionOnly(value: unknown, code: ReviewResultErrorCode, path: string) {
+  try {
+    parse(value);
+  } catch (error) {
+    expect(error).toBeInstanceOf(ReviewResultError);
+    expect((error as ReviewResultError).code).toBe(code);
+    expect((error as ReviewResultError).path).toBe(path);
+    return;
+  }
+  throw new Error("expected rejection");
+}
+
+test("#272 handoff parsing preserves host confirmation citations while model checking rejects the field", () => {
+  const citations = hostConfirmationCitations();
+  const value = withHostConfirmation(citations);
+  const parsed = parse(value);
+  expect(parsed.findings[0]!.hostConfirmation).toEqual(citations);
+
+  const flagged = withHostConfirmation([{ ...citations[0]!, outcome: "confirmed", witnessDigest: "a".repeat(64) }]);
+  expect(parse(flagged).findings[0]!.hostConfirmation).toEqual([citations[0]!]);
+
+  const checked = checkNativeReviewAnalysis(json(value), head, base);
+  if (!("error" in checked)) throw new Error("expected rejection");
+  expect({ code: checked.error.code, path: checked.error.path }).toEqual({
+    code: "missing_field",
+    path: "findings[0].hostConfirmation",
+  });
+
+  const empty = withHostConfirmation([]);
+  const emptyChecked = checkNativeReviewAnalysis(json(empty), head, base);
+  if (!("error" in emptyChecked)) throw new Error("expected rejection");
+  expect({ code: emptyChecked.error.code, path: emptyChecked.error.path }).toEqual({
+    code: "missing_field",
+    path: "findings[0].hostConfirmation",
+  });
+});
+
+test("#272 handoff parsing strictly validates host confirmation citations", () => {
+  expectParseRejectionOnly(withHostConfirmation("head:src/handler.ts:2"), "not_list", "findings[0].hostConfirmation");
+  expectParseRejectionOnly(withHostConfirmation([]), "missing_field", "findings[0].hostConfirmation");
+  expectParseRejectionOnly(
+    withHostConfirmation([...hostConfirmationCitations(), hostConfirmationCitations()[0]!]),
+    "list_too_long",
+    "findings[0].hostConfirmation",
+  );
+  expectParseRejectionOnly(withHostConfirmation([null]), "not_object", "findings[0].hostConfirmation[0]");
+
+  const citation = hostConfirmationCitations()[0]!;
+  const withoutQuote = without(citation, "quote");
+  expectParseRejectionOnly(
+    withHostConfirmation([withoutQuote]),
+    "missing_field",
+    "findings[0].hostConfirmation[0].quote",
+  );
+  expectParseRejectionOnly(
+    withHostConfirmation([{ ...citation, revision: "worktree" }]),
+    "evidence_revision",
+    "findings[0].hostConfirmation[0].revision",
+  );
+  expectParseRejectionOnly(
+    withHostConfirmation([{ ...citation, path: "../outside" }]),
+    "evidence_path",
+    "findings[0].hostConfirmation[0].path",
+  );
+  expectParseRejectionOnly(
+    withHostConfirmation([{ ...citation, startLine: 0 }]),
+    "evidence_line",
+    "findings[0].hostConfirmation[0].startLine",
+  );
+  expectParseRejectionOnly(
+    withHostConfirmation([{ ...citation, startLine: 2, endLine: 1 }]),
+    "evidence_range",
+    "findings[0].hostConfirmation[0].endLine",
+  );
+  expectParseRejectionOnly(
+    withHostConfirmation([{ ...citation, startLine: 2, endLine: 103 }]),
+    "evidence_range",
+    "findings[0].hostConfirmation[0].endLine",
+  );
+  expectParseRejectionOnly(
+    withHostConfirmation([{ ...citation, quote: " " }]),
+    "text_empty",
+    "findings[0].hostConfirmation[0].quote",
+  );
+  expectParseRejectionOnly(
+    withHostConfirmation([{ ...citation, quote: "x".repeat(2_049) }]),
+    "text_too_long",
+    "findings[0].hostConfirmation[0].quote",
+  );
 });

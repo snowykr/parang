@@ -17,7 +17,6 @@ export const REVIEW_AGENT_MAX_DIAGNOSTIC_BYTES = 32_768;
 export const REVIEW_AGENT_MAX_AUTHORIZATION_MS = DEFAULT_LEASE_MS;
 export const REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS = 256;
 export const DIRECT_HOST_PREPARATIONS = 4;
-export const DIRECT_REPOSITORY_PREPARATIONS = 2;
 
 /** Immutable host marker bytes; shared with controller validation without host filesystem imports. */
 export function agentWorktreeMarker(environmentId: string, attemptId: string, descriptorDigest: string): string {

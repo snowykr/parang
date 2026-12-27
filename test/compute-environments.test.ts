@@ -14,6 +14,7 @@ import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { DashboardControl } from "../src/http/dashboard.js";
 import { projectComputeEnvironment } from "../src/http/dashboard-environments.js";
+import { DIRECT_HOST_PREPARATIONS } from "../src/runtime/review-agent-protocol.js";
 import {
   ComputeEnvironmentBusyError,
   type ComputeEnvironmentObservation,
@@ -1000,7 +1001,7 @@ test("reservation atomically checks claims, limits, holds, and unresolved occupa
   });
 });
 
-test("a host is assigned only as many unstarted same-repository reviews as it can prepare", () => {
+test("a host is assigned only as many unstarted reviews as its shared preparation pool can hold", () => {
   withStore((store, database) => {
     store.update("local", 1, { laneLimit: 0, enabled: false });
     const remote = readyRemote(store, 20);
@@ -1022,18 +1023,18 @@ test("a host is assigned only as many unstarted same-repository reviews as it ca
     };
     const prs = Array.from({ length: 20 }, (_, index) => index + 1);
     const preparing = prs.filter(reserve);
-    expect(preparing).toEqual([1, 2]);
-    expect(store.get(remote.id)).toMatchObject({ reserved: 2, availableLanes: 18 });
+    expect(preparing).toEqual([1, 2, 3, 4]);
+    expect(store.get(remote.id)).toMatchObject({ reserved: DIRECT_HOST_PREPARATIONS, availableLanes: 16 });
     expect(store.remotePreparations().repositoryIds).toEqual(["repo"]);
     expect(store.remotePreparations().hasRoom(remote.id, "repo")).toBeFalse();
-    expect(store.remotePreparations().hasRoom(remote.id, "other")).toBeTrue();
+    expect(store.remotePreparations().hasRoom(remote.id, "other")).toBeFalse();
     expect(store.remotePreparations().hasRoom("local", "repo")).toBeTrue();
 
     expect(
       store.transitionReservation("claim-1", "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
     ).toBeTrue();
     // Dispatch alone frees nothing: the host is still preparing that source.
-    expect(prs.slice(2).filter(reserve)).toEqual([]);
+    expect(prs.slice(4).filter(reserve)).toEqual([]);
     expect(store.transitionReservation("claim-1", "DISPATCHING", "RUNNING")).toBeTrue();
     const started = new Set(["claim-1"]);
     while (started.size < 20) {
@@ -1046,7 +1047,9 @@ test("a host is assigned only as many unstarted same-repository reviews as it ca
         started.add(claimToken);
       }
       prs.filter((number) => !started.has(`claim-${number}`)).filter(reserve);
-      expect(store.listReservations(remote.id).filter((row) => row.startedAt === null).length).toBeLessThanOrEqual(2);
+      expect(store.listReservations(remote.id).filter((row) => row.startedAt === null).length).toBeLessThanOrEqual(
+        DIRECT_HOST_PREPARATIONS,
+      );
     }
     expect(store.get(remote.id)).toMatchObject({ running: 20, reserved: 0, availableLanes: 0 });
     expect(store.remotePreparations().repositoryIds).toEqual([]);
@@ -1806,67 +1809,78 @@ interface PreparationQueue {
   ) => Promise<{ readonly disposition: string; readonly currentJob: Record<string, unknown> | null }>;
   readonly list: () => Promise<readonly Record<string, unknown>[]>;
 }
+function preparationQueueCore(database: ParangDatabase, lanes: number, existingRemoteId?: string) {
+  const repositories = new Repositories(database);
+  const store = repositories.computeEnvironments;
+  let remote: NonNullable<ReturnType<ComputeEnvironmentStore["get"]>>;
+  if (existingRemoteId === undefined) {
+    store.update("local", store.get("local")!.revision, { laneLimit: 0, enabled: false });
+    remote = readyRemote(store, lanes);
+  } else {
+    const existing = store.get(existingRemoteId);
+    if (existing === null) throw new Error("Expected an existing preparation host");
+    remote = existing;
+  }
+  const reviewConfigId = "c".repeat(64);
+  const policyDigest = "d".repeat(64);
+  const headSha = "a".repeat(40);
+  const baseSha = "b".repeat(40);
+  const registered = new Set<string>();
+  const enqueue = (name: string, number: number) => {
+    const repositoryId = `acme/${name}`;
+    if (!registered.has(repositoryId)) {
+      repositories.upsertRepository({
+        id: repositoryId,
+        provider: "github",
+        externalId: repositoryId,
+        owner: "acme",
+        name,
+        defaultBranch: "main",
+        enabled: true,
+        githubHost: "github.com",
+        reviewConfigId,
+        policyDigest,
+        requirePassedCi: false,
+      });
+      registered.add(repositoryId);
+    }
+    // The Overview projects an automatic queued job only beside its active review request.
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId,
+      pullRequestNumber: number,
+      headSha,
+      source: "poll",
+    });
+    const description = createDescriptionObservationV1({ title: "Preparation", body: `${name} #${number}` });
+    const digests = {
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId,
+      pullRequestNumber: number,
+      headSha,
+      baseSha,
+      ...digests,
+      projection: description.projection,
+    });
+    const job = repositories.recordCiAndEnqueue(repositoryId, number, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      ...digests,
+    });
+    if (!job) throw new Error("Expected a queued review");
+    return job;
+  };
+  return { store, repositories, remote, enqueue };
+}
 /** Local is off and one SSH host with `lanes` lanes is ready; repositories do not require CI. */
 async function withPreparationQueue(lanes: number, use: (queue: PreparationQueue) => Promise<void>): Promise<void> {
   const database = new ParangDatabase(":memory:");
   try {
-    const repositories = new Repositories(database);
-    const store = repositories.computeEnvironments;
-    store.update("local", store.get("local")!.revision, { laneLimit: 0, enabled: false });
-    const remote = readyRemote(store, lanes);
-    const reviewConfigId = "c".repeat(64);
-    const policyDigest = "d".repeat(64);
-    const headSha = "a".repeat(40);
-    const baseSha = "b".repeat(40);
-    const registered = new Set<string>();
-    const enqueue = (name: string, number: number) => {
-      const repositoryId = `acme/${name}`;
-      if (!registered.has(repositoryId)) {
-        repositories.upsertRepository({
-          id: repositoryId,
-          provider: "github",
-          externalId: repositoryId,
-          owner: "acme",
-          name,
-          defaultBranch: "main",
-          enabled: true,
-          githubHost: "github.com",
-          reviewConfigId,
-          policyDigest,
-          requirePassedCi: false,
-        });
-        registered.add(repositoryId);
-      }
-      // The Overview projects an automatic queued job only beside its active review request.
-      repositories.upsertReviewRequest({
-        requestAuthority: "assignment",
-        repositoryId,
-        pullRequestNumber: number,
-        headSha,
-        source: "poll",
-      });
-      const description = createDescriptionObservationV1({ title: "Preparation", body: `${name} #${number}` });
-      const digests = {
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-      };
-      repositories.insertOrGetReviewDescriptionSnapshot({
-        repositoryId,
-        pullRequestNumber: number,
-        headSha,
-        baseSha,
-        ...digests,
-        projection: description.projection,
-      });
-      const job = repositories.recordCiAndEnqueue(repositoryId, number, headSha, "PASSED", undefined, {
-        baseSha,
-        reviewConfigId,
-        policyDigest,
-        ...digests,
-      });
-      if (!job) throw new Error("Expected a queued review");
-      return job;
-    };
+    const { store, repositories, remote, enqueue } = preparationQueueCore(database, lanes);
     const forbidden = () => {
       throw new Error("Review reads must not invoke controls or mutations");
     };
@@ -2309,8 +2323,8 @@ test("#057edge #376 the display-only Local runner handoff does not wait for anot
 test("#359 a review waiting only on its repository's source preparations says so in Overview and CLI", async () => {
   const app = await createDashboardApp();
   await withPreparationQueue(20, async ({ database, store, repositories, remote, enqueue, show, status }) => {
-    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
-    const waiting = jobs[2]!;
+    const jobs = [1, 2, 3, 4, 5].map((number) => enqueue("widget", number));
+    const waiting = jobs[4]!;
     const render = () => {
       const dashboard = repositories.dashboardStatus();
       const card = dashboard.cards.find((item) => item.jobId === waiting.id);
@@ -2329,13 +2343,16 @@ test("#359 a review waiting only on its repository's source preparations says so
       return [...(rendered?.querySelectorAll(".card-reason, .reason-box") ?? [])].map((node) => node.textContent);
     };
 
-    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[0]!.id, environmentId: remote.id });
-    // One preparation leaves room for another of the same repository.
-    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
-    expect(render()).toEqual([]);
-    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[1]!.id, environmentId: remote.id });
+    for (let index = 0; index < DIRECT_HOST_PREPARATIONS; index += 1) {
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[index]!.id, environmentId: remote.id });
+      // Preparation below the shared pool leaves room for another of the same repository.
+      if (index + 1 < DIRECT_HOST_PREPARATIONS) {
+        expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+        expect(render()).toEqual([]);
+      }
+    }
     expect(store.remotePreparations().hasRoom(remote.id, "acme/widget")).toBeFalse();
-    expect(store.get(remote.id)).toMatchObject({ availableLanes: 18 });
+    expect(store.get(remote.id)).toMatchObject({ availableLanes: 20 - DIRECT_HOST_PREPARATIONS });
 
     const reservations = store.listReservations();
     const before = database.sqlite.query("SELECT total_changes() AS count").get();
@@ -2346,11 +2363,12 @@ test("#359 a review waiting only on its repository's source preparations says so
       cancellation: { kind: "queued" },
       waitReason: PREPARATION_WAIT,
     });
-    expect(await status("widget", 3)).toMatchObject({
+    expect(await status("widget", 5)).toMatchObject({
       disposition: "queued",
       currentJob: { id: waiting.id, state: "QUEUED", waitReason: PREPARATION_WAIT },
     });
-    for (const preparing of jobs.slice(0, 2)) expect(await show(preparing.id)).not.toHaveProperty("waitReason");
+    for (const preparing of jobs.slice(0, DIRECT_HOST_PREPARATIONS))
+      expect(await show(preparing.id)).not.toHaveProperty("waitReason");
     // Naming the wait neither claims nor reserves anything.
     expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
     expect(render()).toEqual([PREPARATION_WAIT]);
@@ -2363,7 +2381,7 @@ test("#359 a review waiting only on its repository's source preparations says so
     // A preparation that starts executing frees room, and the reason clears at once.
     startPreparation(store, reservations.find((row) => row.jobId === jobs[0]!.id)!.claimToken);
     expect(await show(waiting.id)).not.toHaveProperty("waitReason");
-    expect((await status("widget", 3)).currentJob).not.toHaveProperty("waitReason");
+    expect((await status("widget", 5)).currentJob).not.toHaveProperty("waitReason");
     expect(render()).toEqual([]);
   });
 });
@@ -2430,18 +2448,16 @@ test("#440 failed required CI mixed with an actual preparation wait keeps the pr
       if (!job) throw new Error("Expected a queued review");
       return job;
     };
-    const jobs = [1, 2, 3, 4].map(enqueue);
-    const first = jobs[0]!;
-    const second = jobs[1]!;
-    const waiting = jobs[2]!;
-    const failed = jobs[3]!;
-    repositories.recordCiSnapshot(repositoryId, 4, headSha, "FAILED", undefined, false, undefined, {
+    const jobs = [1, 2, 3, 4, 5, 6].map(enqueue);
+    const waiting = jobs[4]!;
+    const failed = jobs[5]!;
+    repositories.recordCiSnapshot(repositoryId, 6, headSha, "FAILED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest,
       displayCiObservedAt: new Date().toISOString(),
     });
-    const headRead = repositories.captureDashboardHeadRead(repositoryId, 4);
-    expect(repositories.commitDashboardHeadRead(repositoryId, 4, headRead, headSha)).toBe(true);
+    const headRead = repositories.captureDashboardHeadRead(repositoryId, 6);
+    expect(repositories.commitDashboardHeadRead(repositoryId, 6, headRead, headSha)).toBe(true);
     const actualError = "actual review failure detail";
     database.sqlite.query("UPDATE review_jobs SET error = ? WHERE id = ?").run(actualError, failed.id);
     const failedRun = `failed-run-${failed.id}`;
@@ -2456,8 +2472,8 @@ test("#440 failed required CI mixed with an actual preparation wait keeps the pr
         "INSERT INTO remote_attempt_first_failures (run_id, stage, reason, recorded_at) VALUES (?, 'inventory', 'source_response_timeout', ?)",
       )
       .run(failedRun, new Date().toISOString());
-    expect(repositories.claimNextReviewJob()).toMatchObject({ id: first.id, environmentId: remote.id });
-    expect(repositories.claimNextReviewJob()).toMatchObject({ id: second.id, environmentId: remote.id });
+    for (const preparing of jobs.slice(0, DIRECT_HOST_PREPARATIONS))
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: preparing.id, environmentId: remote.id });
     expect(store.remotePreparations().hasRoom(remote.id, repositoryId)).toBeFalse();
 
     const dashboard = repositories.dashboardStatus();
@@ -2483,8 +2499,8 @@ test("#440 failed required CI mixed with an actual preparation wait keeps the pr
     expect(await show(waiting.id)).toMatchObject({ id: waiting.id, state: "QUEUED", waitReason: PREPARATION_WAIT });
     expect(await show(failed.id)).toMatchObject({ id: failed.id, state: "QUEUED" });
     expect(await show(failed.id)).not.toHaveProperty("waitReason");
-    expect((await status("widget", 3)).currentJob).toMatchObject({ id: waiting.id, waitReason: PREPARATION_WAIT });
-    expect((await status("widget", 4)).currentJob).not.toHaveProperty("waitReason");
+    expect((await status("widget", 5)).currentJob).toMatchObject({ id: waiting.id, waitReason: PREPARATION_WAIT });
+    expect((await status("widget", 6)).currentJob).not.toHaveProperty("waitReason");
 
     const listEligible = spyOn(ComputeEnvironmentStore.prototype, "listEligible");
     const remotePreparations = spyOn(ComputeEnvironmentStore.prototype, "remotePreparations");
@@ -2506,10 +2522,9 @@ test("#440 failed required CI mixed with an actual preparation wait keeps the pr
 
 test.each(["elapsed", "legacy"])("#359 preparation wait respects %s retry eligibility", async (kind) => {
   await withPreparationQueue(20, async ({ database, repositories, enqueue, show }) => {
-    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
-    const id = jobs[2]!.id;
-    repositories.claimNextReviewJob();
-    repositories.claimNextReviewJob();
+    const jobs = [1, 2, 3, 4, 5].map((number) => enqueue("widget", number));
+    const id = jobs[4]!.id;
+    for (let claim = 0; claim < DIRECT_HOST_PREPARATIONS; claim += 1) repositories.claimNextReviewJob();
     expect(await show(id)).toMatchObject({ waitReason: PREPARATION_WAIT });
     if (kind === "legacy") {
       database.sqlite.query("UPDATE review_jobs SET projection_digest = NULL WHERE id = ?").run(id);
@@ -2528,11 +2543,10 @@ test.each(["elapsed", "legacy"])("#359 preparation wait respects %s retry eligib
 
 test("#359 late running evidence from an old policy cannot mask the preparation wait", async () => {
   await withPreparationQueue(20, async ({ repositories, enqueue, show }) => {
-    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
-    repositories.claimNextReviewJob();
-    repositories.claimNextReviewJob();
-    const id = jobs[2]!.id;
-    repositories.recordCiSnapshot("acme/widget", 3, "a".repeat(40), "PENDING", undefined, true, undefined, {
+    const jobs = [1, 2, 3, 4, 5].map((number) => enqueue("widget", number));
+    for (let claim = 0; claim < DIRECT_HOST_PREPARATIONS; claim += 1) repositories.claimNextReviewJob();
+    const id = jobs[4]!.id;
+    repositories.recordCiSnapshot("acme/widget", 5, "a".repeat(40), "PENDING", undefined, true, undefined, {
       reviewConfigId: "1".repeat(64),
       policyDigest: "d".repeat(64),
       displayCiObservedAt: new Date().toISOString(),
@@ -2549,12 +2563,20 @@ test("#359 the host-wide preparation bound names the wait even for a repository 
   await withPreparationQueue(20, async ({ store, repositories, remote, enqueue, show }) => {
     const order = [enqueue("b", 1), enqueue("b", 2), enqueue("a", 1), enqueue("c", 1)];
     const waiting = enqueue("a", 2);
-    for (const expected of order.slice(0, 3))
-      expect(repositories.claimNextReviewJob()).toMatchObject({ id: expected.id, environmentId: remote.id });
+    const claimed: string[] = [];
+    for (let claim = 0; claim < DIRECT_HOST_PREPARATIONS - 1; claim += 1) {
+      const next = repositories.claimNextReviewJob();
+      expect(next?.environmentId).toBe(remote.id);
+      claimed.push(next!.id);
+    }
     // Three preparations on the host, one of them this repository's: there is still room.
     expect(await show(waiting.id)).not.toHaveProperty("waitReason");
-    expect(await show(order[3]!.id)).not.toHaveProperty("waitReason");
-    expect(repositories.claimNextReviewJob()).toMatchObject({ id: order[3]!.id, environmentId: remote.id });
+    for (const queued of order)
+      if (!claimed.includes(queued.id)) expect(await show(queued.id)).not.toHaveProperty("waitReason");
+    const last = repositories.claimNextReviewJob();
+    expect(last?.environmentId).toBe(remote.id);
+    claimed.push(last!.id);
+    expect(new Set(claimed)).toEqual(new Set(order.map((job) => job.id)));
     expect(store.remotePreparations().hasRoom(remote.id)).toBeFalse();
     expect(await show(waiting.id)).toMatchObject({ state: "QUEUED", waitReason: PREPARATION_WAIT });
 
@@ -2567,10 +2589,9 @@ test("#359 the host-wide preparation bound names the wait even for a repository 
 
 test("#359 a wait with any other cause is not attributed to source preparation", async () => {
   await withPreparationQueue(20, async ({ database, store, repositories, enqueue, show }) => {
-    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
-    const waiting = jobs[2]!;
-    repositories.claimNextReviewJob();
-    repositories.claimNextReviewJob();
+    const jobs = [1, 2, 3, 4, 5].map((number) => enqueue("widget", number));
+    const waiting = jobs[4]!;
+    for (let claim = 0; claim < DIRECT_HOST_PREPARATIONS; claim += 1) repositories.claimNextReviewJob();
     expect(await show(waiting.id)).toMatchObject({ waitReason: PREPARATION_WAIT });
 
     store.setAdmissionHold("operator_pause", true);
@@ -2593,16 +2614,15 @@ test("#359 a wait with any other cause is not attributed to source preparation",
 });
 
 test("#359 an expired undispatched Local lane can be reclaimed without waiting for preparation", async () => {
-  await withPreparationQueue(20, async ({ database, store, repositories, enqueue, show }) => {
-    enqueue("widget", 1);
-    enqueue("widget", 2);
-    repositories.claimNextReviewJob();
-    repositories.claimNextReviewJob();
+  await withPreparationQueue(20, async ({ database, store, repositories, remote, enqueue, show }) => {
+    for (let number = 1; number <= DIRECT_HOST_PREPARATIONS; number += 1) enqueue("widget", number);
+    for (let claim = 0; claim < DIRECT_HOST_PREPARATIONS; claim += 1)
+      expect(repositories.claimNextReviewJob()).toMatchObject({ environmentId: remote.id });
     const local = store.update("local", store.get("local")!.revision, { laneLimit: 1, enabled: true });
     expect(store.recordObservation("local", observation(local.revision))).toBeTrue();
-    const held = enqueue("widget", 3);
+    const held = enqueue("widget", 5);
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: held.id, environmentId: "local" });
-    const waiting = enqueue("widget", 4);
+    const waiting = enqueue("widget", 6);
     expect(await show(waiting.id)).toMatchObject({ waitReason: PREPARATION_WAIT });
     database.sqlite
       .query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
@@ -2626,12 +2646,12 @@ test("#359 a host without free lanes is not a preparation wait", async () => {
 
 test("#388 a queued replacement of an operator-stopped head is not attributed to source preparation", async () => {
   await withPreparationQueue(20, async ({ database, store, repositories, remote, enqueue, show, status }) => {
-    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    const jobs = [1, 2, 3, 4, 5].map((number) => enqueue("widget", number));
     const stopped = jobs[2]!;
     expect(repositories.cancelDashboardJob(stopped.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
-    // Two preparations of the repository saturate its source preparation bound.
-    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[0]!.id, environmentId: remote.id });
-    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[1]!.id, environmentId: remote.id });
+    // Claimable preparations saturate the host's shared preparation pool.
+    for (const preparing of [jobs[0]!, jobs[1]!, jobs[3]!, jobs[4]!])
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: preparing.id, environmentId: remote.id });
     expect(store.remotePreparations().hasRoom(remote.id, "acme/widget")).toBeFalse();
 
     // A stop/CI race (or an older database) leaves a queued replacement for the stopped exact head.
@@ -2661,7 +2681,7 @@ test("#388 a queued replacement of an operator-stopped head is not attributed to
     ).toEqual({ head_sha: stop!.headSha, state: "QUEUED" });
 
     // Control: an unstopped pull request queued behind the same saturation is a preparation wait.
-    const sibling = enqueue("widget", 4);
+    const sibling = enqueue("widget", 6);
     expect(await show(sibling.id)).toMatchObject({ state: "QUEUED", waitReason: PREPARATION_WAIT });
 
     // The stopped head needs an explicit Retry; the CLI must not say preparation will start it.
@@ -3076,4 +3096,340 @@ test("#057reg #326 a merged connection can never save native mode with a WSL dis
   } finally {
     database.close();
   }
+});
+
+// #450: the configured laneLimit is execution capacity, not the remote source-preparation permit pool.
+// The Dec 26 single-repository ramp admitted at most two unstarted reservations on a 10-lane host,
+// then eventually ran all ten concurrently. Measure peak unstarted preparation separately from
+// steady-state execution capacity; the controller evidence-slot join in #449 is a later stage.
+test("#450 one repository can use all host source-preparation permits without conflating execution lanes", async () => {
+  for (const lanes of [4, 10, 20]) {
+    await withPreparationQueue(lanes, async ({ store, repositories, remote, enqueue }) => {
+      const jobs = Array.from({ length: lanes }, (_, index) => enqueue("widget", index + 1));
+      const claimed = new Set<string>();
+      const started = new Set<string>();
+      let peakUnstarted = 0;
+      let descriptor = 0;
+      const unstartedCount = () =>
+        store.listReservations(remote.id).filter((row) => row.state !== "RELEASED" && row.startedAt === null).length;
+
+      const claimAvailable = () => {
+        while (claimed.size < jobs.length) {
+          const claim = repositories.claimNextReviewJob();
+          if (claim === null) break;
+          expect(claim.environmentId).toBe(remote.id);
+          // Same-repository overlap is allowed across distinct PRs, never as duplicate execution of one job.
+          expect(claimed.has(claim.id)).toBeFalse();
+          claimed.add(claim.id);
+          const reservations = store.listReservations(remote.id).filter((row) => row.state !== "RELEASED");
+          expect(reservations).toHaveLength(claimed.size);
+          expect(reservations.filter((row) => row.jobId === claim.id)).toHaveLength(1);
+          expect(new Set(reservations.map((row) => row.jobId)).size).toBe(reservations.length);
+          const unstarted = reservations.filter((row) => row.startedAt === null).length;
+          // Upper bound: only unstarted preparations count against the host preparation pool.
+          expect(unstarted).toBeLessThanOrEqual(DIRECT_HOST_PREPARATIONS);
+          peakUnstarted = Math.max(peakUnstarted, unstarted);
+        }
+      };
+
+      claimAvailable();
+      // Single-repository queued work uses every host preparation permit, not an artificial two-per-repository cap.
+      expect(peakUnstarted).toBe(DIRECT_HOST_PREPARATIONS);
+      expect(claimed.size).toBe(DIRECT_HOST_PREPARATIONS);
+      expect(store.remotePreparations().hasRoom(remote.id, "acme/widget")).toBeFalse();
+      expect(store.get(remote.id)).toMatchObject({
+        configuredLanes: lanes,
+        laneLimit: lanes,
+        onlineLanes: lanes,
+        running: 0,
+        reserved: DIRECT_HOST_PREPARATIONS,
+        availableLanes: lanes - DIRECT_HOST_PREPARATIONS,
+      });
+
+      while (started.size < jobs.length) {
+        const unstarted = store.listReservations(remote.id).filter((row) => row.state === "RESERVED");
+        expect(unstarted.length).toBeGreaterThan(0);
+        for (const reservation of unstarted) {
+          const beforeDispatch = unstartedCount();
+          expect(
+            store.transitionReservation(reservation.claimToken, "RESERVED", "DISPATCHING", {
+              descriptorDigest: (++descriptor).toString(16).padStart(64, "0"),
+            }),
+          ).toBeTrue();
+          // Dispatch alone neither frees the preparation permit nor the execution lane.
+          expect(unstartedCount()).toBe(beforeDispatch);
+          expect(store.transitionReservation(reservation.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+          expect(unstartedCount()).toBe(beforeDispatch - 1);
+          started.add(reservation.jobId);
+          const environment = store.get(remote.id)!;
+          const occupied = environment.running + environment.reserved + environment.unresolved;
+          expect(occupied).toBeLessThanOrEqual(lanes);
+          expect(environment.availableLanes).toBe(lanes - occupied);
+        }
+        claimAvailable();
+      }
+
+      // All configured execution lanes may overlap for one repository after preparation turns over.
+      expect(started.size).toBe(lanes);
+      expect(claimed.size).toBe(lanes);
+      expect(peakUnstarted).toBe(DIRECT_HOST_PREPARATIONS);
+      expect(store.get(remote.id)).toMatchObject({
+        configuredLanes: lanes,
+        laneLimit: lanes,
+        onlineLanes: lanes,
+        running: lanes,
+        reserved: 0,
+        unresolved: 0,
+        availableLanes: 0,
+      });
+      expect(store.remotePreparations().repositoryIds).toEqual([]);
+    });
+  }
+});
+
+// Before #450 the fixed two-per-repository cap made a 10/20-lane single-repository
+// burst peak at two unstarted preparations while most lanes stayed idle. Four
+// permits are now shared fairly and borrowed work-conservingly on SSH hosts.
+test("#450 competing repositories share the SSH preparation pool fairly across cycles", async () => {
+  await withPreparationQueue(10, async ({ store, repositories, remote, enqueue }) => {
+    for (let number = 1; number <= 6; number += 1) enqueue("a", number);
+    for (let number = 1; number <= 6; number += 1) enqueue("b", number);
+    const first = Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => repositories.claimNextReviewJob()!);
+    expect(first.every((job) => job.priority === 0)).toBeTrue();
+    expect(first.map((job) => job.repositoryId)).toEqual(["acme/a", "acme/b", "acme/a", "acme/b"]);
+    expect(first.map((job) => job.environmentId)).toEqual(
+      Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => remote.id),
+    );
+    for (const job of first) startPreparation(store, job.claimToken!);
+    expect(store.get(remote.id)).toMatchObject({ running: DIRECT_HOST_PREPARATIONS, reserved: 0, availableLanes: 6 });
+    // Turnover frees every preparation permit; the next wave rotates fairly again.
+    const second = Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => repositories.claimNextReviewJob()!);
+    expect(second.map((job) => job.repositoryId)).toEqual(["acme/a", "acme/b", "acme/a", "acme/b"]);
+    expect(
+      store.listReservations(remote.id).filter((row) => row.state !== "RELEASED" && row.startedAt === null),
+    ).toHaveLength(DIRECT_HOST_PREPARATIONS);
+  });
+});
+
+test("#450 three repositories rotate preparation permits two-one-one", async () => {
+  await withPreparationQueue(10, async ({ repositories, enqueue }) => {
+    for (let number = 1; number <= 4; number += 1) enqueue("a", number);
+    for (let number = 1; number <= 4; number += 1) enqueue("b", number);
+    for (let number = 1; number <= 4; number += 1) enqueue("c", number);
+    const claimed = Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => repositories.claimNextReviewJob()!);
+    expect(claimed.map((job) => job.repositoryId)).toEqual(["acme/a", "acme/b", "acme/c", "acme/a"]);
+  });
+});
+
+test("#450 an exhausted repository lets the backlog borrow all four preparation permits", async () => {
+  await withPreparationQueue(10, async ({ store, repositories, remote, enqueue }) => {
+    for (let number = 1; number <= 8; number += 1) enqueue("busy", number);
+    for (let number = 1; number <= 2; number += 1) enqueue("brief", number);
+    const first = Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => repositories.claimNextReviewJob()!);
+    expect(first.map((job) => job.repositoryId)).toEqual(["acme/busy", "acme/brief", "acme/busy", "acme/brief"]);
+    for (const job of first) startPreparation(store, job.claimToken!);
+    const borrowed = Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => repositories.claimNextReviewJob()!);
+    expect(borrowed.every((job) => job.repositoryId === "acme/busy")).toBeTrue();
+    expect(
+      store.listReservations(remote.id).filter((row) => row.state !== "RELEASED" && row.startedAt === null),
+    ).toHaveLength(DIRECT_HOST_PREPARATIONS);
+  });
+});
+
+test("#450 a one-job competitor gets one permit and the backlog borrows the freed permit", async () => {
+  await withPreparationQueue(10, async ({ store, repositories, remote, enqueue }) => {
+    for (let number = 1; number <= 6; number += 1) enqueue("busy", number);
+    enqueue("brief", 1);
+    const first = Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => repositories.claimNextReviewJob()!);
+    expect(first.map((job) => job.repositoryId)).toEqual(["acme/busy", "acme/brief", "acme/busy", "acme/busy"]);
+    const reserved = store.listReservations(remote.id).find((row) => row.state === "RESERVED")!;
+    startPreparation(store, reserved.claimToken);
+    const next = repositories.claimNextReviewJob();
+    expect(next?.repositoryId).toBe("acme/busy");
+    expect(
+      store.listReservations(remote.id).filter((row) => row.state !== "RELEASED" && row.startedAt === null),
+    ).toHaveLength(DIRECT_HOST_PREPARATIONS);
+  });
+});
+
+test("#450 repository fairness outranks absolute priority between equal-occupancy repositories", async () => {
+  await withPreparationQueue(10, async ({ database, repositories, enqueue }) => {
+    const high = Array.from({ length: 4 }, (_, index) => enqueue("high", index + 1));
+    const low = Array.from({ length: 4 }, (_, index) => enqueue("low", index + 1));
+    for (const job of high) database.sqlite.query("UPDATE review_jobs SET priority = 10 WHERE id = ?").run(job.id);
+    for (const job of low) database.sqlite.query("UPDATE review_jobs SET priority = -5 WHERE id = ?").run(job.id);
+    const claimed = Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => repositories.claimNextReviewJob()!);
+    expect(claimed.map((job) => job.repositoryId)).toEqual(["acme/high", "acme/low", "acme/high", "acme/low"]);
+  });
+});
+
+test("#450 a late competitor waits without preemption and is admitted on the next permit", async () => {
+  await withPreparationQueue(10, async ({ store, repositories, remote, enqueue }) => {
+    for (let number = 1; number <= 6; number += 1) enqueue("busy", number);
+    const first = Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => repositories.claimNextReviewJob()!);
+    expect(first.every((job) => job.repositoryId === "acme/busy")).toBeTrue();
+    const competitor = enqueue("brief", 1);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const reserved = store.listReservations(remote.id).find((row) => row.state === "RESERVED")!;
+    startPreparation(store, reserved.claimToken);
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: competitor.id,
+      repositoryId: "acme/brief",
+      environmentId: remote.id,
+    });
+    // The pool is full again: busy keeps its remaining permits, brief got one.
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  });
+});
+
+test("#450 a late competitor on a four-lane host needs both a free permit and a free lane", async () => {
+  await withPreparationQueue(4, async ({ store, repositories, remote, enqueue }) => {
+    for (let number = 1; number <= 4; number += 1) enqueue("busy", number);
+    const first = Array.from({ length: 4 }, () => repositories.claimNextReviewJob()!);
+    expect(first.every((job) => job.repositoryId === "acme/busy")).toBeTrue();
+    const competitor = enqueue("brief", 1);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    startPreparation(store, first[0]!.claimToken!);
+    expect(store.get(remote.id)).toMatchObject({ running: 1, reserved: 3, availableLanes: 0 });
+    // RUNNING frees a preparation permit but still occupies its execution lane.
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(store.transitionReservation(first[0]!.claimToken!, "RUNNING", "RESULT_ACCEPTED")).toBeTrue();
+    expect(store.releaseReservation(first[0]!.claimToken!, "drained")).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ availableLanes: 1 });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: competitor.id,
+      repositoryId: "acme/brief",
+      environmentId: remote.id,
+    });
+  });
+});
+
+test("#450 durable preparation rotation survives a database restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-fair-restart-"));
+  const path = join(directory, "state.sqlite");
+  let remoteId = "";
+  try {
+    let database = new ParangDatabase(path);
+    try {
+      const core = preparationQueueCore(database, 10);
+      remoteId = core.remote.id;
+      core.enqueue("alpha", 1);
+      expect(core.repositories.claimNextReviewJob()).toMatchObject({
+        repositoryId: "acme/alpha",
+        environmentId: remoteId,
+      });
+      const beta = core.enqueue("beta", 1);
+      database.sqlite.query("UPDATE review_jobs SET priority = 10 WHERE id = ?").run(beta.id);
+      expect(core.repositories.claimNextReviewJob()).toMatchObject({
+        repositoryId: "acme/beta",
+        environmentId: remoteId,
+      });
+      const alphaNext = core.enqueue("alpha", 2);
+      const betaNext = core.enqueue("beta", 2);
+      database.sqlite.query("UPDATE review_jobs SET priority = 10 WHERE id = ?").run(betaNext.id);
+      expect(alphaNext.pullRequestNumber).toBe(2);
+    } finally {
+      database.close();
+    }
+    database = new ParangDatabase(path);
+    try {
+      const resumed = preparationQueueCore(database, 10, remoteId);
+      // alpha's reservation rowid is older than beta's; losing history would let
+      // beta's higher priority win instead.
+      expect(resumed.repositories.claimNextReviewJob()).toMatchObject({
+        repositoryId: "acme/alpha",
+        pullRequestNumber: 2,
+        environmentId: remoteId,
+      });
+      expect(resumed.repositories.claimNextReviewJob()).toMatchObject({
+        repositoryId: "acme/beta",
+        pullRequestNumber: 2,
+        environmentId: remoteId,
+      });
+    } finally {
+      database.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#450 configuration revisions apply to new reservations while existing preparations stay valid", async () => {
+  await withPreparationQueue(10, async ({ store, repositories, remote, enqueue }) => {
+    for (let number = 1; number <= 8; number += 1) enqueue("widget", number);
+    const claims = Array.from({ length: DIRECT_HOST_PREPARATIONS }, () => repositories.claimNextReviewJob()!);
+    expect(store.get(remote.id)).toMatchObject({ revision: remote.revision, reserved: 4, availableLanes: 6 });
+    const first = store.update(remote.id, remote.revision, { laneLimit: 20 });
+    expect(first).toMatchObject({
+      revision: remote.revision + 1,
+      laneLimit: 20,
+      status: "ready",
+      reserved: 4,
+      availableLanes: 16,
+    });
+    expect(store.listReservations(remote.id).every((row) => row.configurationRevision === remote.revision)).toBeTrue();
+    // Existing reservations still transition after the execution environment revision moved.
+    startPreparation(store, claims[0]!.claimToken!);
+    const refreshed = repositories.claimNextReviewJob();
+    expect(refreshed).toMatchObject({ repositoryId: "acme/widget", environmentId: remote.id });
+    expect(
+      store.listReservations(remote.id).find((row) => row.claimToken === refreshed!.claimToken)?.configurationRevision,
+    ).toBe(first.revision);
+    const lowered = store.update(remote.id, first.revision, { laneLimit: 2 });
+    expect(lowered).toMatchObject({ laneLimit: 2, status: "ready", availableLanes: 0 });
+    expect(store.listReservations(remote.id).filter((row) => row.state !== "RELEASED")).toHaveLength(5);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const zero = store.update(remote.id, lowered.revision, { laneLimit: 0 });
+    expect(zero).toMatchObject({ laneLimit: 0, onlineLanes: 0, availableLanes: 0 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    startPreparation(store, claims[1]!.claimToken!);
+    const resumed = store.update(remote.id, zero.revision, { laneLimit: 20 });
+    expect(resumed).toMatchObject({ laneLimit: 20, status: "ready", availableLanes: 15 });
+    const next = repositories.claimNextReviewJob();
+    expect(next).toMatchObject({ repositoryId: "acme/widget", environmentId: remote.id });
+    expect(
+      store.listReservations(remote.id).find((row) => row.claimToken === next!.claimToken)?.configurationRevision,
+    ).toBe(resumed.revision);
+    expect(store.listReservations(remote.id).filter((row) => row.state !== "RELEASED")).toHaveLength(6);
+  });
+});
+
+test("#450 an invalid prestart retry on the least recently assigned repository does not stop the claim", async () => {
+  await withPreparationQueue(10, async ({ database, store, repositories, remote, enqueue }) => {
+    const stale = enqueue("stale", 1);
+    const staleClaim = repositories.claimNextReviewJob()!;
+    expect(staleClaim).toMatchObject({ id: stale.id, repositoryId: "acme/stale", environmentId: remote.id });
+    const fresh = enqueue("fresh", 1);
+    const freshClaim = repositories.claimNextReviewJob()!;
+    expect(freshClaim).toMatchObject({ id: fresh.id, repositoryId: "acme/fresh", environmentId: remote.id });
+    expect(store.releaseReservation(staleClaim.claimToken!, "not_dispatched")).toBeTrue();
+    expect(store.releaseReservation(freshClaim.claimToken!, "not_dispatched")).toBeTrue();
+    // stale's prior assignment is older than fresh's, so repository fairness
+    // ranks stale first even though fresh has higher priority.
+    database.sqlite
+      .query(
+        `UPDATE review_jobs SET state='QUEUED', started_at=NULL, finished_at=NULL, heartbeat_at=NULL,
+          lease_expires_at=NULL, claim_token=NULL, error=NULL, completion_code='remote_not_started',
+          retry_not_before=NULL, priority=-5, ci_fingerprint=? WHERE id=?`,
+      )
+      .run("f".repeat(64), stale.id);
+    database.sqlite
+      .query(
+        `UPDATE review_jobs SET state='QUEUED', started_at=NULL, finished_at=NULL, heartbeat_at=NULL,
+          lease_expires_at=NULL, claim_token=NULL, error=NULL, completion_code=NULL,
+          retry_not_before=NULL, priority=10 WHERE id=?`,
+      )
+      .run(fresh.id);
+    // The prestart receipt still carries the old CI fingerprint, so this queued
+    // retry is cancelled as soon as it is evaluated.
+    database.sqlite
+      .query("INSERT INTO remote_prestart_admission_receipts VALUES (?, '{}', ?)")
+      .run(staleClaim.claimToken!, new Date().toISOString());
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).toMatchObject({ id: fresh.id, repositoryId: "acme/fresh", environmentId: remote.id });
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id=?").get(stale.id)).toEqual({
+      state: "CANCELLED",
+      completion_code: "superseded_evidence_epoch",
+    });
+  });
 });

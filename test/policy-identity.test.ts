@@ -31,7 +31,7 @@ const repository = {
 
 test("policy identity binds analysis protocol, prompt digest and enforced tool policy", () => {
   const binding = gjcReviewPolicyBinding();
-  expect(binding.protocol).toBe("gjc-analysis-only-v2");
+  expect(binding.protocol).toBe("gjc-analysis-only-v3");
   expect(binding.promptDigest).toBe(GJC_REVIEW_PROMPT_DIGEST);
   expect(binding.executionPolicy.spawns).toBe("critic");
   expect(Object.keys(binding).sort()).toEqual(["executionPolicy", "promptDigest", "protocol"]);
