@@ -12,6 +12,7 @@ import {
   type ReviewAttributionAnchor,
   type ReviewAttributionEvidence,
 } from "./change-inventory.js";
+import { provesFunctionMove } from "./relocation.js";
 
 export type {
   AttributionBudgetOptions,
@@ -1166,7 +1167,7 @@ async function resolveEvidenceSite(
     evidenceHeadHunk === undefined
       ? undefined
       : sequenceIndexAtSpan(evidenceHeadHunk.addedLines, withinRange, expectedLineSequence);
-  const movedUnchanged =
+  const relocationCandidate =
     !mergeBaseSitePresent &&
     evidenceHeadHunk !== undefined &&
     addedOccurrenceIndex !== undefined &&
@@ -1179,7 +1180,10 @@ async function resolveEvidenceSite(
         expectedLineSequence.length,
       ),
     );
-  const relocationAmbiguous = !mergeBaseSitePresent && removedOccurrences.length > 0 && !movedUnchanged;
+  const sameBase = context.baseSha.toLowerCase() === context.mergeBaseSha.toLowerCase();
+  const checkMove = relocationCandidate && sameBase && headPath === mergeBasePath && headPath === basePath;
+  const occurrence = checkMove && removedOccurrences.length === 1 ? removedOccurrences[0] : undefined;
+  const originalLine = occurrence?.hunk.removedLines[occurrence.startIndex]?.lineNumber;
 
   const baseHunks = await inventory.baseToHeadHunks();
   const baseHunksForHead = baseHeadHunksForHead(baseHunks, headPath, basePath);
@@ -1192,7 +1196,7 @@ async function resolveEvidenceSite(
   // such overlap requires independent confirmation instead of a mechanical decision.
   const sameHunkRemovedLines = evidenceHeadHunk?.removedLines ?? [];
   const mergeBaseFile =
-    mergeBaseMapped === undefined && sameHunkRemovedLines.length === 0
+    mergeBaseMapped === undefined && sameHunkRemovedLines.length === 0 && originalLine === undefined
       ? null
       : await inventory.readFile("mergeBase", mergeBasePath);
   const baseFile = baseMapped === undefined ? null : await inventory.readFile("base", basePath);
@@ -1203,6 +1207,7 @@ async function resolveEvidenceSite(
   const baseQuoteSlice =
     baseMapped === undefined || baseFile === null ? null : strippedSourceSlice(baseFile, baseMapped, stripCache);
   const sameHunkRemovedCodeMatch =
+    sameHunkRemovedLines.length > 0 &&
     mergeBaseFile !== null &&
     strippedCodeMatchesSameHunkRemovedLines(
       headStripped.lines,
@@ -1215,14 +1220,21 @@ async function resolveEvidenceSite(
     (mergeBaseQuoteSlice !== null && sourceOverlapsHeadQuote(mergeBaseQuoteSlice, headStripped, evidence.quote)) ||
     (baseQuoteSlice !== null && sourceOverlapsHeadQuote(baseQuoteSlice, headStripped, evidence.quote));
 
-  const sameBase = context.baseSha.toLowerCase() === context.mergeBaseSha.toLowerCase();
+  const movedUnchanged =
+    originalLine !== undefined &&
+    mergeBaseFile !== null &&
+    !context.signal.aborted &&
+    inventory.budgetState().remainingElapsedMs > 0 &&
+    provesFunctionMove(headPath, mergeBaseFile, originalLine, evidenceFile, withinRange) &&
+    inventory.budgetState().remainingElapsedMs > 0;
+  const relocationAmbiguous = !mergeBaseSitePresent && removedOccurrences.length > 0 && !movedUnchanged;
   let preExisting: boolean;
   let baseDivergent = false;
   if (sameBase) {
     preExisting = mergeBaseSitePresent || admittedBaseSitePresent || movedUnchanged;
   } else if (admittedBaseSitePresent) {
     preExisting = true;
-  } else if (mergeBaseSitePresent || movedUnchanged) {
+  } else if (mergeBaseSitePresent || relocationCandidate) {
     baseDivergent = true;
     preExisting = false;
   } else {

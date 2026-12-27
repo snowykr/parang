@@ -34,6 +34,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
+    "@babel/parser": "7.29.8",
     "@gajae-code/agent-core": "0.23.0",
     "@gajae-code/ai": "0.23.0",
     "@gajae-code/coding-agent": "0.23.0",
