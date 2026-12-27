@@ -421,6 +421,7 @@ function candidateLogicalIdentity(candidate: MutableCandidate): string {
   return hashTuple("logical-identity", [candidate.logicalRoot, [...candidate.axes].sort().join(",")]);
 }
 
+const COUNTERCHECK_KEYS = ["candidate", "outcome", "evidence", "residualImpact"] as const;
 const COUNTERCHECK_OUTCOMES = ["refuted", "confirmed", "unresolved"] as const;
 type CountercheckOutcome = (typeof COUNTERCHECK_OUTCOMES)[number];
 const COUNTERCHECK_REQUEST = /^countercheck\s+(A[1-6]:[1-9][0-9]*)(?=\s|$)/;
@@ -671,7 +672,7 @@ function countercheckOutcome(data: unknown, candidate: string): CountercheckOutc
   // A countercheck names either the counterchecked candidate scope or its axis.
   if (!validCriticSubmissionBody(body, (coverage) => validCoverage(coverage, axis, candidate))) return null;
   const countercheck = record(body.countercheck);
-  if (!countercheck || countercheck.candidate !== candidate) return null;
+  if (!countercheck || !exactKeys(countercheck, COUNTERCHECK_KEYS) || countercheck.candidate !== candidate) return null;
   const outcome = countercheck.outcome;
   if (typeof outcome !== "string" || !COUNTERCHECK_OUTCOMES.includes(outcome as CountercheckOutcome)) return null;
   if (typeof countercheck.evidence !== "string" || countercheck.evidence.trim().length === 0) return null;

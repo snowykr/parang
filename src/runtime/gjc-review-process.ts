@@ -31,6 +31,7 @@ import {
 } from "../review/attribution-gate.js";
 import { REVIEW_ATTRIBUTION_BUDGET } from "../review/change-inventory.js";
 import {
+  REVIEW_ADJUDICATION_ERROR,
   ReviewAdjudicationError,
   type ReviewCandidateFindingMatch,
   steerableCounterchecks,
@@ -663,9 +664,9 @@ export async function runReviewProcess(
         ) {
           pendingAdjudicationRestoration = undefined;
           baseline = analysisSubstance(checked.analysis);
-        } else if (confirmed.some((match) => pendingRestoration.requested.includes(match.candidate))) {
-          // A requested candidate was restored together with an unrelated
-          // finding change; the general substance rule must reject that too.
+        } else {
+          // Dispositions alone cannot detect an unrelated replacement, even
+          // when every requested candidate was refuted.
           invalidRestoration = baseline ?? analysisSubstance(pendingRestoration.previous);
         }
       }
@@ -679,7 +680,19 @@ export async function runReviewProcess(
           steering.unresolved = "substance";
           fail();
         }
-        return { reason: "substance", message: steeringMessages.substance(changedBaseline), fail };
+        // Read outcomes against the original request even when the attempted repair moved the site.
+        const confirmed = pendingRestoration
+          ? criticEvidence
+              .completedCounterchecks(pendingRestoration.previous)
+              .filter(
+                ({ candidate, outcome }) => outcome === "confirmed" && pendingRestoration.requested.includes(candidate),
+              )
+              .map(({ candidate }) => candidate)
+          : [];
+        const message = confirmed.length
+          ? steeringMessages.restoration(confirmed)
+          : steeringMessages.substance(changedBaseline);
+        return { reason: "substance", message, fail };
       }
       if (!baseline?.checked) baseline = substance;
       const rejected = await rejectedEvidence(checked.analysis, readEvidence);
@@ -936,10 +949,12 @@ export async function reviewProcessMain(options: ReviewProcessOptions = {}): Pro
     // coordinator's last await timeout after the result was handed off.
     process.exit(0);
   } catch (error) {
-    if (error instanceof ReviewCriticEvidenceError) {
-      await new Promise<void>((resolve) =>
-        process.stderr.write(`error: ${REVIEW_CRITIC_EVIDENCE_ERROR}\n`, () => resolve()),
-      );
+    if (error instanceof ReviewCriticEvidenceError || error instanceof ReviewAdjudicationError) {
+      const line =
+        error instanceof ReviewAdjudicationError
+          ? `${ReviewAdjudicationError.name}: ${REVIEW_ADJUDICATION_ERROR}`
+          : `error: ${REVIEW_CRITIC_EVIDENCE_ERROR}`;
+      await new Promise<void>((resolve) => process.stderr.write(`${line}\n`, () => resolve()));
       process.exit(1);
     }
     if (!(error instanceof ReviewConfigurationError)) throw error;

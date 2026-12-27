@@ -2825,13 +2825,94 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+function runMovedSiteRestoration(repair: string, retry: string, outcome: "confirmed" | "unresolved" = "confirmed") {
+  const candidate = movedSiteNewCandidate();
+  const countercheckTask: Turn = {
+    tools: [
+      {
+        name: "task",
+        arguments: {
+          agent: "critic",
+          tasks: [
+            {
+              id: "C1",
+              description: "C1",
+              assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+              inheritContext: "none",
+            },
+          ],
+        },
+      },
+    ],
+  };
+  return runRealReview(
+    [initialTask, awaitCritics, { text: FINAL }, countercheckTask, awaitCritics, { text: repair }, { text: retry }],
+    (axis, toolResults, call, user) => {
+      if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+      if (user?.includes("countercheck A6:1"))
+        return toolResults.length === 0
+          ? submit({
+              findings: [],
+              coverage: { "A6:1": "Counterchecked A6:1" },
+              limitations: [],
+              countercheck: {
+                candidate: "A6:1",
+                outcome,
+                evidence: "Inspected the newly added trim path.",
+                residualImpact:
+                  outcome === "confirmed"
+                    ? "The newly added unguarded trim remains reachable."
+                    : "Reachability could not be established.",
+              },
+            })
+          : submitted;
+      return toolResults.length === 0
+        ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+        : submitted;
+    },
+    undefined,
+    undefined,
+    { fixtureFiles: MOVED_SITE_TRANSFER_FIXTURE },
+  );
+}
+
 test.concurrent(
-  "confirmed restoration site transfer",
+  "#442 unrelated substitution: refuting A6:1 cannot replace an unrelated approved finding",
   async () => {
-    // A is the valid new site the critic found and the independent countercheck confirmed.
-    const candidate = movedSiteNewCandidate();
-    // B has the same claim and quote, but is the pre-existing site moved in src/lib.ts.
-    const preExisting = movedSiteLibFinding("A6");
+    const candidate = finding("  return a - b;", {
+      axes: ["A6"],
+      title: "add throws on zero",
+      explanation: "A zero second argument triggers division by zero.",
+      action: "Guard against a zero divisor.",
+      attribution: {
+        trigger: "A caller invokes add(2, 0).",
+        before: "The add helper did not exist.",
+        after: "The new helper allegedly throws on zero.",
+        causalPath: "The second operand is assumed to be a divisor.",
+        anchors: [{ revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a - b;" }],
+      },
+    });
+    const original = analysis([{ ...movedSiteNewCandidate(), severity: "P2", blocking: false, axes: ["A4"] }]);
+    const quote = "  return prices.sort();";
+    const evidence = { revision: "head", path: "src/prices.ts", startLine: 2, endLine: 2, quote } as const;
+    const replacement = analysis([
+      finding(quote, {
+        severity: "P2",
+        blocking: false,
+        axes: ["A4"],
+        title: "Prices sort lexicographically",
+        explanation: "The default sort places 10 before 2.",
+        action: "Pass a numeric comparator.",
+        evidence,
+        attribution: {
+          trigger: "A caller sorts prices [2, 10].",
+          before: "The price helper did not exist.",
+          after: "The helper returns [10, 2].",
+          causalPath: "The new sort compares string representations instead of numbers.",
+          anchors: [evidence],
+        },
+      }),
+    ]);
     const countercheckTask: Turn = {
       tools: [
         {
@@ -2854,36 +2935,104 @@ test.concurrent(
       [
         initialTask,
         awaitCritics,
-        { text: FINAL },
+        { text: original },
         countercheckTask,
         awaitCritics,
-        { text: analysis([preExisting]) },
-        { text: analysis([preExisting]) },
+        { text: replacement },
+        { text: original },
       ],
       (axis, toolResults, call, user) => {
         if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
-        if (user?.includes("countercheck A6:1"))
-          return toolResults.length === 0
-            ? submit({
-                findings: [],
-                coverage: { "A6:1": "Counterchecked A6:1" },
-                limitations: [],
-                countercheck: {
-                  candidate: "A6:1",
-                  outcome: "confirmed",
-                  evidence: "Inspected the newly added trim path.",
-                  residualImpact: "The newly added unguarded trim remains reachable.",
-                },
-              })
-            : submitted;
-        return toolResults.length === 0
-          ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
-          : submitted;
+        if (toolResults.length > 0) return submitted;
+        if (!user?.includes("countercheck A6:1"))
+          return submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] });
+        return submit({
+          findings: [],
+          coverage: { "A6:1": "Counterchecked A6:1" },
+          limitations: [],
+          countercheck: {
+            candidate: "A6:1",
+            outcome: "refuted",
+            evidence: "The expression subtracts, so add(2, 0) returns 2 without dividing.",
+            residualImpact: "No zero-divisor failure.",
+          },
+        });
       },
       undefined,
       undefined,
-      { fixtureFiles: MOVED_SITE_TRANSFER_FIXTURE },
+      {
+        fixtureFiles: {
+          head: {
+            "src/new.ts": MOVED_SITE_NEW,
+            "src/prices.ts": `export function sortPrices(prices: number[]) {\n${quote}\n}\n`,
+          },
+        },
+      },
     );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.terminalResults).not.toContain(result.resolve(replacement));
+    expect(result.terminalResults).toEqual([result.resolve(original)]);
+    expect(result.stdout).toBe(result.resolve(original));
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration steering: restore the confirmed site without unrelated changes and derive the verdict",
+  async () => {
+    const candidate = movedSiteNewCandidate();
+    const unrelated = movedSiteLibFinding("A2", { title: "Existing library trim", severity: "P2", blocking: false });
+    const restored = analysis([candidate]);
+    const result = await runMovedSiteRestoration(analysis([candidate, unrelated]), restored);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    const [request, correction] = steeringSent(result);
+    expect(request).toContain("A6:1");
+    expect(correction).not.toMatch(
+      /(?:restore|keep|retain|return to)[^.]*\b(?:(?:earlier|previous|original) verdict|APPROVED)\b/i,
+    );
+    expect(correction).toMatch(/\brestore\b[^.]*\bconfirmed\b/i);
+    expect(correction).toMatch(/\b(?:requested|A6:1)\b/i);
+    expect(correction).toMatch(/\b(?:exact|original|same)\b[^.]*\b(?:site|location|citation)\b/i);
+    expect(correction).toMatch(/severity/i);
+    expect(correction).toMatch(/blocking/i);
+    expect(correction).toMatch(/axes/i);
+    expect(correction).toMatch(
+      /(?:other|remaining|unrelated) findings?[^.]*(?:unchanged|identical)|do not change any other finding/i,
+    );
+    expect(correction).toMatch(/(?:derive|recompute|recalculate|update)[^.]*verdict/i);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration steering: an unresolved countercheck cannot authorize a return to approval",
+  async () => {
+    const result = await runMovedSiteRestoration(analysis([movedSiteLibFinding("A6")]), FINAL, "unresolved");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.terminalResults).toEqual([]);
+    expect(result.snapshot.outcome).toBe("error");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }, "adjudication"));
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "confirmed restoration site transfer",
+  async () => {
+    // Same claim and quote, but the pre-existing site moved in src/lib.ts rather than the confirmed new site.
+    const preExisting = analysis([movedSiteLibFinding("A6")]);
+    const result = await runMovedSiteRestoration(preExisting, preExisting);
     expectFailed(
       result,
       "Review analysis repair changed its findings or verdict",

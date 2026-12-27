@@ -518,7 +518,8 @@ export function checkAdjudicationRestoration(
     restoredCandidates.add(restoration.candidate);
     nextRemoved.add(restoration.findingIndex);
   }
-  if (restoredCandidates.size === 0) return false;
+  // Without a restoration, compare the entire finding multiset below and keep the verdict.
+  if (restoredCandidates.size === 0 && previous.verdict !== next.verdict) return false;
   const previousByCandidate = new Map<string, number[]>();
   for (const match of previousMatches) {
     if (!restoredCandidates.has(match.candidate)) continue;

@@ -692,6 +692,25 @@ test("#442-countercheck: consequential candidates need per-candidate refuted cou
   expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
 });
 
+test("#442 ledger: an extra countercheck key invalidates an otherwise complete refutation", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const dismissed = analysis([], "APPROVED");
+  const refutation = {
+    candidate: "A2:1",
+    outcome: "refuted",
+    evidence: "The changed consumer rejects the invalid input before dispatch.",
+    residualImpact: "No reachable failure remains.",
+  };
+  const body = { findings: [], coverage: { A2: "Checked the changed consumer." } };
+  countercheck(f, { data: { ...body, countercheck: { ...refutation, extra: true } } });
+  expect(() => f.gate.assertAdjudicated(dismissed)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  expect(f.gate.completedCounterchecks(dismissed)).toEqual([]);
+
+  countercheck(f, { id: "C2", data: { ...body, countercheck: refutation } });
+  expect(() => f.gate.assertAdjudicated(dismissed)).not.toThrow();
+});
+
 test("#442-strict: a final finding sharing only the candidate title does not retain the candidate", () => {
   const candidate = finding({
     title: "shared title",

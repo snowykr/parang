@@ -14433,7 +14433,12 @@ test("one-time review extension grant is durable, exact-replay idempotent and bo
       extensionDeadlineMs: attempt.softDeadlineMs + REVIEW_EXECUTION_EXTENSION_MS,
       grantedAtMs: attempt.softDeadlineMs + 1000,
     };
-    expect(repositories.recordReviewExtensionGrant(input)).toEqual(expected);
+    const monotonic = spyOn(performance, "now").mockReturnValue(0);
+    try {
+      expect(repositories.recordReviewExtensionGrant(input)).toEqual(expected);
+    } finally {
+      monotonic.mockRestore();
+    }
     expect(repositories.recordReviewExtensionGrant({ ...input, now: attempt.softDeadlineMs + 2000 })).toEqual(expected);
     expect(repositories.recordReviewExtensionGrant({ ...input, grantId: "grant-2" })).toBeNull();
     expect(repositories.getReviewExtensionGrant(attempt.job.id, attempt.claimToken)).toEqual(expected);

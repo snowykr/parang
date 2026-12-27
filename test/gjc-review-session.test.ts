@@ -1412,6 +1412,44 @@ test("#461 first tool task_shape rejection reaches the exit classifier through a
   }
 }, 60_000);
 
+for (const scenario of ["adjudication", "prompt_error"] as const) {
+  test(`#461 adjudication exit through a real Bun child: ${scenario}`, async () => {
+    await withCheckout(async (cwd) => {
+      const preload = join(cwd, "failure-fixture.ts");
+      await writeFile(preload, startupAuthProbePreload(scenario));
+      const run = reviewProcessWithPreload(preload);
+      let exitCode: number | null | undefined;
+      let stdoutBytes: number | undefined;
+      let namedLines = 0;
+      let genericLines = 0;
+      let promptFailure = false;
+      const { error } = await failedSessionJournal(cwd, async (request) => {
+        const result = await run(request);
+        exitCode = result.exitCode;
+        stdoutBytes = Buffer.byteLength(result.stdout);
+        promptFailure = result.stderr.includes("Synthetic prompt failure");
+        for (const line of Bun.stripANSI(result.stderr).split(/\r?\n/)) {
+          if (line === `${ReviewAdjudicationError.name}: ${REVIEW_ADJUDICATION_ERROR}`) namedLines++;
+          if (line === `error: ${REVIEW_ADJUDICATION_ERROR}`) genericLines++;
+        }
+        return result;
+      });
+      expect(await Bun.file(join(cwd, "prompt-entered")).exists()).toBeTrue();
+      if (scenario === "prompt_error") expect(promptFailure).toBeTrue();
+      expect(error.message.includes(REVIEW_ADJUDICATION_ERROR)).toBeFalse();
+      expect(error.message.includes("Synthetic prompt failure")).toBeFalse();
+      const failureKind = error instanceof GjcReviewSessionExitError && error.failureKind;
+      expect({ exitCode, stdoutBytes, namedLines, genericLines, failureKind }).toEqual({
+        exitCode: 1,
+        stdoutBytes: 0,
+        namedLines: scenario === "adjudication" ? 1 : 0,
+        genericLines: 0,
+        failureKind: scenario === "adjudication" ? "review_adjudication_error" : "unknown",
+      });
+    });
+  }, 60_000);
+}
+
 test("classifies a failed review only from exact fixed stderr lines after Bun ANSI stripping", async () => {
   await withCheckout(async (cwd) => {
     const cases: readonly (readonly [string, GjcReviewFailureKind])[] = [
@@ -1721,7 +1759,9 @@ function reviewProcessWithPreload(preload: string): GjcReviewSessionInput["runne
  * fixture keeps that exact expression so the child proves which authority it
  * actually used. By default it emits one accepted six-axis critic cohort.
  */
-function startupAuthProbePreload(scenario: "accepted" | "task_shape" | "prompt_error" = "accepted"): string {
+function startupAuthProbePreload(
+  scenario: "accepted" | "task_shape" | "prompt_error" | "adjudication" = "accepted",
+): string {
   return `import { mock } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1770,6 +1810,10 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
         const scenario = ${JSON.stringify(scenario)};
         if (scenario !== "accepted") writeFileSync(join(process.cwd(), "prompt-entered"), "1");
         if (scenario === "prompt_error") throw new Error("Synthetic prompt failure");
+        if (scenario === "adjudication") {
+          const { ReviewAdjudicationError } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-adjudication.ts", import.meta.url)))});
+          throw new ReviewAdjudicationError("countercheck_incomplete");
+        }
         if (scenario === "task_shape") {
           listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
             agent: "critic", tasks: [{ id: "A1", assignment: ["TASK", "ARG", "CANARY"].join("-") }],
