@@ -15,6 +15,7 @@ import {
   type ReviewCandidateFindingMatch,
   type ReviewCandidateReport,
   type ReviewCompletedCountercheck,
+  type ReviewRestorationPlan,
   validReviewSubmission,
 } from "./gjc-review-adjudication.js";
 
@@ -806,6 +807,11 @@ export class ReviewCriticEvidence {
   /** Exact identity matches between admitted ledger candidates and this analysis, excluding ambiguity. */
   candidateMatches(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
     return this.adjudication.candidateMatches(analysis);
+  }
+
+  /** Restoration correspondence fixed before the first adjudication countercheck. */
+  restorationMatches(analysis: NativeReviewAnalysis): ReviewRestorationPlan {
+    return this.adjudication.restorationMatches(analysis);
   }
 
   unrefutedSiteTransfers(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {

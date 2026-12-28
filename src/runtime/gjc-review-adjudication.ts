@@ -50,6 +50,11 @@ export interface ReviewCandidateFindingMatch {
   readonly findingIndex: number;
 }
 
+export interface ReviewRestorationPlan {
+  readonly matches: readonly ReviewCandidateFindingMatch[];
+  readonly blocked: readonly string[];
+}
+
 export interface ReviewCandidateDisposition {
   readonly candidate: string;
   readonly axes: readonly string[];
@@ -148,8 +153,10 @@ interface MutableCandidate {
 
 interface MutableFinding {
   readonly identity: string | undefined;
+  readonly rootIdentity: string | undefined;
   readonly logicalIdentity: string | undefined;
   readonly site: string | undefined;
+  readonly axes: ReadonlySet<string>;
   readonly keys: Set<string>;
   readonly severity?: Severity;
   readonly blocking: boolean;
@@ -374,6 +381,7 @@ interface FindingIdentities {
   readonly logicalRoot: string;
   readonly logicalIdentity: string;
   readonly site: string;
+  readonly axes: readonly string[];
 }
 
 // Attribution matches literal quotes within the range; whitespace can select a different line.
@@ -413,6 +421,7 @@ function findingIdentities(value: unknown): FindingIdentities | undefined {
     logicalRoot,
     logicalIdentity: hashTuple("logical-identity", [logicalRoot, axes.join(",")]),
     site: citationSite(evidence),
+    axes,
   };
 }
 
@@ -422,6 +431,18 @@ function candidateIdentity(candidate: MutableCandidate): string {
 
 function candidateLogicalIdentity(candidate: MutableCandidate): string {
   return hashTuple("logical-identity", [candidate.logicalRoot, [...candidate.axes].sort().join(",")]);
+}
+
+// Only a strict axis superset of the same root at the confirmed canonical site
+// with the identical disposition may stand in for a dismissed candidate during
+// the first restoration check. Everything else stays ambiguous and fails closed.
+function overmergeRestoration(candidate: MutableCandidate, finding: MutableFinding): boolean {
+  if (finding.rootIdentity === undefined || finding.rootIdentity !== candidate.rootIdentity) return false;
+  if (candidate.confirmationSite === undefined || finding.site !== candidate.confirmationSite) return false;
+  if (finding.severity !== candidate.severity || finding.blocking !== candidate.blocking) return false;
+  if (finding.axes.size <= candidate.axes.size) return false;
+  for (const axis of candidate.axes) if (!finding.axes.has(axis)) return false;
+  return true;
 }
 
 const COUNTERCHECK_KEYS = ["candidate", "outcome", "evidence", "residualImpact"] as const;
@@ -1312,8 +1333,10 @@ export class ReviewAdjudicationLedger {
       const severity = parseSeverity(item?.severity);
       return {
         identity: identities?.identity,
+        rootIdentity: identities?.root,
         logicalIdentity: identities?.logicalIdentity,
         site: identities?.site,
+        axes: new Set(identities?.axes ?? []),
         keys: findingKeys(item),
         ...(severity === undefined ? {} : { severity }),
         blocking: item?.blocking === true,
@@ -1429,15 +1452,64 @@ export class ReviewAdjudicationLedger {
       }));
   }
 
-  /** Resolved retained matches between ledger candidates and this analysis, excluding ambiguous candidates. */
-  candidateMatches(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
-    const { matches } = this.resolveMatches(analysis);
+  private retainedMatches(matches: readonly CandidateMatch[]): ReviewCandidateFindingMatch[] {
     const retained: ReviewCandidateFindingMatch[] = [];
     for (const [candidateIndex, match] of matches.entries()) {
       if (match.kind === "retained")
         retained.push({ candidate: this.candidates[candidateIndex]!.candidate, findingIndex: match.findingIndex });
     }
     return retained;
+  }
+
+  /** Resolved retained matches between ledger candidates and this analysis, excluding ambiguous candidates. */
+  candidateMatches(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
+    return this.retainedMatches(this.resolveMatches(analysis).matches);
+  }
+
+  /**
+   * Restoration correspondence fixed before the first adjudication countercheck.
+   * Retained matches stay unchanged. A dismissed candidate also maps to one
+   * original finding only when that finding has the identical root and canonical
+   * confirmation site, a strict superset of the candidate's ledger axes, the same
+   * severity and blocking disposition, and no ambiguous or colliding candidate.
+   * Ambiguous or ineligible same-root correspondence is reported as blocked, never
+   * as an invented match: the restoration planner offers neither ADD nor REPLACE
+   * for it and a confirmed restoration of that blocked candidate is rejected by
+   * the process as an invalid restoration.
+   */
+  restorationMatches(analysis: NativeReviewAnalysis): ReviewRestorationPlan {
+    const { findings, matches } = this.resolveMatches(analysis);
+    const result = this.retainedMatches(matches);
+    const blocked: string[] = [];
+    for (const [candidateIndex, candidate] of this.candidates.entries()) {
+      const match = matches[candidateIndex]!;
+      if (match.kind === "retained") continue;
+      let sameRoot = -1;
+      let ambiguous = false;
+      for (const [findingIndex, finding] of findings.entries()) {
+        if (finding.rootIdentity === undefined || finding.rootIdentity !== candidate.rootIdentity) continue;
+        if (sameRoot !== -1) {
+          ambiguous = true;
+          break;
+        }
+        sameRoot = findingIndex;
+      }
+      if (sameRoot === -1) continue;
+      if (
+        match.kind !== "dismissed" ||
+        ambiguous ||
+        !overmergeRestoration(candidate, findings[sameRoot]!) ||
+        result.some((owner) => owner.findingIndex === sameRoot)
+      ) {
+        blocked.push(candidate.candidate);
+        continue;
+      }
+      result.push({ candidate: candidate.candidate, findingIndex: sameRoot });
+    }
+    return Object.freeze({
+      matches: Object.freeze(result) as readonly ReviewCandidateFindingMatch[],
+      blocked: Object.freeze(blocked) as readonly string[],
+    });
   }
 
   /** A corrected citation can retain a claim, but cannot prove its original site pre-existing. */

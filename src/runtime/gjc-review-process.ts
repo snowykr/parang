@@ -33,7 +33,7 @@ import { REVIEW_ATTRIBUTION_BUDGET } from "../review/change-inventory.js";
 import {
   REVIEW_ADJUDICATION_ERROR,
   ReviewAdjudicationError,
-  type ReviewCandidateFindingMatch,
+  type ReviewRestorationPlan,
   steerableCounterchecks,
   stripTaskDuplicatePolicy,
 } from "./gjc-review-adjudication.js";
@@ -573,7 +573,7 @@ export async function runReviewProcess(
       | {
           readonly requested: readonly string[];
           readonly previous: NativeReviewAnalysis;
-          readonly matches: readonly ReviewCandidateFindingMatch[];
+          readonly restoration: ReviewRestorationPlan;
         }
       | undefined;
     /**
@@ -699,14 +699,19 @@ export async function runReviewProcess(
       let invalidRestoration: ReviewSubstance | undefined;
       const pendingRestoration = pendingAdjudicationRestoration;
       if (pendingRestoration !== undefined) {
+        const { matches, blocked } = pendingRestoration.restoration;
         const confirmed = criticEvidence.confirmedRestorations(checked.analysis);
+        const blockedRestoration = confirmed.some(
+          ({ candidate }) => pendingRestoration.requested.includes(candidate) && blocked.includes(candidate),
+        );
         if (
+          !blockedRestoration &&
           checkAdjudicationRestoration(
             pendingRestoration.previous,
             checked.analysis,
             pendingRestoration.requested,
             confirmed,
-            pendingRestoration.matches,
+            matches,
             carryMoved,
           )
         ) {
@@ -747,7 +752,11 @@ export async function runReviewProcess(
         const confirmed = pendingRestoration ? criticEvidence.confirmedCounterchecks(pendingRestoration.requested) : [];
         const message =
           pendingRestoration && confirmed.length
-            ? steeringMessages.restoration(criticEvidence.candidateDispositions(confirmed), pendingRestoration.matches)
+            ? steeringMessages.restoration(
+                criticEvidence.candidateDispositions(confirmed),
+                pendingRestoration.restoration.matches,
+                pendingRestoration.restoration.blocked,
+              )
             : steeringMessages.substance(changedBaseline);
         return { reason: "substance", message, fail };
       }
@@ -768,17 +777,19 @@ export async function runReviewProcess(
       const adjudication = criticEvidence.adjudicationStatus(checked.analysis);
       const requireCounterchecks = (missing: readonly string[]): Step => {
         if (missing.length > 0 && steering.byReason.adjudication === 0) {
+          const restoration = criticEvidence.restorationMatches(checked.analysis);
           pendingAdjudicationRestoration = {
             requested: missing,
             previous: checked.analysis,
-            matches: criticEvidence.candidateMatches(checked.analysis),
+            restoration,
           };
           return {
             reason: "adjudication",
             message: steeringMessages.adjudication(
               missing,
               criticEvidence.candidateDispositions(missing),
-              pendingAdjudicationRestoration.matches,
+              restoration.matches,
+              restoration.blocked,
             ),
             fail: () => {
               steering.unresolved = "adjudication";

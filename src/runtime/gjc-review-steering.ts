@@ -207,10 +207,12 @@ const RETURN = "then return the final JSON object as your final message.";
 function restorationInstructions(
   dispositions: readonly ReviewCandidateDisposition[],
   matches: readonly ReviewCandidateFindingMatch[],
+  blocked: readonly string[] = [],
 ): string {
   const entries = dispositions.map(({ candidate, axes, severity, blocking }) => {
     const priority = severity === undefined ? "" : ` severity=${severity}`;
     const entry = `${candidate} axes=${axes.join(",")}${priority} blocking=${blocking}`;
+    if (blocked.includes(candidate)) return entry;
     const prior = matches.filter((match) => match.candidate === candidate);
     const [match] = prior;
     if (!match) return `${entry} ADD`;
@@ -262,10 +264,11 @@ export const steeringMessages = {
     candidates: readonly string[],
     dispositions: readonly ReviewCandidateDisposition[] = [],
     matches: readonly ReviewCandidateFindingMatch[] = [],
+    blocked: readonly string[] = [],
   ): string =>
     `${HOST} Consequential critic candidate(s) ${candidates.join(
       ", ",
-    )} were dismissed or downgraded without a completed independent countercheck. In ONE task call, launch a fresh independent critic countercheck for each listed candidate key only: agent critic, a distinct task id for each, explicit inheritContext none, and an assignment whose first line is exactly \`countercheck\` followed by that candidate key. Do not resume or steer an earlier critic. Await them. Only a refuted countercheck permits dismissal or downgrade; unresolved permits neither dismissal nor restoration. ${restorationInstructions(dispositions, matches)} Return the full JSON object as your final message.`,
+    )} were dismissed or downgraded without a completed independent countercheck. In ONE task call, launch a fresh independent critic countercheck for each listed candidate key only: agent critic, a distinct task id for each, explicit inheritContext none, and an assignment whose first line is exactly \`countercheck\` followed by that candidate key. Do not resume or steer an earlier critic. Await them. Only a refuted countercheck permits dismissal or downgrade; unresolved permits neither dismissal nor restoration. ${restorationInstructions(dispositions, matches, blocked)} Return the full JSON object as your final message.`,
   attribution: (targets: readonly AttributionSteeringTarget[]): string =>
     `${HOST} PR attribution validation classified ${targets
       .map((target) => `findings[${target.index}] as ${target.kind} (${target.reason})`)
@@ -275,8 +278,9 @@ export const steeringMessages = {
   restoration: (
     confirmed: readonly ReviewCandidateDisposition[],
     matches: readonly ReviewCandidateFindingMatch[],
+    blocked: readonly string[] = [],
   ): string =>
-    `${HOST} Your corrected result changed the findings or verdict beyond the permitted restoration. ${restorationInstructions(confirmed, matches)} Return the full JSON object as your final message.`,
+    `${HOST} Your corrected result changed the findings or verdict beyond the permitted restoration. ${restorationInstructions(confirmed, matches, blocked)} Return the full JSON object as your final message.`,
   substance: (baseline: ReviewSubstance): string =>
     `${HOST} Your corrected result changed the findings or verdict of your earlier result (${baseline.count} findings, ${baseline.blocking} blocking${baseline.checked && baseline.verdict ? `, verdict ${baseline.verdict}` : ""}). Restore every earlier finding with its severity, blocking and axes${baseline.checked ? " and the earlier verdict, preserving each original claim and every witness not targeted for repair" : ""}, keep only the requested corrections, and return the full JSON object as your final message.`,
 };
