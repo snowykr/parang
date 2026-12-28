@@ -752,9 +752,10 @@ export async function runReviewProcess(
               )
               .map(({ candidate }) => candidate)
           : [];
-        const message = confirmed.length
-          ? steeringMessages.restoration(criticEvidence.candidateDispositions(confirmed))
-          : steeringMessages.substance(changedBaseline);
+        const message =
+          pendingRestoration && confirmed.length
+            ? steeringMessages.restoration(criticEvidence.candidateDispositions(confirmed), pendingRestoration.matches)
+            : steeringMessages.substance(changedBaseline);
         return { reason: "substance", message, fail };
       }
       if (evidenceRepair !== undefined) {
@@ -781,7 +782,11 @@ export async function runReviewProcess(
           };
           return {
             reason: "adjudication",
-            message: steeringMessages.adjudication(missing, criticEvidence.candidateDispositions(missing)),
+            message: steeringMessages.adjudication(
+              missing,
+              criticEvidence.candidateDispositions(missing),
+              pendingAdjudicationRestoration.matches,
+            ),
             fail: () => {
               steering.unresolved = "adjudication";
               throw new ReviewAdjudicationError("countercheck_incomplete");
