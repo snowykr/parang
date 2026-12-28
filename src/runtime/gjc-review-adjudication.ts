@@ -1324,8 +1324,7 @@ export class ReviewAdjudicationLedger {
   private confirmedCandidateIndexes(): ReadonlySet<number> {
     const confirmed = new Set<number>();
     for (const [index, candidate] of this.candidates.entries()) {
-      const outcomes = this.completedOutcomes(candidate.candidate);
-      if (outcomes.size === 1 && outcomes.has("confirmed")) confirmed.add(index);
+      if (this.completedOutcome(candidate.candidate) === "confirmed") confirmed.add(index);
     }
     return confirmed;
   }
@@ -1409,11 +1408,13 @@ export class ReviewAdjudicationLedger {
     };
   }
 
-  private completedOutcomes(candidate: string): Set<CountercheckOutcome> {
+  private completedOutcome(candidate: string): "refuted" | "confirmed" | undefined {
     const outcomes = new Set<CountercheckOutcome>();
     for (const task of this.requestTasks)
       if (task.candidate === candidate && task.outcome !== null) outcomes.add(task.outcome);
-    return outcomes;
+    if (outcomes.size !== 1) return undefined;
+    const [outcome] = outcomes;
+    return outcome === "refuted" || outcome === "confirmed" ? outcome : undefined;
   }
 
   /** Only the merged disposition of requested consequential candidates, never report text or identity hashes. */
@@ -1448,8 +1449,7 @@ export class ReviewAdjudicationLedger {
       const candidate = this.candidates[index]!;
       if (candidate.confirmationSite !== undefined && candidate.confirmationSite === findings[match.findingIndex]!.site)
         continue;
-      const outcomes = this.completedOutcomes(candidate.candidate);
-      if (outcomes.size === 1 && outcomes.has("refuted")) continue;
+      if (this.completedOutcome(candidate.candidate) === "refuted") continue;
       transfers.push({ candidate: candidate.candidate, findingIndex: match.findingIndex });
     }
     return transfers;
@@ -1460,8 +1460,7 @@ export class ReviewAdjudicationLedger {
     const { findings, matches } = this.resolveMatches(analysis);
     const restorations: ReviewCandidateFindingMatch[] = [];
     for (const [candidateIndex, candidate] of this.candidates.entries()) {
-      const outcomes = this.completedOutcomes(candidate.candidate);
-      if (outcomes.size !== 1 || !outcomes.has("confirmed")) continue;
+      if (this.completedOutcome(candidate.candidate) !== "confirmed") continue;
       const match = matches[candidateIndex]!;
       if (match.kind !== "retained") continue;
       const finding = findings[match.findingIndex]!;
@@ -1476,12 +1475,27 @@ export class ReviewAdjudicationLedger {
     const required = this.evaluate(analysis).required;
     const completed: ReviewCompletedCountercheck[] = [];
     for (const candidate of required) {
-      const outcomes = this.completedOutcomes(candidate);
-      if (outcomes.size !== 1) continue;
-      const [outcome] = outcomes;
-      if (outcome === "refuted" || outcome === "confirmed") completed.push({ candidate, outcome });
+      const outcome = this.completedOutcome(candidate);
+      if (outcome !== undefined) completed.push({ candidate, outcome });
     }
     return completed;
+  }
+
+  /**
+   * Completed single confirmed counterchecks intersecting the frozen requested
+   * candidate keys. Unknown keys, incomplete or conflicting outcomes, and
+   * refuted results never restore.
+   */
+  confirmedCounterchecks(requested: readonly string[]): readonly string[] {
+    const known = new Set(this.candidates.map((candidate) => candidate.candidate));
+    const seen = new Set<string>();
+    const confirmed: string[] = [];
+    for (const candidate of requested) {
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      if (known.has(candidate) && this.completedOutcome(candidate) === "confirmed") confirmed.push(candidate);
+    }
+    return confirmed;
   }
 
   judge(analysis: NativeReviewAnalysis): ReviewAdjudicationJudgment {

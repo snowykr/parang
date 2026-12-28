@@ -743,15 +743,8 @@ export async function runReviewProcess(
           steering.unresolved = "substance";
           fail();
         }
-        // Read outcomes against the original request even when the attempted repair moved the site.
-        const confirmed = pendingRestoration
-          ? criticEvidence
-              .completedCounterchecks(pendingRestoration.previous)
-              .filter(
-                ({ candidate, outcome }) => outcome === "confirmed" && pendingRestoration.requested.includes(candidate),
-              )
-              .map(({ candidate }) => candidate)
-          : [];
+        // Read outcomes against the frozen original request even when the attempted repair moved the site.
+        const confirmed = pendingRestoration ? criticEvidence.confirmedCounterchecks(pendingRestoration.requested) : [];
         const message =
           pendingRestoration && confirmed.length
             ? steeringMessages.restoration(criticEvidence.candidateDispositions(confirmed), pendingRestoration.matches)

@@ -822,6 +822,11 @@ export class ReviewCriticEvidence {
     return this.adjudication.completedCounterchecks(analysis);
   }
 
+  /** Completed single confirmed counterchecks intersecting the frozen requested keys, never unknown keys. */
+  confirmedCounterchecks(requested: readonly string[]): readonly string[] {
+    return this.adjudication.confirmedCounterchecks(requested);
+  }
+
   /**
    * Canonicalizes a host-approved post-cohort check task call before dispatch.
    * Returns a block result for duplicate/ambiguous task calls.

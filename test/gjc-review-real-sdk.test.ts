@@ -3554,6 +3554,230 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+test.concurrent(
+  "#442 frozen request: confirmed restoration keeps REPLACE findings[1] after a disallowed addition",
+  async () => {
+    const otherSitePath = "src/other.ts";
+    const otherSiteHead = [
+      "export function subtract(a: number, b: number) {",
+      "  return a - b;",
+      "}",
+      "export function unrelated(): number {",
+      "  return 1;",
+      "}",
+      "",
+    ].join("\n");
+    const downgradedAtOtherSite: Finding = {
+      ...ledgerCandidate,
+      severity: "P2",
+      blocking: false,
+      evidence: { revision: "head", path: otherSitePath, startLine: 2, endLine: 2, quote: "  return a - b;" },
+      attribution: {
+        ...ledgerCandidate.attribution,
+        anchors: [{ revision: "head", path: otherSitePath, startLine: 2, endLine: 2, quote: "  return a - b;" }],
+      },
+    };
+    const sameTitleOnly = finding("  return 1;", {
+      severity: "P2",
+      blocking: false,
+      axes: ["A4"],
+      title: ledgerCandidate.title,
+      explanation: "An unrelated observation shares only the title.",
+      action: "Leave the unrelated observation unchanged.",
+      evidence: { revision: "head", path: otherSitePath, startLine: 5, endLine: 5, quote: "  return 1;" },
+      attribution: {
+        trigger: "A caller invokes unrelated expecting a constant result.",
+        before: "The helper did not exist before this change.",
+        after: "The added helper returns one.",
+        causalPath: "The added helper returns a constant value.",
+        anchors: [{ revision: "head", path: otherSitePath, startLine: 5, endLine: 5, quote: "  return 1;" }],
+      },
+    });
+    const initial = analysis([sameTitleOnly, downgradedAtOtherSite]);
+    const disallowedAddition = finding("  return a - b;", {
+      severity: "P2",
+      blocking: false,
+      axes: ["A5"],
+      title: "Disallowed added finding",
+      explanation: "This addition is not authorized by the restoration plan.",
+      action: "Do not add this finding.",
+    });
+    const disallowed = analysis([disallowedAddition, sameTitleOnly, ledgerCandidate]);
+    const restored = analysis([sameTitleOnly, ledgerCandidate]);
+    const result = await runLedgerAxesRestoration([disallowed, restored], initial, {
+      fixtureFiles: { head: { [otherSitePath]: otherSiteHead } },
+    });
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorePlan(result, "REPLACE findings[1]");
+    const initialFindings = (JSON.parse(result.resolve(initial)) as { findings: Finding[] }).findings;
+    expect(initialFindings).toEqual([sameTitleOnly, downgradedAtOtherSite]);
+    const handoff = JSON.parse(result.terminalResults[0]!) as { findings: Finding[] };
+    expect(handoff.findings).toEqual([sameTitleOnly, ledgerCandidate]);
+    expect(handoff.findings[0]).toEqual(sameTitleOnly);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 frozen request: mixed ADD, REPLACE and refuted counterchecks restore only confirmed findings",
+  async () => {
+    const otherSitePath = "src/other.ts";
+    const otherSiteHead = [
+      "export function refuted(value: number) {",
+      "  return value + 1;",
+      "}",
+      "export function untouched(value: number) {",
+      "  return value - 1;",
+      "}",
+      "",
+    ].join("\n");
+    const unrelatedWitness = finding("  return value - 1;", {
+      severity: "P2",
+      blocking: false,
+      axes: ["A1"],
+      title: "Unrelated witness stays unchanged",
+      explanation: "The unrelated observation is preserved through restoration.",
+      action: "Leave the unrelated observation unchanged.",
+      evidence: { revision: "head", path: otherSitePath, startLine: 5, endLine: 5, quote: "  return value - 1;" },
+      attribution: {
+        trigger: "A caller invokes untouched with a number.",
+        before: "The helper did not exist before this change.",
+        after: "The added helper returns value - 1.",
+        causalPath: "The added helper returns a decrement.",
+        anchors: [{ revision: "head", path: otherSitePath, startLine: 5, endLine: 5, quote: "  return value - 1;" }],
+      },
+    });
+    const restoredA6 = movedSiteNewCandidate();
+    const downgradedA6: Finding = { ...restoredA6, severity: "P2", blocking: false };
+    const refutedCandidate = finding("  return value + 1;", {
+      severity: "P1",
+      blocking: true,
+      axes: ["A4"],
+      title: "Refuted candidate remains omitted",
+      explanation: "The added helper adds one.",
+      action: "Return the original value.",
+      evidence: { revision: "head", path: otherSitePath, startLine: 2, endLine: 2, quote: "  return value + 1;" },
+      attribution: {
+        trigger: "A caller invokes refuted with a number.",
+        before: "The helper did not exist before this change.",
+        after: "The added helper returns value + 1.",
+        causalPath: "The added helper adds one.",
+        anchors: [{ revision: "head", path: otherSitePath, startLine: 2, endLine: 2, quote: "  return value + 1;" }],
+      },
+    });
+    const initial = analysis([unrelatedWitness, downgradedA6]);
+    const corrected = analysis([unrelatedWitness, restoredA6, ledgerCandidate]);
+    const countercheck = (candidate: string, axis: Axis, outcome: "confirmed" | "refuted") =>
+      submit({
+        findings: [],
+        coverage: { [axis]: "Scripted countercheck." },
+        limitations: [],
+        countercheck: {
+          candidate,
+          outcome,
+          evidence: "Inspected the admitted change and cited line.",
+          residualImpact:
+            outcome === "confirmed"
+              ? "The confirmed defect remains reachable."
+              : "The cited added helper does not introduce the claimed failure.",
+        },
+      });
+    const counterchecks: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "C1",
+                description: "C1",
+                assignment: "countercheck A2:1\nReview axis A2. Countercheck.",
+                inheritContext: "none",
+              },
+              {
+                id: "C2",
+                description: "C2",
+                assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+                inheritContext: "none",
+              },
+              {
+                id: "C3",
+                description: "C3",
+                assignment: "countercheck A4:1\nReview axis A4. Countercheck.",
+                inheritContext: "none",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: initial }, counterchecks, awaitCritics, { text: corrected }],
+      (axis, toolResults, call, user) => {
+        if (axis === "A2") {
+          if (user?.includes("countercheck A2:1"))
+            return toolResults.length === 0 ? countercheck("A2:1", axis, "confirmed") : submitted;
+          return toolResults.length === 0
+            ? submit({ findings: [ledgerCandidate], coverage: { A2: "Scripted." }, limitations: [] })
+            : submitted;
+        }
+        if (axis === "A6") {
+          if (user?.includes("countercheck A6:1"))
+            return toolResults.length === 0 ? countercheck("A6:1", axis, "confirmed") : submitted;
+          return toolResults.length === 0
+            ? submit({ findings: [restoredA6], coverage: { A6: "Scripted." }, limitations: [] })
+            : submitted;
+        }
+        if (axis === "A4") {
+          if (user?.includes("countercheck A4:1"))
+            return toolResults.length === 0 ? countercheck("A4:1", axis, "refuted") : submitted;
+          return toolResults.length === 0
+            ? submit({ findings: [refutedCandidate], coverage: { A4: "Scripted." }, limitations: [] })
+            : submitted;
+        }
+        return yieldingCritic(axis, toolResults, call, user);
+      },
+      undefined,
+      undefined,
+      {
+        fixtureFiles: {
+          ...MOVED_SITE_TRANSFER_FIXTURE,
+          head: { ...MOVED_SITE_TRANSFER_FIXTURE.head, [otherSitePath]: otherSiteHead },
+        },
+      },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(corrected));
+    expect(result.terminalResults).toEqual([result.resolve(corrected)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(9);
+    const [request] = steeringSent(result);
+    expect(request).toContain("A2:1 axes=A2 severity=P1 blocking=true ADD");
+    expect(request).toContain("A6:1 axes=A6 severity=P1 blocking=true REPLACE findings[1]");
+    expect(request).toContain("A4:1 axes=A4 severity=P1 blocking=true ADD");
+    const initialFindings = (JSON.parse(result.resolve(initial)) as { findings: Finding[] }).findings;
+    expect(initialFindings).toEqual([unrelatedWitness, downgradedA6]);
+    const handoff = JSON.parse(result.terminalResults[0]!) as { findings: Finding[]; verdict: string };
+    expect(handoff.findings).toEqual([unrelatedWitness, restoredA6, ledgerCandidate]);
+    expect(handoff.findings).toContainEqual(unrelatedWitness);
+    expect(handoff.findings.some((entry) => entry.title === refutedCandidate.title)).toBe(false);
+    expect(result.stdout).not.toContain(refutedCandidate.title);
+    expect(handoff.verdict).toBe("CHANGES_REQUESTED");
+  },
+  RUN_TIMEOUT,
+);
+
 // #272-sdk: the fixture changes a caller that reaches an untouched failure site.
 const UNTOUCHED_SITE = "export function read(value: string | null): string {\n  return value!.trim();\n}\n";
 const UNTOUCHED_QUOTE = "  return value!.trim();";
