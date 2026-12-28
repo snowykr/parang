@@ -3244,7 +3244,12 @@ const ledgerCandidate = finding("  return a - b;");
 const ledgerRestored = analysis([ledgerCandidate]);
 const ledgerOvermerged = analysis([{ ...ledgerCandidate, axes: ["A2", "A6"] }]);
 
-function runLedgerAxesRestoration(...repairs: string[]) {
+function runLedgerAxesRestoration(
+  repairs: string[],
+  initial = FINAL,
+  options?: RunOptions,
+  candidate: Finding = ledgerCandidate,
+) {
   const minor = finding("  return a - b;", { axes: ["A6"], severity: "P2", blocking: false });
   const countercheckTask: Turn = {
     tools: [
@@ -3265,7 +3270,14 @@ function runLedgerAxesRestoration(...repairs: string[]) {
     ],
   };
   return runRealReview(
-    [initialTask, awaitCritics, { text: FINAL }, countercheckTask, awaitCritics, ...repairs.map((text) => ({ text }))],
+    [
+      initialTask,
+      awaitCritics,
+      { text: initial },
+      countercheckTask,
+      awaitCritics,
+      ...repairs.map((text) => ({ text })),
+    ],
     (axis, toolResults, call, user) => {
       if (axis !== "A2" && axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
       if (toolResults.length > 0) return submitted;
@@ -3282,18 +3294,21 @@ function runLedgerAxesRestoration(...repairs: string[]) {
           },
         });
       return submit({
-        findings: [axis === "A2" ? ledgerCandidate : minor],
+        findings: [axis === "A2" ? candidate : minor],
         coverage: { [axis]: "Scripted." },
         limitations: [],
       });
     },
+    undefined,
+    undefined,
+    options,
   );
 }
 
 test.concurrent(
   "#442 ledger axes: restoring only A2 succeeds without correction despite the matching A6 report",
   async () => {
-    const result = await runLedgerAxesRestoration(ledgerRestored);
+    const result = await runLedgerAxesRestoration([ledgerRestored]);
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe(result.resolve(ledgerRestored));
@@ -3308,7 +3323,7 @@ test.concurrent(
 test.concurrent(
   "#442 ledger axes: repeated restoration with the nonblocking A6 axis fails closed",
   async () => {
-    const result = await runLedgerAxesRestoration(ledgerOvermerged, ledgerOvermerged);
+    const result = await runLedgerAxesRestoration([ledgerOvermerged, ledgerOvermerged]);
     expectFailed(
       result,
       "Review analysis repair changed its findings or verdict",
@@ -3322,7 +3337,7 @@ test.concurrent(
 test.concurrent(
   "#442 ledger axes: adjudication and correction specify only the admitted A2 disposition",
   async () => {
-    const result = await runLedgerAxesRestoration(ledgerOvermerged, ledgerRestored);
+    const result = await runLedgerAxesRestoration([ledgerOvermerged, ledgerRestored]);
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe(result.resolve(ledgerRestored));
@@ -3342,6 +3357,290 @@ test.concurrent(
       expect(message).not.toContain(ledgerCandidate.action);
       expect(message).not.toContain("Inspected the changed subtraction path.");
       expect(message).not.toContain("The subtraction remains reachable.");
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+function expectRestorePlan(result: RealReview, operation: "ADD" | "REPLACE findings[0]" | "REPLACE findings[1]") {
+  const messages = steeringSent(result);
+  expect(messages).toHaveLength(2);
+  for (const message of messages) {
+    expect(message.match(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/g)).toEqual([
+      `A2:1 axes=A2 severity=P1 blocking=true ${operation}`,
+    ]);
+    expect(message).not.toContain("A6");
+    expect(message).not.toContain("src/app.ts");
+    expect(message).not.toContain(ledgerCandidate.evidence.quote.trim());
+    expect(message).not.toContain(ledgerCandidate.title);
+    expect(message).not.toContain(ledgerCandidate.explanation);
+    expect(message).not.toContain(ledgerCandidate.action);
+    expect(message).not.toContain("Inspected the changed subtraction path.");
+    expect(message).not.toContain("The subtraction remains reachable.");
+  }
+}
+
+test.concurrent(
+  "#442 restore plan: an unmatched A2 remains ADD after an overmerged restoration",
+  async () => {
+    const result = await runLedgerAxesRestoration([ledgerOvermerged, ledgerOvermerged]);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorePlan(result, "ADD");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 initial overmerge: adding the canonical A2 beside the overmerged original fails closed without a duplicate handoff",
+  async () => {
+    const overmerged = (JSON.parse(ledgerOvermerged) as { findings: Finding[] }).findings;
+    const duplicated = analysis([...overmerged, ledgerCandidate]);
+    const result = await runLedgerAxesRestoration([duplicated, duplicated], ledgerOvermerged);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    // No erroneous duplicate handoff: the overmerged original must be replaced at
+    // its original index rather than kept alongside the canonical A2.
+    expect(result.terminalResults).toEqual([]);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    for (const message of messages) {
+      expect(message).toContain("A2:1 axes=A2 severity=P1 blocking=true REPLACE findings[0]");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true ADD\b/);
+      expect(message).not.toContain("A6");
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 initial overmerge: replacing only the confirmed A2 keeps an unrelated finding and clears the A6 block",
+  async () => {
+    const unrelated: Finding = { ...movedSiteNewCandidate(), severity: "P2", blocking: false, axes: ["A4"] };
+    const overmerged: Finding = { ...ledgerCandidate, axes: ["A2", "A6"] };
+    const initial = analysis([unrelated, overmerged]);
+    const restored = analysis([unrelated, ledgerCandidate]);
+    const result = await runLedgerAxesRestoration([restored], initial, {
+      fixtureFiles: { head: { "src/new.ts": MOVED_SITE_NEW } },
+    });
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(1);
+    for (const message of messages) {
+      expect(message).toContain("A2:1 axes=A2 severity=P1 blocking=true REPLACE findings[1]");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true ADD\b/);
+      expect(message).not.toContain("A6");
+      expect(message).not.toContain(unrelated.title);
+      expect(message).not.toContain(unrelated.evidence.path);
+      expect(message).not.toContain(unrelated.evidence.quote.trim());
+    }
+    const handoff = JSON.parse(result.terminalResults[0]!) as {
+      findings: Finding[];
+      axes: Record<string, { verdict: string }>;
+    };
+    expect(handoff.findings).toEqual([unrelated, ledgerCandidate]);
+    expect(handoff.findings[0]).toEqual(unrelated);
+    expect(handoff.axes.A6?.verdict).toBe("APPROVED");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 initial overmerge: a P2 blocking original stays blocked without ADD or REPLACE and fails handoff",
+  async () => {
+    const overmerged: Finding = { ...ledgerCandidate, axes: ["A2", "A6"], severity: "P2", blocking: true };
+    const initial = analysis([overmerged]);
+    const duplicated = analysis([overmerged, ledgerCandidate]);
+    const result = await runLedgerAxesRestoration([duplicated, duplicated], initial);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.terminalResults).toEqual([]);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    for (const message of messages) {
+      expect(message).toContain("Host ledger: A2:1 axes=A2 severity=P1 blocking=true.");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/);
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restore plan: REPLACE targets the original downgrade even after the repair moves it to index zero",
+  async () => {
+    const unrelated: Finding = { ...movedSiteNewCandidate(), severity: "P2", blocking: false, axes: ["A4"] };
+    const downgraded: Finding = { ...ledgerCandidate, severity: "P2", blocking: false };
+    const initial = analysis([unrelated, downgraded]);
+    const reordered = analysis([{ ...ledgerCandidate, axes: ["A2", "A6"] }, unrelated]);
+    const restored = analysis([unrelated, ledgerCandidate]);
+    const options = { fixtureFiles: { head: { "src/new.ts": MOVED_SITE_NEW } } };
+    const result = await runLedgerAxesRestoration([reordered, restored], initial, options);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorePlan(result, "REPLACE findings[1]");
+    for (const message of steeringSent(result)) {
+      expect(message).not.toContain(unrelated.title);
+      expect(message).not.toContain(unrelated.evidence.path);
+      expect(message).not.toContain(unrelated.evidence.quote.trim());
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration integrity: a reduced overmerge cannot change its same-site attribution anchor without substance correction",
+  async () => {
+    const other = movedSiteNewCandidate();
+    const overmerged: Finding = { ...ledgerCandidate, axes: ["A2", "A6"] };
+    const initial = analysis([overmerged, other]);
+    const wrongAnchor: Finding = {
+      ...ledgerCandidate,
+      attribution: {
+        ...ledgerCandidate.attribution,
+        anchors: [{ revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a + b;" }],
+      },
+    };
+    const restoredWithWrongAnchor = analysis([wrongAnchor, other]);
+    const result = await runLedgerAxesRestoration([restoredWithWrongAnchor, restoredWithWrongAnchor], initial, {
+      fixtureFiles: { head: { "src/new.ts": MOVED_SITE_NEW } },
+    });
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorePlan(result, "REPLACE findings[0]");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration integrity: returning the confirmed overmerge unchanged still requires canonical restoration",
+  async () => {
+    const result = await runLedgerAxesRestoration([ledgerOvermerged, ledgerRestored], ledgerOvermerged);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(ledgerRestored));
+    expect(result.terminalResults).toEqual([result.resolve(ledgerRestored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorePlan(result, "REPLACE findings[0]");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration integrity: restoring only the downgraded duplicate cannot keep the same-root overmerge",
+  async () => {
+    const downgraded: Finding = { ...ledgerCandidate, severity: "P2", blocking: false };
+    const overmerged: Finding = { ...ledgerCandidate, axes: ["A2", "A6"] };
+    const initial = analysis([downgraded, overmerged]);
+    const restoredOnlyDowngraded = analysis([ledgerCandidate, overmerged]);
+    const result = await runLedgerAxesRestoration([restoredOnlyDowngraded, restoredOnlyDowngraded], initial);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.terminalResults).toEqual([]);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    for (const message of messages) {
+      expect(message).toContain("Host ledger: A2:1 axes=A2 severity=P1 blocking=true.");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/);
+      expect(message).not.toContain("A6");
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+const EXACT_SITE_RESTORATION =
+  "For same-site REPLACE, change only axes, severity and blocking; preserve every other field exactly as submitted in the frozen result.";
+
+test.concurrent(
+  "#442 exact site: frozen same-site REPLACE preserves fields and cross-revision ambiguity fails closed",
+  async () => {
+    const original: Finding = { ...ledgerCandidate, title: "Add subtracts" };
+    const frozen = analysis([{ ...original, title: "add subtracts", axes: ["A2", "A6"] }]);
+    const copied = analysis([original]);
+    const restored = analysis([ledgerCandidate]);
+    const result = await runLedgerAxesRestoration([copied, restored], frozen, undefined, original);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toContain("changed the findings or verdict");
+    for (const message of messages) {
+      expect(message).toContain("A2:1 axes=A2 severity=P1 blocking=true REPLACE findings[0]");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true ADD\b/);
+      expect(message).toContain(EXACT_SITE_RESTORATION);
+    }
+
+    const candidate = finding("  return a");
+    const downgraded: Finding = { ...candidate, severity: "P2", blocking: false };
+    const baseObservation: Finding = {
+      ...downgraded,
+      axes: ["A6"],
+      evidence: { ...downgraded.evidence, revision: "base" },
+    };
+    const crossInitial = analysis([downgraded, baseObservation]);
+    const crossRestored = analysis([candidate, baseObservation]);
+    const crossResult = await runLedgerAxesRestoration(
+      [crossRestored, crossRestored],
+      crossInitial,
+      {
+        fixtureFiles: { base: { "src/app.ts": "export function add(a: number, b: number) {\n  return a + b;\n}\n" } },
+      },
+      candidate,
+    );
+    expectFailed(
+      crossResult,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(crossResult.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(crossResult.terminalResults).toEqual([]);
+    const crossMessages = steeringSent(crossResult);
+    expect(crossMessages).toHaveLength(2);
+    for (const message of crossMessages) {
+      expect(message).toContain("Host ledger: A2:1 axes=A2 severity=P1 blocking=true.");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/);
+      expect(message).not.toContain("A6");
     }
   },
   RUN_TIMEOUT,
@@ -3479,6 +3778,230 @@ test.concurrent(
     expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
     expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 frozen request: confirmed restoration keeps REPLACE findings[1] after a disallowed addition",
+  async () => {
+    const otherSitePath = "src/other.ts";
+    const otherSiteHead = [
+      "export function subtract(a: number, b: number) {",
+      "  return a - b;",
+      "}",
+      "export function unrelated(): number {",
+      "  return 1;",
+      "}",
+      "",
+    ].join("\n");
+    const downgradedAtOtherSite: Finding = {
+      ...ledgerCandidate,
+      severity: "P2",
+      blocking: false,
+      evidence: { revision: "head", path: otherSitePath, startLine: 2, endLine: 2, quote: "  return a - b;" },
+      attribution: {
+        ...ledgerCandidate.attribution,
+        anchors: [{ revision: "head", path: otherSitePath, startLine: 2, endLine: 2, quote: "  return a - b;" }],
+      },
+    };
+    const sameTitleOnly = finding("  return 1;", {
+      severity: "P2",
+      blocking: false,
+      axes: ["A4"],
+      title: ledgerCandidate.title,
+      explanation: "An unrelated observation shares only the title.",
+      action: "Leave the unrelated observation unchanged.",
+      evidence: { revision: "head", path: otherSitePath, startLine: 5, endLine: 5, quote: "  return 1;" },
+      attribution: {
+        trigger: "A caller invokes unrelated expecting a constant result.",
+        before: "The helper did not exist before this change.",
+        after: "The added helper returns one.",
+        causalPath: "The added helper returns a constant value.",
+        anchors: [{ revision: "head", path: otherSitePath, startLine: 5, endLine: 5, quote: "  return 1;" }],
+      },
+    });
+    const initial = analysis([sameTitleOnly, downgradedAtOtherSite]);
+    const disallowedAddition = finding("  return a - b;", {
+      severity: "P2",
+      blocking: false,
+      axes: ["A5"],
+      title: "Disallowed added finding",
+      explanation: "This addition is not authorized by the restoration plan.",
+      action: "Do not add this finding.",
+    });
+    const disallowed = analysis([disallowedAddition, sameTitleOnly, ledgerCandidate]);
+    const restored = analysis([sameTitleOnly, ledgerCandidate]);
+    const result = await runLedgerAxesRestoration([disallowed, restored], initial, {
+      fixtureFiles: { head: { [otherSitePath]: otherSiteHead } },
+    });
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorePlan(result, "REPLACE findings[1]");
+    const initialFindings = (JSON.parse(result.resolve(initial)) as { findings: Finding[] }).findings;
+    expect(initialFindings).toEqual([sameTitleOnly, downgradedAtOtherSite]);
+    const handoff = JSON.parse(result.terminalResults[0]!) as { findings: Finding[] };
+    expect(handoff.findings).toEqual([sameTitleOnly, ledgerCandidate]);
+    expect(handoff.findings[0]).toEqual(sameTitleOnly);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 frozen request: mixed ADD, REPLACE and refuted counterchecks restore only confirmed findings",
+  async () => {
+    const otherSitePath = "src/other.ts";
+    const otherSiteHead = [
+      "export function refuted(value: number) {",
+      "  return value + 1;",
+      "}",
+      "export function untouched(value: number) {",
+      "  return value - 1;",
+      "}",
+      "",
+    ].join("\n");
+    const unrelatedWitness = finding("  return value - 1;", {
+      severity: "P2",
+      blocking: false,
+      axes: ["A1"],
+      title: "Unrelated witness stays unchanged",
+      explanation: "The unrelated observation is preserved through restoration.",
+      action: "Leave the unrelated observation unchanged.",
+      evidence: { revision: "head", path: otherSitePath, startLine: 5, endLine: 5, quote: "  return value - 1;" },
+      attribution: {
+        trigger: "A caller invokes untouched with a number.",
+        before: "The helper did not exist before this change.",
+        after: "The added helper returns value - 1.",
+        causalPath: "The added helper returns a decrement.",
+        anchors: [{ revision: "head", path: otherSitePath, startLine: 5, endLine: 5, quote: "  return value - 1;" }],
+      },
+    });
+    const restoredA6 = movedSiteNewCandidate();
+    const downgradedA6: Finding = { ...restoredA6, severity: "P2", blocking: false };
+    const refutedCandidate = finding("  return value + 1;", {
+      severity: "P1",
+      blocking: true,
+      axes: ["A4"],
+      title: "Refuted candidate remains omitted",
+      explanation: "The added helper adds one.",
+      action: "Return the original value.",
+      evidence: { revision: "head", path: otherSitePath, startLine: 2, endLine: 2, quote: "  return value + 1;" },
+      attribution: {
+        trigger: "A caller invokes refuted with a number.",
+        before: "The helper did not exist before this change.",
+        after: "The added helper returns value + 1.",
+        causalPath: "The added helper adds one.",
+        anchors: [{ revision: "head", path: otherSitePath, startLine: 2, endLine: 2, quote: "  return value + 1;" }],
+      },
+    });
+    const initial = analysis([unrelatedWitness, downgradedA6]);
+    const corrected = analysis([unrelatedWitness, restoredA6, ledgerCandidate]);
+    const countercheck = (candidate: string, axis: Axis, outcome: "confirmed" | "refuted") =>
+      submit({
+        findings: [],
+        coverage: { [axis]: "Scripted countercheck." },
+        limitations: [],
+        countercheck: {
+          candidate,
+          outcome,
+          evidence: "Inspected the admitted change and cited line.",
+          residualImpact:
+            outcome === "confirmed"
+              ? "The confirmed defect remains reachable."
+              : "The cited added helper does not introduce the claimed failure.",
+        },
+      });
+    const counterchecks: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "C1",
+                description: "C1",
+                assignment: "countercheck A2:1\nReview axis A2. Countercheck.",
+                inheritContext: "none",
+              },
+              {
+                id: "C2",
+                description: "C2",
+                assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+                inheritContext: "none",
+              },
+              {
+                id: "C3",
+                description: "C3",
+                assignment: "countercheck A4:1\nReview axis A4. Countercheck.",
+                inheritContext: "none",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: initial }, counterchecks, awaitCritics, { text: corrected }],
+      (axis, toolResults, call, user) => {
+        if (axis === "A2") {
+          if (user?.includes("countercheck A2:1"))
+            return toolResults.length === 0 ? countercheck("A2:1", axis, "confirmed") : submitted;
+          return toolResults.length === 0
+            ? submit({ findings: [ledgerCandidate], coverage: { A2: "Scripted." }, limitations: [] })
+            : submitted;
+        }
+        if (axis === "A6") {
+          if (user?.includes("countercheck A6:1"))
+            return toolResults.length === 0 ? countercheck("A6:1", axis, "confirmed") : submitted;
+          return toolResults.length === 0
+            ? submit({ findings: [restoredA6], coverage: { A6: "Scripted." }, limitations: [] })
+            : submitted;
+        }
+        if (axis === "A4") {
+          if (user?.includes("countercheck A4:1"))
+            return toolResults.length === 0 ? countercheck("A4:1", axis, "refuted") : submitted;
+          return toolResults.length === 0
+            ? submit({ findings: [refutedCandidate], coverage: { A4: "Scripted." }, limitations: [] })
+            : submitted;
+        }
+        return yieldingCritic(axis, toolResults, call, user);
+      },
+      undefined,
+      undefined,
+      {
+        fixtureFiles: {
+          ...MOVED_SITE_TRANSFER_FIXTURE,
+          head: { ...MOVED_SITE_TRANSFER_FIXTURE.head, [otherSitePath]: otherSiteHead },
+        },
+      },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(corrected));
+    expect(result.terminalResults).toEqual([result.resolve(corrected)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(9);
+    const [request] = steeringSent(result);
+    expect(request).toContain("A2:1 axes=A2 severity=P1 blocking=true ADD");
+    expect(request).toContain("A6:1 axes=A6 severity=P1 blocking=true REPLACE findings[1]");
+    expect(request).toContain("A4:1 axes=A4 severity=P1 blocking=true ADD");
+    const initialFindings = (JSON.parse(result.resolve(initial)) as { findings: Finding[] }).findings;
+    expect(initialFindings).toEqual([unrelatedWitness, downgradedA6]);
+    const handoff = JSON.parse(result.terminalResults[0]!) as { findings: Finding[]; verdict: string };
+    expect(handoff.findings).toEqual([unrelatedWitness, restoredA6, ledgerCandidate]);
+    expect(handoff.findings).toContainEqual(unrelatedWitness);
+    expect(handoff.findings.some((entry) => entry.title === refutedCandidate.title)).toBe(false);
+    expect(result.stdout).not.toContain(refutedCandidate.title);
+    expect(handoff.verdict).toBe("CHANGES_REQUESTED");
   },
   RUN_TIMEOUT,
 );

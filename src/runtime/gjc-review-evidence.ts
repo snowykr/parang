@@ -15,6 +15,7 @@ import {
   type ReviewCandidateFindingMatch,
   type ReviewCandidateReport,
   type ReviewCompletedCountercheck,
+  type ReviewRestorationPlan,
   validReviewSubmission,
 } from "./gjc-review-adjudication.js";
 
@@ -808,6 +809,11 @@ export class ReviewCriticEvidence {
     return this.adjudication.candidateMatches(analysis);
   }
 
+  /** Restoration correspondence fixed before the first adjudication countercheck. */
+  restorationMatches(analysis: NativeReviewAnalysis): ReviewRestorationPlan {
+    return this.adjudication.restorationMatches(analysis);
+  }
+
   unrefutedSiteTransfers(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
     return this.adjudication.unrefutedSiteTransfers(analysis);
   }
@@ -820,6 +826,11 @@ export class ReviewCriticEvidence {
   /** Completed refuted or confirmed counterchecks for candidates this analysis still requires. */
   completedCounterchecks(analysis: NativeReviewAnalysis): readonly ReviewCompletedCountercheck[] {
     return this.adjudication.completedCounterchecks(analysis);
+  }
+
+  /** Completed single confirmed counterchecks intersecting the frozen requested keys, never unknown keys. */
+  confirmedCounterchecks(requested: readonly string[]): readonly string[] {
+    return this.adjudication.confirmedCounterchecks(requested);
   }
 
   /**

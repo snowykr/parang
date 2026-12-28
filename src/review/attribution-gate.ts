@@ -469,15 +469,7 @@ export function matchAttributionCorrection(
     if (!eligible.has(previousIndex)) return { ok: false, reason: "unrelated_finding_changed" };
     // Only the evidence identifies the original site. Anchors and causal
     // explanations may be repaired without abandoning that citation.
-    const before = previous.findings[previousIndex]!.evidence;
-    const after = next.findings[remainingNext[0]!]!.evidence;
-    if (
-      before.revision !== after.revision ||
-      before.path.replace(/^(?:\.\/)+/, "") !== after.path.replace(/^(?:\.\/)+/, "") ||
-      before.startLine !== after.startLine ||
-      before.endLine !== after.endLine ||
-      before.quote !== after.quote
-    )
+    if (!sameEvidenceSite(previous.findings[previousIndex]!.evidence, next.findings[remainingNext[0]!]!.evidence))
       changedSites.add(previousIndex);
     matchedPrevious.set(previousIndex, remainingNext[0]!);
   }
@@ -495,6 +487,24 @@ const CONSEQUENTIAL_SEVERITIES: ReadonlySet<string> = new Set(["P0", "P1"]);
 
 function consequentialFinding(finding: NativeReviewAnalysis["findings"][number]): boolean {
   return finding.blocking || CONSEQUENTIAL_SEVERITIES.has(finding.severity);
+}
+
+function sameEvidenceSite(
+  left: NativeReviewAnalysis["findings"][number]["evidence"],
+  right: NativeReviewAnalysis["findings"][number]["evidence"],
+): boolean {
+  return (
+    left.revision === right.revision &&
+    left.path.replace(/^(?:\.\/)+/, "") === right.path.replace(/^(?:\.\/)+/, "") &&
+    left.startLine === right.startLine &&
+    left.endLine === right.endLine &&
+    left.quote === right.quote
+  );
+}
+
+function restorationContent(finding: NativeReviewAnalysis["findings"][number]): string {
+  const { severity: _severity, blocking: _blocking, axes: _axes, ...content } = finding;
+  return canonicalizeJson(content as unknown as JsonValue);
 }
 
 export interface AdjudicationCandidateMatch {
@@ -559,6 +569,12 @@ export function checkAdjudicationRestoration(
     if (indexes.length === 1) {
       if (previousRemoved.has(indexes[0]!)) return false;
       const restored = confirmedRestorations.find((match) => match.candidate === candidate)!;
+      const before = previous.findings[indexes[0]!]!;
+      const after = next.findings[restored.findingIndex]!;
+      // A same-site replacement restores only disposition and axes; a site
+      // transfer may replace the citation and witness with the canonical finding.
+      if (sameEvidenceSite(before.evidence, after.evidence) && restorationContent(before) !== restorationContent(after))
+        return false;
       previousRemoved.set(indexes[0]!, restored.findingIndex);
     }
   }

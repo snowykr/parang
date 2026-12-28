@@ -867,6 +867,37 @@ test("requires independent six-axis coverage without shrinking evidence investig
   expect(GJC_REVIEW_CRITIC).toContain("Submit your independent initial analysis before sharing conclusions");
 });
 
+test("#442 restore plan", () => {
+  for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
+    expect(instructions).toContain(
+      "Before merging, select only blocking or P0/P1 findings, keeping their original 1-based positions in the full findings array.",
+    );
+    expect(instructions).toContain(
+      "Exclude non-blocking P2/P3 findings from ledger identity and axes merges, but do not ignore distinct observations.",
+    );
+    expect(instructions).toContain("Keep different ledger roots separate even for the same defect.");
+    expect(instructions).toContain(
+      "When carrying a candidate into the coordinator's initial result, preserve ledger identity: copy title, explanation, action and citation site exactly.",
+    );
+  }
+});
+
+test("#442 restoration integrity", () => {
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "Follow only the exact operation explicitly named for each requested candidate in the frozen host ledger; never infer ADD or REPLACE.",
+  );
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "If a confirmed candidate has no explicit host ledger operation, do not restore it and treat the submission as incomplete.",
+  );
+  expect(GJC_REVIEW_PROMPT).not.toContain("ADD an omitted root as a new finding");
+});
+
+test("#442 exact site", () => {
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "For same-site REPLACE, change only axes, severity and blocking; preserve every other field exactly as submitted in the frozen result.",
+  );
+});
+
 test("#442 paired access", () => {
   for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
     expect(instructions).toContain(

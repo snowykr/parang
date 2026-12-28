@@ -33,7 +33,7 @@ import { REVIEW_ATTRIBUTION_BUDGET } from "../review/change-inventory.js";
 import {
   REVIEW_ADJUDICATION_ERROR,
   ReviewAdjudicationError,
-  type ReviewCandidateFindingMatch,
+  type ReviewRestorationPlan,
   steerableCounterchecks,
   stripTaskDuplicatePolicy,
 } from "./gjc-review-adjudication.js";
@@ -573,7 +573,7 @@ export async function runReviewProcess(
       | {
           readonly requested: readonly string[];
           readonly previous: NativeReviewAnalysis;
-          readonly matches: readonly ReviewCandidateFindingMatch[];
+          readonly restoration: ReviewRestorationPlan;
         }
       | undefined;
     /**
@@ -699,14 +699,23 @@ export async function runReviewProcess(
       let invalidRestoration: ReviewSubstance | undefined;
       const pendingRestoration = pendingAdjudicationRestoration;
       if (pendingRestoration !== undefined) {
+        const { matches, blocked } = pendingRestoration.restoration;
         const confirmed = criticEvidence.confirmedRestorations(checked.analysis);
+        const unappliedRestoration = criticEvidence
+          .confirmedCounterchecks(pendingRestoration.requested)
+          .some((candidate) => !confirmed.some((match) => match.candidate === candidate));
+        const blockedRestoration = confirmed.some(
+          ({ candidate }) => pendingRestoration.requested.includes(candidate) && blocked.includes(candidate),
+        );
         if (
+          !blockedRestoration &&
+          !unappliedRestoration &&
           checkAdjudicationRestoration(
             pendingRestoration.previous,
             checked.analysis,
             pendingRestoration.requested,
             confirmed,
-            pendingRestoration.matches,
+            matches,
             carryMoved,
           )
         ) {
@@ -743,18 +752,16 @@ export async function runReviewProcess(
           steering.unresolved = "substance";
           fail();
         }
-        // Read outcomes against the original request even when the attempted repair moved the site.
-        const confirmed = pendingRestoration
-          ? criticEvidence
-              .completedCounterchecks(pendingRestoration.previous)
-              .filter(
-                ({ candidate, outcome }) => outcome === "confirmed" && pendingRestoration.requested.includes(candidate),
+        // Read outcomes against the frozen original request even when the attempted repair moved the site.
+        const confirmed = pendingRestoration ? criticEvidence.confirmedCounterchecks(pendingRestoration.requested) : [];
+        const message =
+          pendingRestoration && confirmed.length
+            ? steeringMessages.restoration(
+                criticEvidence.candidateDispositions(confirmed),
+                pendingRestoration.restoration.matches,
+                pendingRestoration.restoration.blocked,
               )
-              .map(({ candidate }) => candidate)
-          : [];
-        const message = confirmed.length
-          ? steeringMessages.restoration(criticEvidence.candidateDispositions(confirmed))
-          : steeringMessages.substance(changedBaseline);
+            : steeringMessages.substance(changedBaseline);
         return { reason: "substance", message, fail };
       }
       if (evidenceRepair !== undefined) {
@@ -774,14 +781,20 @@ export async function runReviewProcess(
       const adjudication = criticEvidence.adjudicationStatus(checked.analysis);
       const requireCounterchecks = (missing: readonly string[]): Step => {
         if (missing.length > 0 && steering.byReason.adjudication === 0) {
+          const restoration = criticEvidence.restorationMatches(checked.analysis);
           pendingAdjudicationRestoration = {
             requested: missing,
             previous: checked.analysis,
-            matches: criticEvidence.candidateMatches(checked.analysis),
+            restoration,
           };
           return {
             reason: "adjudication",
-            message: steeringMessages.adjudication(missing, criticEvidence.candidateDispositions(missing)),
+            message: steeringMessages.adjudication(
+              missing,
+              criticEvidence.candidateDispositions(missing),
+              restoration.matches,
+              restoration.blocked,
+            ),
             fail: () => {
               steering.unresolved = "adjudication";
               throw new ReviewAdjudicationError("countercheck_incomplete");
