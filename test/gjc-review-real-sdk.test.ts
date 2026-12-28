@@ -2951,6 +2951,15 @@ test.concurrent(
     expect(result.stdout).toBe("");
     expect(result.exitCode).not.toBe(0);
     expect(result.snapshot.outcome).toBe("error");
+    expect(result.snapshot.adjudication).toEqual({
+      overflow: false,
+      exact: false,
+      logical: false,
+      multiKey: false,
+      sameTitle: false,
+      missing: 1,
+      restoration: null,
+    });
     expect(result.snapshot.criticEvidence?.rejection).toBeNull();
     expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
     expect(steeringSent(result)[0]).toContain("A6:1");

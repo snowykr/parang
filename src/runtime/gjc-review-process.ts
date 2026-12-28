@@ -190,7 +190,8 @@ function consequentialFinding(finding: NativeReviewAnalysis["findings"][number])
 }
 
 function restorationFailureReceipt(
-  restoration: Exclude<ReviewAdjudicationReceipt["restoration"], null>,
+  restoration: ReviewAdjudicationReceipt["restoration"],
+  missing = 0,
 ): ReviewAdjudicationReceipt {
   return {
     overflow: false,
@@ -198,7 +199,7 @@ function restorationFailureReceipt(
     logical: false,
     multiKey: false,
     sameTitle: false,
-    missing: 0,
+    missing,
     restoration,
   };
 }
@@ -822,13 +823,13 @@ export async function runReviewProcess(
             ),
             fail: () => {
               steering.unresolved = "adjudication";
-              if (adjudicationFailure !== undefined) diagnostics?.setAdjudication(adjudicationFailure);
+              diagnostics?.setAdjudication(adjudicationFailure ?? restorationFailureReceipt(null, missing.length));
               throw new ReviewAdjudicationError("countercheck_incomplete");
             },
           };
         }
         if (steering.byReason.adjudication > 0) steering.unresolved = "adjudication";
-        if (adjudicationFailure !== undefined) diagnostics?.setAdjudication(adjudicationFailure);
+        diagnostics?.setAdjudication(adjudicationFailure ?? restorationFailureReceipt(null, missing.length));
         throw new ReviewAdjudicationError(adjudication.reason ?? "countercheck_incomplete");
       };
       if (!adjudication.satisfied) return requireCounterchecks(steerableCounterchecks(adjudication));
