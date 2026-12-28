@@ -3244,7 +3244,12 @@ const ledgerCandidate = finding("  return a - b;");
 const ledgerRestored = analysis([ledgerCandidate]);
 const ledgerOvermerged = analysis([{ ...ledgerCandidate, axes: ["A2", "A6"] }]);
 
-function runLedgerAxesRestoration(repairs: string[], initial = FINAL, options?: RunOptions) {
+function runLedgerAxesRestoration(
+  repairs: string[],
+  initial = FINAL,
+  options?: RunOptions,
+  candidate: Finding = ledgerCandidate,
+) {
   const minor = finding("  return a - b;", { axes: ["A6"], severity: "P2", blocking: false });
   const countercheckTask: Turn = {
     tools: [
@@ -3289,7 +3294,7 @@ function runLedgerAxesRestoration(repairs: string[], initial = FINAL, options?: 
           },
         });
       return submit({
-        findings: [axis === "A2" ? ledgerCandidate : minor],
+        findings: [axis === "A2" ? candidate : minor],
         coverage: { [axis]: "Scripted." },
         limitations: [],
       });
@@ -3570,6 +3575,69 @@ test.concurrent(
     const messages = steeringSent(result);
     expect(messages).toHaveLength(2);
     for (const message of messages) {
+      expect(message).toContain("Host ledger: A2:1 axes=A2 severity=P1 blocking=true.");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/);
+      expect(message).not.toContain("A6");
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+const EXACT_SITE_RESTORATION =
+  "For same-site REPLACE, change only axes, severity and blocking; preserve every other field exactly as submitted in the frozen result.";
+
+test.concurrent(
+  "#442 exact site: frozen same-site REPLACE preserves fields and cross-revision ambiguity fails closed",
+  async () => {
+    const original: Finding = { ...ledgerCandidate, title: "Add subtracts" };
+    const frozen = analysis([{ ...original, title: "add subtracts", axes: ["A2", "A6"] }]);
+    const copied = analysis([original]);
+    const restored = analysis([ledgerCandidate]);
+    const result = await runLedgerAxesRestoration([copied, restored], frozen, undefined, original);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toContain("changed the findings or verdict");
+    for (const message of messages) {
+      expect(message).toContain("A2:1 axes=A2 severity=P1 blocking=true REPLACE findings[0]");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true ADD\b/);
+      expect(message).toContain(EXACT_SITE_RESTORATION);
+    }
+
+    const candidate = finding("  return a");
+    const downgraded: Finding = { ...candidate, severity: "P2", blocking: false };
+    const baseObservation: Finding = {
+      ...downgraded,
+      axes: ["A6"],
+      evidence: { ...downgraded.evidence, revision: "base" },
+    };
+    const crossInitial = analysis([downgraded, baseObservation]);
+    const crossRestored = analysis([candidate, baseObservation]);
+    const crossResult = await runLedgerAxesRestoration(
+      [crossRestored, crossRestored],
+      crossInitial,
+      {
+        fixtureFiles: { base: { "src/app.ts": "export function add(a: number, b: number) {\n  return a + b;\n}\n" } },
+      },
+      candidate,
+    );
+    expectFailed(
+      crossResult,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(crossResult.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(crossResult.terminalResults).toEqual([]);
+    const crossMessages = steeringSent(crossResult);
+    expect(crossMessages).toHaveLength(2);
+    for (const message of crossMessages) {
       expect(message).toContain("Host ledger: A2:1 axes=A2 severity=P1 blocking=true.");
       expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/);
       expect(message).not.toContain("A6");

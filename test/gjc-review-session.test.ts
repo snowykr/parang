@@ -892,6 +892,12 @@ test("#442 restoration integrity", () => {
   expect(GJC_REVIEW_PROMPT).not.toContain("ADD an omitted root as a new finding");
 });
 
+test("#442 exact site", () => {
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "For same-site REPLACE, change only axes, severity and blocking; preserve every other field exactly as submitted in the frozen result.",
+  );
+});
+
 test("#442 paired access", () => {
   for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
     expect(instructions).toContain(
