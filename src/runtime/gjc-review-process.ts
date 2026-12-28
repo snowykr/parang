@@ -33,6 +33,7 @@ import { REVIEW_ATTRIBUTION_BUDGET } from "../review/change-inventory.js";
 import {
   REVIEW_ADJUDICATION_ERROR,
   ReviewAdjudicationError,
+  type ReviewAdjudicationReceipt,
   type ReviewRestorationPlan,
   steerableCounterchecks,
   stripTaskDuplicatePolicy,
@@ -186,6 +187,20 @@ export interface ReviewProcessOptions {
 
 function consequentialFinding(finding: NativeReviewAnalysis["findings"][number]): boolean {
   return finding.blocking || finding.severity === "P0" || finding.severity === "P1";
+}
+
+function restorationFailureReceipt(
+  restoration: Exclude<ReviewAdjudicationReceipt["restoration"], null>,
+): ReviewAdjudicationReceipt {
+  return {
+    overflow: false,
+    exact: false,
+    logical: false,
+    multiKey: false,
+    sameTitle: false,
+    missing: 0,
+    restoration,
+  };
 }
 
 function findingReviewAxis(finding: NativeReviewAnalysis["findings"][number] | undefined): string {
@@ -697,6 +712,7 @@ export async function runReviewProcess(
         pendingAttributionCheck = undefined;
       }
       let invalidRestoration: ReviewSubstance | undefined;
+      let failedRestoration: Exclude<ReviewAdjudicationReceipt["restoration"], null> | undefined;
       const pendingRestoration = pendingAdjudicationRestoration;
       if (pendingRestoration !== undefined) {
         const { matches, blocked } = pendingRestoration.restoration;
@@ -726,6 +742,7 @@ export async function runReviewProcess(
           // Dispositions alone cannot detect an unrelated replacement, even
           // when every requested candidate was refuted.
           invalidRestoration = baseline ?? analysisSubstance(pendingRestoration.previous);
+          failedRestoration = blockedRestoration ? "blocked" : unappliedRestoration ? "unapplied" : "check";
         }
       }
       const evidenceRepair = pendingEvidenceCorrection;
@@ -747,10 +764,15 @@ export async function runReviewProcess(
         baseline !== undefined && !sameSubstance(baseline, substance) ? baseline : invalidRestoration;
       if (changedBaseline !== undefined) {
         const fail = failWith("Review analysis repair changed its findings or verdict");
+        // Preserve the fixed receipt only when this substance step actually fails.
+        const failSubstance = (): never => {
+          diagnostics?.setAdjudication(restorationFailureReceipt(failedRestoration ?? "baseline"));
+          return fail();
+        };
         // One request to restore; a second change fails.
         if (steering.byReason.substance > 0) {
           steering.unresolved = "substance";
-          fail();
+          failSubstance();
         }
         // Read outcomes against the frozen original request even when the attempted repair moved the site.
         const confirmed = pendingRestoration ? criticEvidence.confirmedCounterchecks(pendingRestoration.requested) : [];
@@ -762,7 +784,7 @@ export async function runReviewProcess(
                 pendingRestoration.restoration.blocked,
               )
             : steeringMessages.substance(changedBaseline);
-        return { reason: "substance", message, fail };
+        return { reason: "substance", message, fail: failSubstance };
       }
       if (evidenceRepair !== undefined) {
         movedConsequential = nextMoved;
@@ -778,7 +800,10 @@ export async function runReviewProcess(
           fail: failWith("Review analysis finding evidence does not match the admitted source"),
         };
       }
-      const adjudication = criticEvidence.adjudicationStatus(checked.analysis);
+      let adjudicationFailure: ReviewAdjudicationReceipt | undefined;
+      const adjudication = criticEvidence.adjudicationStatus(checked.analysis, (receipt) => {
+        adjudicationFailure = receipt;
+      });
       const requireCounterchecks = (missing: readonly string[]): Step => {
         if (missing.length > 0 && steering.byReason.adjudication === 0) {
           const restoration = criticEvidence.restorationMatches(checked.analysis);
@@ -797,11 +822,13 @@ export async function runReviewProcess(
             ),
             fail: () => {
               steering.unresolved = "adjudication";
+              if (adjudicationFailure !== undefined) diagnostics?.setAdjudication(adjudicationFailure);
               throw new ReviewAdjudicationError("countercheck_incomplete");
             },
           };
         }
         if (steering.byReason.adjudication > 0) steering.unresolved = "adjudication";
+        if (adjudicationFailure !== undefined) diagnostics?.setAdjudication(adjudicationFailure);
         throw new ReviewAdjudicationError(adjudication.reason ?? "countercheck_incomplete");
       };
       if (!adjudication.satisfied) return requireCounterchecks(steerableCounterchecks(adjudication));

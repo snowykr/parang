@@ -1673,3 +1673,92 @@ test("#442: diagnostic progress counts A6 progress, completion and retries as th
     if (child.axis === "A6") child.axis = "A7";
   expect(() => parseReviewExecutionDiagnostics(unknownAxis)).toThrow("Invalid review execution diagnostics");
 });
+
+function adjudicationDiagnostic(overrides: Record<string, unknown> = {}) {
+  return {
+    overflow: false,
+    exact: true,
+    logical: false,
+    multiKey: false,
+    sameTitle: false,
+    missing: 0,
+    restoration: null,
+    ...overrides,
+  };
+}
+
+test("#461 receipt: snapshot records the adjudication receipt and parses older artifacts without it", () => {
+  const { observer } = fixture();
+  expect(observer.snapshot().adjudication).toBeUndefined();
+  const receipt = {
+    overflow: false,
+    exact: true,
+    logical: false,
+    multiKey: false,
+    sameTitle: false,
+    missing: 0,
+    restoration: null,
+  };
+  observer.setAdjudication(receipt);
+  receipt.exact = false;
+  const snapshot = observer.snapshot();
+  expect(snapshot.adjudication).toEqual(adjudicationDiagnostic());
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).adjudication).toEqual(
+    snapshot.adjudication,
+  );
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  delete legacy.adjudication;
+  expect(parseReviewExecutionDiagnostics(legacy).adjudication).toBeUndefined();
+});
+
+test("#461 receipt: strict parser enforces adjudication fields, enums, extra keys and missing bounds", () => {
+  const { observer } = fixture();
+  observer.finish("completed", true);
+  const restorationReceipt = {
+    overflow: false,
+    exact: false,
+    logical: false,
+    multiKey: false,
+    sameTitle: false,
+    missing: 0,
+    restoration: "blocked" as const,
+  };
+  observer.setAdjudication(restorationReceipt);
+  const base = JSON.parse(JSON.stringify(observer.snapshot())) as Record<string, any>;
+  expect(parseReviewExecutionDiagnostics(base).adjudication).toEqual(restorationReceipt);
+  for (const restoration of ["blocked", "unapplied", "check", "baseline"] as const)
+    expect(
+      parseReviewExecutionDiagnostics({ ...base, adjudication: { ...restorationReceipt, restoration } }).adjudication
+        ?.restoration,
+    ).toBe(restoration);
+  expect(
+    parseReviewExecutionDiagnostics({
+      ...base,
+      adjudication: { ...restorationReceipt, exact: true, restoration: null },
+    }).adjudication?.restoration,
+  ).toBeNull();
+
+  const missingReceipt = adjudicationDiagnostic({ exact: false, missing: 512 });
+  expect(parseReviewExecutionDiagnostics({ ...base, adjudication: missingReceipt }).adjudication?.missing).toBe(512);
+  expect(parseReviewExecutionDiagnostics({ ...base, adjudication: restorationReceipt }).adjudication?.missing).toBe(0);
+
+  const reject = (adjudication: unknown) =>
+    expect(() => parseReviewExecutionDiagnostics({ ...base, adjudication })).toThrow(
+      "Invalid review execution diagnostics",
+    );
+  for (const adjudication of [undefined, null, [], {}, secret]) reject(adjudication);
+  for (const field of ["overflow", "exact", "logical", "multiKey", "sameTitle", "missing", "restoration"]) {
+    const missingField = { ...restorationReceipt } as Record<string, unknown>;
+    delete missingField[field];
+    reject(missingField);
+  }
+  reject({ ...restorationReceipt, extra: true });
+  reject({ ...restorationReceipt, restoration: "overflows" });
+  reject({ ...restorationReceipt, restoration: secret });
+  reject({ ...missingReceipt, missing: 513 });
+  reject({ ...missingReceipt, missing: -1 });
+  reject({ ...missingReceipt, missing: 1.5 });
+  reject({ ...missingReceipt, missing: "512" });
+  for (const field of ["overflow", "exact", "logical", "multiKey", "sameTitle"])
+    reject({ ...restorationReceipt, [field]: 1 });
+});

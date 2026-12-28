@@ -2,6 +2,7 @@ import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-s
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import { sha256Hex } from "../contracts/canonical.js";
 import { REVIEW_AXES, type ReviewAxis } from "../review/axes.js";
+import { REVIEW_ADJUDICATION_RECEIPT_LIMIT, type ReviewAdjudicationReceipt } from "./gjc-review-adjudication.js";
 import {
   emptyReviewControlRecovery,
   REVIEW_CONTROL_ACTIONS,
@@ -70,6 +71,7 @@ export const REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT = 64;
 const MAX_NUMBER = Number.MAX_SAFE_INTEGER;
 const MAX_MS = 365 * 24 * 60 * 60 * 1_000;
 const CHILD_STATUSES = ["running", "completed", "failed", "aborted", "paused"] as const;
+const REVIEW_ADJUDICATION_RESTORATIONS = ["blocked", "unapplied", "check", "baseline"] as const;
 type Role = (typeof ROLES)[number];
 type Stage = (typeof STAGES)[number];
 type Status = (typeof STATUSES)[number];
@@ -152,6 +154,11 @@ export interface ReviewExecutionDiagnostics {
    * in files written before the field existed.
    */
   progress?: ReviewProgress;
+  /**
+   * Fixed adjudication outcome receipt; absent when the gate emitted none.
+   * Absent in files written before the field existed.
+   */
+  adjudication?: ReviewAdjudicationReceipt;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -178,6 +185,61 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 function allowed<T extends string>(value: unknown, names: readonly T[], fallback: T): T {
   return names.includes(value as T) ? (value as T) : fallback;
+}
+const REVIEW_ADJUDICATION_RECEIPT_KEYS = [
+  "overflow",
+  "exact",
+  "logical",
+  "multiKey",
+  "sameTitle",
+  "missing",
+  "restoration",
+] as const;
+
+/** Strict shared boundary for the fixed, non-secret adjudication receipt. */
+export function parseReviewAdjudicationReceipt(value: unknown): ReviewAdjudicationReceipt {
+  const raw = record(value);
+  if (
+    !raw ||
+    Object.keys(raw).length !== REVIEW_ADJUDICATION_RECEIPT_KEYS.length ||
+    REVIEW_ADJUDICATION_RECEIPT_KEYS.some((key) => !Object.hasOwn(raw, key))
+  )
+    throw new TypeError("Invalid review adjudication receipt");
+  for (const key of ["overflow", "exact", "logical", "multiKey", "sameTitle"] as const)
+    if (typeof raw[key] !== "boolean") throw new TypeError("Invalid review adjudication receipt");
+  const missing = raw.missing;
+  if (
+    typeof missing !== "number" ||
+    !Number.isSafeInteger(missing) ||
+    missing < 0 ||
+    missing > REVIEW_ADJUDICATION_RECEIPT_LIMIT
+  )
+    throw new TypeError("Invalid review adjudication receipt");
+  const restoration = raw.restoration;
+  if (
+    restoration !== null &&
+    (typeof restoration !== "string" || !(REVIEW_ADJUDICATION_RESTORATIONS as readonly string[]).includes(restoration))
+  )
+    throw new TypeError("Invalid review adjudication receipt");
+  if (
+    restoration !== null &&
+    (raw.overflow !== false ||
+      raw.exact !== false ||
+      raw.logical !== false ||
+      raw.multiKey !== false ||
+      raw.sameTitle !== false ||
+      missing !== 0)
+  )
+    throw new TypeError("Invalid review adjudication receipt");
+  return {
+    overflow: raw.overflow as boolean,
+    exact: raw.exact as boolean,
+    logical: raw.logical as boolean,
+    multiKey: raw.multiKey as boolean,
+    sameTitle: raw.sameTitle as boolean,
+    missing,
+    restoration: restoration as ReviewAdjudicationReceipt["restoration"],
+  };
 }
 function aggregate(role: Role): ReviewDiagnosticAggregate {
   return {
@@ -291,6 +353,22 @@ export class ReviewDiagnosticsObserver {
   setSteering(summary: ReviewSteeringSummary): void {
     if (JSON.stringify(this.data.steering) === JSON.stringify(summary)) return;
     this.data.steering = JSON.parse(JSON.stringify(summary)) as ReviewSteeringSummary;
+    this.dirty = true;
+  }
+
+  /** Copies only the fixed receipt fields, detached from the caller's object. */
+  setAdjudication(receipt: ReviewAdjudicationReceipt): void {
+    const next: ReviewAdjudicationReceipt = {
+      overflow: receipt.overflow,
+      exact: receipt.exact,
+      logical: receipt.logical,
+      multiKey: receipt.multiKey,
+      sameTitle: receipt.sameTitle,
+      missing: receipt.missing,
+      restoration: receipt.restoration,
+    };
+    if (JSON.stringify(this.data.adjudication) === JSON.stringify(next)) return;
+    this.data.adjudication = next;
     this.dirty = true;
   }
 
@@ -619,7 +697,15 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "steering",
     "criticWatchdog",
     "progress",
+    "adjudication",
   ]);
+  if (Object.hasOwn(root, "adjudication")) {
+    try {
+      parseReviewAdjudicationReceipt(root.adjudication);
+    } catch {
+      invalid();
+    }
+  }
   if (Object.hasOwn(root, "criticWatchdog")) counters(root.criticWatchdog, REVIEW_CRITIC_WATCHDOG_REASONS);
   if (Object.hasOwn(root, "steering")) {
     const steering = object(root.steering, ["turns", "byReason", "unresolved"]);

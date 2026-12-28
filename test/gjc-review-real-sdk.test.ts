@@ -794,6 +794,26 @@ function expectFailed(result: RealReview, error: string, steering: ReviewSteerin
   expect(result.snapshot.steering).toEqual(steering);
 }
 
+function expectRestorationReceipt(
+  result: RealReview,
+  restoration: "blocked" | "unapplied" | "check" | "baseline",
+): void {
+  expect(result.snapshot.adjudication).toEqual({
+    overflow: false,
+    exact: false,
+    logical: false,
+    multiKey: false,
+    sameTitle: false,
+    missing: 0,
+    restoration,
+  });
+}
+
+function expectNoAdjudicationReceipt(result: RealReview): void {
+  expect(Object.hasOwn(result.snapshot, "adjudication")).toBeFalse();
+  expect(result.snapshot.adjudication).toBeUndefined();
+}
+
 function expectRejected(
   result: RealReview,
   rejection: ReviewCriticRejection,
@@ -1411,6 +1431,7 @@ test.concurrent(
       "Review analysis repair changed its findings or verdict after 2 steering turns",
       steered({ evidence: 1, substance: 1 }, "substance"),
     );
+    expectRestorationReceipt(result, "baseline");
     expect(steeringSent(result)[1]).toContain("Restore every earlier finding");
   },
   RUN_TIMEOUT,
@@ -3407,6 +3428,7 @@ test.concurrent(
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorationReceipt(result, "check");
     // No erroneous duplicate handoff: the overmerged original must be replaced at
     // its original index rather than kept alongside the canonical A2.
     expect(result.terminalResults).toEqual([]);
@@ -3438,6 +3460,7 @@ test.concurrent(
     expect(result.snapshot.outcome).toBe("completed");
     expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
     expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expectNoAdjudicationReceipt(result);
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
     const messages = steeringSent(result);
     expect(messages).toHaveLength(1);
@@ -3472,6 +3495,7 @@ test.concurrent(
       "Review analysis repair changed its findings or verdict",
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
+    expectRestorationReceipt(result, "blocked");
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
     expect(result.terminalResults).toEqual([]);
     const messages = steeringSent(result);
@@ -3535,6 +3559,7 @@ test.concurrent(
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorationReceipt(result, "check");
     expectRestorePlan(result, "REPLACE findings[0]");
   },
   RUN_TIMEOUT,
@@ -3551,6 +3576,7 @@ test.concurrent(
     expect(result.snapshot.outcome).toBe("completed");
     expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
     expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expectNoAdjudicationReceipt(result);
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
     expectRestorePlan(result, "REPLACE findings[0]");
   },
@@ -3570,6 +3596,7 @@ test.concurrent(
       "Review analysis repair changed its findings or verdict",
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
+    expectRestorationReceipt(result, "blocked");
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
     expect(result.terminalResults).toEqual([]);
     const messages = steeringSent(result);
@@ -3703,6 +3730,7 @@ test.concurrent(
       "Review analysis repair changed its findings or verdict",
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
+    expectRestorationReceipt(result, "unapplied");
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
     expect(steeringSent(result)[0]).toContain("A6:1");
     expect(steeringSent(result)[1]).toContain("changed the findings or verdict");
@@ -3842,6 +3870,7 @@ test.concurrent(
     expect(result.snapshot.outcome).toBe("completed");
     expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
     expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expectNoAdjudicationReceipt(result);
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
     expectRestorePlan(result, "REPLACE findings[1]");
     const initialFindings = (JSON.parse(result.resolve(initial)) as { findings: Finding[] }).findings;
@@ -3989,6 +4018,7 @@ test.concurrent(
     expect(result.snapshot.outcome).toBe("completed");
     expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
     expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expectNoAdjudicationReceipt(result);
     expect(result.requests.filter((request) => request.critic)).toHaveLength(9);
     const [request] = steeringSent(result);
     expect(request).toContain("A2:1 axes=A2 severity=P1 blocking=true ADD");

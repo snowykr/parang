@@ -9,6 +9,7 @@ import { parseCriticAxis, REVIEW_AXES, type ReviewAxis } from "../review/axes.js
 import {
   placeholderYield,
   ReviewAdjudicationLedger,
+  type ReviewAdjudicationReceipt,
   type ReviewAdjudicationStatus,
   type ReviewAttributionCheckRegistration,
   type ReviewCandidateDisposition,
@@ -796,8 +797,11 @@ export class ReviewCriticEvidence {
   }
 
   /** What independent counterchecks the final analysis still requires, without rejecting. */
-  adjudicationStatus(analysis: NativeReviewAnalysis): ReviewAdjudicationStatus {
-    return this.adjudication.status(analysis);
+  adjudicationStatus(
+    analysis: NativeReviewAnalysis,
+    onFailure?: (receipt: ReviewAdjudicationReceipt) => void,
+  ): ReviewAdjudicationStatus {
+    return this.adjudication.status(analysis, onFailure);
   }
 
   candidateDispositions(requested: readonly string[]): readonly ReviewCandidateDisposition[] {
