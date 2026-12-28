@@ -701,11 +701,15 @@ export async function runReviewProcess(
       if (pendingRestoration !== undefined) {
         const { matches, blocked } = pendingRestoration.restoration;
         const confirmed = criticEvidence.confirmedRestorations(checked.analysis);
+        const unappliedRestoration = criticEvidence
+          .confirmedCounterchecks(pendingRestoration.requested)
+          .some((candidate) => !confirmed.some((match) => match.candidate === candidate));
         const blockedRestoration = confirmed.some(
           ({ candidate }) => pendingRestoration.requested.includes(candidate) && blocked.includes(candidate),
         );
         if (
           !blockedRestoration &&
+          !unappliedRestoration &&
           checkAdjudicationRestoration(
             pendingRestoration.previous,
             checked.analysis,

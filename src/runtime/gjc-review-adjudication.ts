@@ -1468,22 +1468,24 @@ export class ReviewAdjudicationLedger {
 
   /**
    * Restoration correspondence fixed before the first adjudication countercheck.
-   * Retained matches stay unchanged. A dismissed candidate also maps to one
-   * original finding only when that finding has the identical root and canonical
-   * confirmation site, a strict superset of the candidate's ledger axes, the same
-   * severity and blocking disposition, and no ambiguous or colliding candidate.
-   * Ambiguous or ineligible same-root correspondence is reported as blocked, never
-   * as an invented match: the restoration planner offers neither ADD nor REPLACE
-   * for it and a confirmed restoration of that blocked candidate is rejected by
-   * the process as an invalid restoration.
+   * Retained matches stay unchanged when unambiguous. A dismissed candidate also
+   * maps to one original finding only when that finding has the identical root and
+   * canonical confirmation site, a strict superset of the candidate's ledger axes,
+   * the same severity and blocking disposition, and no ambiguous or colliding
+   * candidate. Ambiguous or ineligible same-root correspondence is reported as
+   * blocked, never as an invented match: the restoration planner offers neither
+   * ADD nor REPLACE for it and a confirmed restoration of that blocked candidate
+   * is rejected by the process as an invalid restoration.
    */
   restorationMatches(analysis: NativeReviewAnalysis): ReviewRestorationPlan {
     const { findings, matches } = this.resolveMatches(analysis);
-    const result = this.retainedMatches(matches);
+    const result: ReviewCandidateFindingMatch[] = [];
     const blocked: string[] = [];
+    const retainedIndexes = new Map<number, number>();
+    for (const match of this.retainedMatches(matches))
+      retainedIndexes.set(match.findingIndex, (retainedIndexes.get(match.findingIndex) ?? 0) + 1);
     for (const [candidateIndex, candidate] of this.candidates.entries()) {
       const match = matches[candidateIndex]!;
-      if (match.kind === "retained") continue;
       let sameRoot = -1;
       let ambiguous = false;
       for (const [findingIndex, finding] of findings.entries()) {
@@ -1493,6 +1495,15 @@ export class ReviewAdjudicationLedger {
           break;
         }
         sameRoot = findingIndex;
+      }
+      if (match.kind === "retained") {
+        const conflict =
+          (sameRoot !== -1 && sameRoot !== match.findingIndex) ||
+          (retainedIndexes.get(match.findingIndex) ?? 0) > 1 ||
+          result.some((owner) => owner.findingIndex === match.findingIndex);
+        if (ambiguous || conflict) blocked.push(candidate.candidate);
+        else result.push({ candidate: candidate.candidate, findingIndex: match.findingIndex });
+        continue;
       }
       if (sameRoot === -1) continue;
       if (

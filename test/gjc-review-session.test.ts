@@ -882,6 +882,16 @@ test("#442 restore plan", () => {
   }
 });
 
+test("#442 restoration integrity", () => {
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "Follow only the exact operation explicitly named for each requested candidate in the frozen host ledger; never infer ADD or REPLACE.",
+  );
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "If a confirmed candidate has no explicit host ledger operation, do not restore it and treat the submission as incomplete.",
+  );
+  expect(GJC_REVIEW_PROMPT).not.toContain("ADD an omitted root as a new finding");
+});
+
 test("#442 paired access", () => {
   for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
     expect(instructions).toContain(

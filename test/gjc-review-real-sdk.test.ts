@@ -3357,7 +3357,7 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
-function expectRestorePlan(result: RealReview, operation: "ADD" | "REPLACE findings[1]") {
+function expectRestorePlan(result: RealReview, operation: "ADD" | "REPLACE findings[0]" | "REPLACE findings[1]") {
   const messages = steeringSent(result);
   expect(messages).toHaveLength(2);
   for (const message of messages) {
@@ -3502,6 +3502,77 @@ test.concurrent(
       expect(message).not.toContain(unrelated.title);
       expect(message).not.toContain(unrelated.evidence.path);
       expect(message).not.toContain(unrelated.evidence.quote.trim());
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration integrity: a reduced overmerge cannot change its same-site attribution anchor without substance correction",
+  async () => {
+    const other = movedSiteNewCandidate();
+    const overmerged: Finding = { ...ledgerCandidate, axes: ["A2", "A6"] };
+    const initial = analysis([overmerged, other]);
+    const wrongAnchor: Finding = {
+      ...ledgerCandidate,
+      attribution: {
+        ...ledgerCandidate.attribution,
+        anchors: [{ revision: "head", path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a + b;" }],
+      },
+    };
+    const restoredWithWrongAnchor = analysis([wrongAnchor, other]);
+    const result = await runLedgerAxesRestoration([restoredWithWrongAnchor, restoredWithWrongAnchor], initial, {
+      fixtureFiles: { head: { "src/new.ts": MOVED_SITE_NEW } },
+    });
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorePlan(result, "REPLACE findings[0]");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration integrity: returning the confirmed overmerge unchanged still requires canonical restoration",
+  async () => {
+    const result = await runLedgerAxesRestoration([ledgerOvermerged, ledgerRestored], ledgerOvermerged);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(ledgerRestored));
+    expect(result.terminalResults).toEqual([result.resolve(ledgerRestored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectRestorePlan(result, "REPLACE findings[0]");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 restoration integrity: restoring only the downgraded duplicate cannot keep the same-root overmerge",
+  async () => {
+    const downgraded: Finding = { ...ledgerCandidate, severity: "P2", blocking: false };
+    const overmerged: Finding = { ...ledgerCandidate, axes: ["A2", "A6"] };
+    const initial = analysis([downgraded, overmerged]);
+    const restoredOnlyDowngraded = analysis([ledgerCandidate, overmerged]);
+    const result = await runLedgerAxesRestoration([restoredOnlyDowngraded, restoredOnlyDowngraded], initial);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.terminalResults).toEqual([]);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    for (const message of messages) {
+      expect(message).toContain("Host ledger: A2:1 axes=A2 severity=P1 blocking=true.");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/);
+      expect(message).not.toContain("A6");
     }
   },
   RUN_TIMEOUT,
