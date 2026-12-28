@@ -386,6 +386,46 @@ const expected = (
 // 1. Sole route to a primary editor
 
 const soleRouteBase: Readonly<Record<string, string>> = {
+  "src/ui/roles-editor.ts": `export function openRoleEditor(): string {
+  return "role-editor";
+}
+`,
+  "src/ui/model-screen.ts": `import { modelMenuEntries } from "./model-menu.js";
+import { openRoleEditor } from "./roles-editor.js";
+import { submitSearch } from "./search.js";
+import { routeShortcut } from "./shortcut.js";
+
+export const layouts = {
+  latin: { KeyM: "m", KeyR: "r", "Shift+R": "R" },
+  cyrillic: { KeyM: "ь", KeyR: "к", "Shift+R": "К" },
+} as const;
+
+export function enter(
+  layout: keyof typeof layouts,
+  action: { key: string } | { menuIndex: number },
+): string | undefined {
+  if (!Object.hasOwn(layouts, layout)) return undefined;
+  if ("key" in action) {
+    if (!Object.hasOwn(action, "key")) return undefined;
+    const keys: Readonly<Record<string, string>> = layouts[layout];
+    const { key } = action;
+    if (typeof key !== "string" || !Object.hasOwn(keys, key)) return undefined;
+    const input = keys[key];
+    if (input === undefined) return undefined;
+    return routeShortcut(input) ?? submitSearch(input);
+  }
+
+  if (!Object.hasOwn(action, "menuIndex")) return undefined;
+  const { menuIndex } = action;
+  if (!Number.isInteger(menuIndex) || menuIndex < 0 || menuIndex >= modelMenuEntries.length) return undefined;
+  switch (modelMenuEntries[menuIndex]?.id) {
+    case "search": return submitSearch("");
+    case "presets": return "presets";
+    case "roles": return openRoleEditor();
+    default: return undefined;
+  }
+}
+`,
   "src/ui/model-menu.ts": `export interface MenuEntry {
   id: string;
   label: string;
@@ -418,11 +458,6 @@ export function routeShortcut(input: string): string {
 }
 `;
 
-const soleRouteRoleEditorHead = `export function openRoleEditor(): string {
-  return "role-editor";
-}
-`;
-
 const soleRouteRegressionHead: Readonly<Record<string, string>> = {
   ...soleRouteBase,
   "src/ui/model-menu.ts": `export interface MenuEntry {
@@ -436,13 +471,11 @@ export const modelMenuEntries: readonly MenuEntry[] = [
 ];
 `,
   "src/ui/shortcut.ts": soleRouteShortcutHead,
-  "src/ui/roles-editor.ts": soleRouteRoleEditorHead,
 };
 
 const soleRouteControlHead: Readonly<Record<string, string>> = {
   ...soleRouteBase,
   "src/ui/shortcut.ts": soleRouteShortcutHead,
-  "src/ui/roles-editor.ts": soleRouteRoleEditorHead,
 };
 
 // ---------------------------------------------------------------------------

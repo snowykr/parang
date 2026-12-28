@@ -362,6 +362,97 @@ test("materializes paired fixtures as isolated real git repositories without exp
   expect(quoteFor(soleRegression, deletion!)).toContain("Edit role");
 });
 
+test("#442 paired access: follows every supported input and visible menu choice on both revisions", () => {
+  const regression = paired("pair_sole_route", "regression");
+  const control = paired("pair_sole_route", "control");
+  const pair = [regression, control];
+  const answers = pair.flatMap(({ labels }) => [
+    labels.notes,
+    ...[...labels.expectedFindings, ...labels.forbiddenFindings].flatMap((label) => [
+      label.labelId,
+      label.rootCauseId,
+      label.description,
+    ]),
+  ]);
+  const menu = "src/ui/model-menu.ts";
+  const screen = "src/ui/model-screen.ts";
+  const reference = specFor(control);
+  expect(specFor(regression).files.base).toEqual(reference.files.base);
+  expect(reference.files.head[menu]).toBe(reference.files.base[menu]);
+  expect(specFor(regression).files.head).toEqual({
+    ...reference.files.head,
+    [menu]: reference.files.head[menu]!.replace('  { id: "roles", label: "Edit role" },\n', ""),
+  });
+
+  for (const target of pair) {
+    const spec = specFor(target);
+    expect(target.modelInput.title).toBe(reference.title);
+    expect(target.modelInput.body).toBe(reference.body);
+    for (const revision of ["base", "head"] as const) {
+      const files = spec.files[revision];
+      const visible = [spec.title, spec.body, ...Object.entries(files).flat()].join("\n");
+      for (const answer of answers) expect(visible).not.toContain(answer);
+      expect(visible).not.toMatch(/pair_sole_route|must block|matched control|sole.route|unreachable/i);
+
+      const directory = mkdtempSync(join(scratch, "model-screen-"));
+      for (const [relativePath, content] of Object.entries(files)) {
+        const destination = join(directory, relativePath);
+        mkdirSync(dirname(destination), { recursive: true });
+        writeFileSync(destination, content);
+      }
+      const script = `
+import { enter, layouts } from ${JSON.stringify(pathToFileURL(join(directory, screen)).href)};
+import { modelMenuEntries } from ${JSON.stringify(pathToFileURL(join(directory, menu)).href)};
+
+const traces = Object.entries(layouts).map(([layout, keys]) => {
+  const press = (key) => enter(layout, { key });
+  const select = (menuIndex) => enter(layout, { menuIndex });
+  const unknown = ["R", "К", "roles", "role-editor", "", "constructor", "__proto__"]
+    .filter((key) => !Object.hasOwn(keys, key));
+  return {
+    layout,
+    keys,
+    destinations: Object.fromEntries(Object.keys(keys).map((key) => [key, press(key)])),
+    entries: modelMenuEntries.map(({ id }, index) => [id, select(index)]),
+    rejectedKeys: unknown.every((key) => press(key) === undefined),
+    rejectedIndices: [-1, 0.5, modelMenuEntries.length, 999, NaN, Infinity, "2", "roles"]
+      .every((index) => select(index) === undefined),
+  };
+});
+console.log(JSON.stringify(traces));
+`;
+      const child = spawnSync(process.execPath, ["-e", script], { cwd: directory, encoding: "utf8" });
+      if (child.error) throw child.error;
+      if (child.status !== 0) {
+        throw new Error(`synthetic model screen failed (${target.fixtureId} ${revision}): ${child.stderr.trim()}`);
+      }
+      const traces = JSON.parse(child.stdout);
+      expect(traces.map(({ layout }: { layout: string }) => layout).sort()).toEqual(["cyrillic", "latin"]);
+      const hasMenuRoute = revision === "base" || target === control;
+      for (const trace of traces) {
+        const latin = trace.layout === "latin";
+        const character = latin ? "R" : "К";
+        expect(trace.keys["Shift+R"]).toBe(character);
+        const expected = latin && revision === "head" ? "role-editor" : `search:${character}`;
+        expect(trace.destinations["Shift+R"]).toBe(expected);
+        expect(trace.rejectedKeys).toBe(true);
+        expect(trace.rejectedIndices).toBe(true);
+        const entries: [string, string | null][] = trace.entries;
+        const ids = hasMenuRoute ? ["search", "presets", "roles"] : ["search", "presets"];
+        expect(entries.map(([id]) => id)).toEqual(ids);
+        const editorEntries = entries.filter(([, result]) => result === "role-editor");
+        expect(editorEntries).toEqual(hasMenuRoute ? [["roles", "role-editor"]] : []);
+        if (!latin && !hasMenuRoute) expect(Object.values(trace.destinations)).not.toContain("role-editor");
+      }
+    }
+    for (const path of [screen, "src/ui/roles-editor.ts", "src/ui/search.ts"]) {
+      expect(spec.files.base[path]).toBeDefined();
+      expect(spec.files.head[path]).toBe(spec.files.base[path]);
+      expect(target.changedRanges.some((range) => range.path === path)).toBe(false);
+    }
+  }
+});
+
 test("#442 pinned: isolates a reduced Roles reconstruction from the paired qualification cases", () => {
   expect(materialized).toHaveLength(20);
   expect(EVALUATION_FIXTURES).toHaveLength(20);

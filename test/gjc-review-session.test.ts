@@ -867,6 +867,21 @@ test("requires independent six-axis coverage without shrinking evidence investig
   expect(GJC_REVIEW_CRITIC).toContain("Submit your independent initial analysis before sharing conclusions");
 });
 
+test("#442 paired access", () => {
+  for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
+    expect(instructions).toContain(
+      "When entry conditions change, hold the user, goal, scope and supported setup constant.",
+    );
+    expect(instructions).toContain("Compare the successful route in base with where the user actually lands in head.");
+    expect(instructions).toContain("Test the strongest alternative under the same conditions.");
+    expect(instructions).toContain("Reject total loss if the user can reach an equivalent outcome.");
+    expect(instructions).toContain("Severity and blocking disposition are distinct.");
+    expect(instructions).toContain("Block proven loss of the only usable route to a primary task even at P2.");
+    expect(instructions).toContain("Missing evidence alone does not prove a defect.");
+    expect(instructions).toContain("For internal-only changes, verify that user outcomes are unchanged.");
+  }
+});
+
 test("bounds evidence followups without replacing independent adjudication or approving incomplete review", () => {
   for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
     expect(instructions).toContain(
