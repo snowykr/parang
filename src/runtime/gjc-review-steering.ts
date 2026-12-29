@@ -7,7 +7,11 @@ import {
 } from "../review/analysis.js";
 import { REVIEW_AXES, type ReviewAxis } from "../review/axes.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
-import type { ReviewCandidateDisposition, ReviewCandidateFindingMatch } from "./gjc-review-adjudication.js";
+import type {
+  ReviewCandidateDisposition,
+  ReviewCandidateFindingMatch,
+  ReviewRestorationMismatch,
+} from "./gjc-review-adjudication.js";
 
 /**
  * In-session steering: when the coordinator ends its turn with a run the host
@@ -224,6 +228,29 @@ function restorationInstructions(
   return `Restore each requested candidate confirmed by countercheck using the indicated host ledger operation. Follow only the exact operation explicitly named for each requested candidate in the frozen host ledger; never infer ADD or REPLACE. If a confirmed candidate has no explicit host ledger operation, do not restore it and treat the submission as incomplete. Never restore refuted or unresolved candidates. Start from the original pre-countercheck result, not a later correction. ADD appends one finding without changing any existing finding or witness. REPLACE changes only the indicated zero-based finding in that original result. For same-site REPLACE, change only axes, severity and blocking; preserve every other field exactly as submitted in the frozen result. Never guess an index. For ADD and different-site REPLACE only, use the confirmed candidate's exact original title, explanation, action and evidence site (revision, path, line range and quote). Use only the host ledger's exact axes, severity and blocking for each candidate; do not add axes from other reports or infer missing severity.${ledger} Keep distinct candidates separate even for the same defect at different sites. Keep all other findings from the pre-countercheck result unchanged, including their witnesses. Recompute the verdict from the resulting blocking findings.`;
 }
 
+function restorationMismatchFeedback(mismatches: readonly ReviewRestorationMismatch[]): string {
+  if (mismatches.length === 0) return "";
+  const reasons = new Set(mismatches.map(({ reason }) => reason));
+  const entries = mismatches.map(({ candidate, reason }) => `${candidate}=${reason}`).join("; ");
+  const guidance: string[] = [];
+  if (reasons.has("site"))
+    guidance.push(
+      "site: the finding should match the original independent review target's revision, path, line range and quote.",
+    );
+  if (reasons.has("axes")) guidance.push("axes: compare the axes against the frozen host ledger.");
+  if (reasons.has("disposition"))
+    guidance.push("disposition: compare the severity and blocking against the frozen host ledger.");
+  if (reasons.has("blocked"))
+    guidance.push("blocked: the frozen host ledger offers no restoration operation, so the restoration is incomplete.");
+  if (reasons.has("ambiguous"))
+    guidance.push("ambiguous: the candidate has no unique finding match; do not guess a restoration destination.");
+  if (reasons.has("unmatched"))
+    guidance.push(
+      "unmatched: the finding should preserve the original claim and its original citation (revision, path, line range and quote).",
+    );
+  return ` Restoration mismatch: ${entries}. These reasons are clues only: within the originally permitted host ledger operation, match every frozen ledger value and keep every unrelated existing finding intact. ${guidance.join(" ")}`;
+}
+
 /** One finding that failed PR attribution classification in the current result. */
 export interface AttributionSteeringTarget {
   readonly index: number;
@@ -279,8 +306,9 @@ export const steeringMessages = {
     confirmed: readonly ReviewCandidateDisposition[],
     matches: readonly ReviewCandidateFindingMatch[],
     blocked: readonly string[] = [],
+    mismatches: readonly ReviewRestorationMismatch[] = [],
   ): string =>
-    `${HOST} Your corrected result changed the findings or verdict beyond the permitted restoration. ${restorationInstructions(confirmed, matches, blocked)} Return the full JSON object as your final message.`,
+    `${HOST} Your corrected result changed the findings or verdict beyond the permitted restoration. ${restorationInstructions(confirmed, matches, blocked)}${restorationMismatchFeedback(mismatches)} Return the full JSON object as your final message.`,
   substance: (baseline: ReviewSubstance): string =>
     `${HOST} Your corrected result changed the findings or verdict of your earlier result (${baseline.count} findings, ${baseline.blocking} blocking${baseline.checked && baseline.verdict ? `, verdict ${baseline.verdict}` : ""}). Restore every earlier finding with its severity, blocking and axes${baseline.checked ? " and the earlier verdict, preserving each original claim and every witness not targeted for repair" : ""}, keep only the requested corrections, and return the full JSON object as your final message.`,
 };

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { isValidAllocatedTaskId } from "@gajae-code/coding-agent/task/id";
 import { sha256Hex } from "../contracts/canonical.js";
 import { type NativeReviewAnalysis, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
@@ -68,6 +69,11 @@ export interface ReviewCandidateFindingMatch {
 export interface ReviewRestorationPlan {
   readonly matches: readonly ReviewCandidateFindingMatch[];
   readonly blocked: readonly string[];
+}
+
+export interface ReviewRestorationMismatch {
+  readonly candidate: string;
+  readonly reason: "site" | "axes" | "disposition" | "blocked" | "ambiguous" | "unmatched";
 }
 
 export interface ReviewCandidateDisposition {
@@ -169,6 +175,7 @@ interface MutableCandidate {
 interface MutableFinding {
   readonly identity: string | undefined;
   readonly rootIdentity: string | undefined;
+  readonly logicalRoot: string | undefined;
   readonly logicalIdentity: string | undefined;
   readonly site: string | undefined;
   readonly axes: ReadonlySet<string>;
@@ -1350,6 +1357,7 @@ export class ReviewAdjudicationLedger {
       return {
         identity: identities?.identity,
         rootIdentity: identities?.root,
+        logicalRoot: identities?.logicalRoot,
         logicalIdentity: identities?.logicalIdentity,
         site: identities?.site,
         axes: new Set(identities?.axes ?? []),
@@ -1562,6 +1570,149 @@ export class ReviewAdjudicationLedger {
       transfers.push({ candidate: candidate.candidate, findingIndex: match.findingIndex });
     }
     return transfers;
+  }
+
+  private frozenObservationIndexes(
+    previous: NativeReviewAnalysis,
+    analysis: NativeReviewAnalysis,
+    confirmedKeys: readonly string[],
+    restoration: ReviewRestorationPlan,
+  ): ReadonlySet<number> {
+    const confirmed = new Set(confirmedKeys);
+    const replaced = new Set<number>();
+    for (const match of restoration.matches)
+      if (confirmed.has(match.candidate) && !restoration.blocked.includes(match.candidate))
+        replaced.add(match.findingIndex);
+    const frozen: NativeReviewAnalysis["findings"][number][] = [];
+    for (const [index, finding] of previous.findings.entries()) {
+      if (replaced.has(index)) continue;
+      frozen.push(finding);
+    }
+    const consumed = new Set<number>();
+    const excluded = new Set<number>();
+    for (const [index, finding] of analysis.findings.entries()) {
+      const match = frozen.findIndex(
+        (candidate, frozenIndex) => !consumed.has(frozenIndex) && isDeepStrictEqual(candidate, finding),
+      );
+      if (match === -1) continue;
+      consumed.add(match);
+      excluded.add(index);
+    }
+    return excluded;
+  }
+
+  /**
+   * Why confirmed counterchecks from the original request failed to restore.
+   * Normal restorations are excluded, and a frozen blocked candidate wins over
+   * every other reason. Dismissed candidates match only by normalized claim
+   * (never by title alone) against unretained findings: a unique
+   * candidate-observation pair distinguishes a moved site from changed axes,
+   * while missing observations stay unmatched and multiple candidates or
+   * observations stay ambiguous.
+   */
+  restorationMismatches(
+    analysis: NativeReviewAnalysis,
+    confirmedKeys: readonly string[],
+    previous: NativeReviewAnalysis,
+    restoration: ReviewRestorationPlan,
+  ): readonly ReviewRestorationMismatch[] {
+    const { findings, matches } = this.resolveMatches(analysis);
+    const blockedKeys = new Set(restoration.blocked);
+    const retained = new Set<number>();
+    for (const match of matches) if (match.kind === "retained") retained.add(match.findingIndex);
+    const frozen = this.frozenObservationIndexes(previous, analysis, confirmedKeys, restoration);
+    const observations = findings.filter((_, findingIndex) => !retained.has(findingIndex) && !frozen.has(findingIndex));
+    const siteKey = (logicalRoot: string, site: string): string => `${logicalRoot}/${site}`;
+    const seen = new Set<string>();
+    const requested: Array<{ key: string; index: number }> = [];
+    const eligible: number[] = [];
+    const ownedSites = new Set<string>();
+    for (const key of confirmedKeys) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const index = this.candidates.findIndex((candidate) => candidate.candidate === key);
+      if (index === -1 || this.completedOutcome(key) !== "confirmed") continue;
+      requested.push({ key, index });
+      const candidate = this.candidates[index]!;
+      if (candidate.confirmationSite !== undefined)
+        ownedSites.add(siteKey(candidate.logicalRoot, candidate.confirmationSite));
+      if (blockedKeys.has(key)) continue;
+      const match = matches[index]!;
+      if ((match.kind === "conflicted" && match.reason !== "multiKey") || match.kind === "retained") continue;
+      eligible.push(index);
+    }
+    const siteCandidates = new Map<string, number>();
+    for (const index of eligible) {
+      const candidate = this.candidates[index]!;
+      if (candidate.confirmationSite === undefined) continue;
+      const key = siteKey(candidate.logicalRoot, candidate.confirmationSite);
+      siteCandidates.set(key, (siteCandidates.get(key) ?? 0) + 1);
+    }
+    const siteObservations = new Map<string, number>();
+    for (const finding of observations) {
+      if (finding.logicalRoot === undefined || finding.site === undefined) continue;
+      const key = siteKey(finding.logicalRoot, finding.site);
+      if (ownedSites.has(key)) siteObservations.set(key, (siteObservations.get(key) ?? 0) + 1);
+    }
+    const fixed = new Map<number, ReviewRestorationMismatch["reason"]>();
+    const remainingCandidates = new Map<string, number>();
+    for (const index of eligible) {
+      const candidate = this.candidates[index]!;
+      const key =
+        candidate.confirmationSite === undefined
+          ? undefined
+          : siteKey(candidate.logicalRoot, candidate.confirmationSite);
+      const count = key === undefined ? 0 : (siteObservations.get(key) ?? 0);
+      if (count > 0) fixed.set(index, count === 1 && siteCandidates.get(key!) === 1 ? "axes" : "ambiguous");
+      else remainingCandidates.set(candidate.logicalRoot, (remainingCandidates.get(candidate.logicalRoot) ?? 0) + 1);
+    }
+    const mismatches: ReviewRestorationMismatch[] = [];
+    for (const { key, index } of requested) {
+      if (blockedKeys.has(key)) {
+        mismatches.push({ candidate: key, reason: "blocked" });
+        continue;
+      }
+      const candidate = this.candidates[index]!;
+      const match = matches[index]!;
+      if (match.kind === "conflicted" && match.reason !== "multiKey") {
+        mismatches.push({ candidate: key, reason: "ambiguous" });
+        continue;
+      }
+      if (match.kind === "retained") {
+        const finding = findings[match.findingIndex]!;
+        if (finding.severity === candidate.severity && finding.blocking === candidate.blocking) continue;
+        mismatches.push({ candidate: key, reason: "disposition" });
+        continue;
+      }
+      const reason = fixed.get(index);
+      if (reason !== undefined) {
+        mismatches.push({ candidate: key, reason });
+        continue;
+      }
+      const related = observations.filter(
+        (finding) =>
+          finding.logicalRoot !== undefined &&
+          finding.logicalRoot === candidate.logicalRoot &&
+          (finding.site === undefined || !ownedSites.has(siteKey(candidate.logicalRoot, finding.site))),
+      );
+      if (related.length === 0) {
+        mismatches.push({ candidate: key, reason: "unmatched" });
+        continue;
+      }
+      if (related.length > 1 || (remainingCandidates.get(candidate.logicalRoot) ?? 0) > 1) {
+        mismatches.push({ candidate: key, reason: "ambiguous" });
+        continue;
+      }
+      const finding = related[0]!;
+      const sameAxes =
+        finding.axes.size === candidate.axes.size && [...candidate.axes].every((axis) => finding.axes.has(axis));
+      const sameSite = candidate.confirmationSite !== undefined && finding.site === candidate.confirmationSite;
+      mismatches.push({
+        candidate: key,
+        reason: sameAxes && !sameSite ? "site" : sameSite && !sameAxes ? "axes" : "unmatched",
+      });
+    }
+    return mismatches;
   }
 
   /** Findings restored to a confirmed candidate's exact disposition after that countercheck completed. */
