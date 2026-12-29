@@ -3747,6 +3747,172 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+function expectSecondSteeringRestorationMismatch(messages: readonly string[], entry: string): string {
+  expect(messages).toHaveLength(2);
+  expect(messages[0]).not.toContain("Restoration mismatch:");
+  const feedback = messages[1]!.match(/Restoration mismatch:[^.]*\./)?.[0];
+  expect(feedback).toBe(`Restoration mismatch: ${entry}.`);
+  return feedback!;
+}
+
+test.concurrent(
+  "restoration mismatch feedback: confirmed site transfer reports A6:1=site on the second steering",
+  async () => {
+    const preExisting = analysis([movedSiteLibFinding("A6")]);
+    const result = await runMovedSiteRestoration(preExisting, preExisting);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "unapplied");
+    expectSecondSteeringRestorationMismatch(steeringSent(result), "A6:1=site");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "restoration mismatch feedback: same-root overmerge reports A2:1=axes on the second steering",
+  async () => {
+    const result = await runLedgerAxesRestoration([ledgerOvermerged, ledgerOvermerged]);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectSecondSteeringRestorationMismatch(steeringSent(result), "A2:1=axes");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "restoration mismatch feedback: same-identity disposition mismatch reports A2:1=disposition on the second steering",
+  async () => {
+    const downgraded = analysis([{ ...ledgerCandidate, severity: "P2", blocking: false }]);
+    const result = await runLedgerAxesRestoration([downgraded, downgraded]);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "unapplied");
+    expectSecondSteeringRestorationMismatch(steeringSent(result), "A2:1=disposition");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "restoration mismatch feedback: frozen blocked restoration reports A2:1=blocked on the second steering",
+  async () => {
+    const overmerged: Finding = { ...ledgerCandidate, axes: ["A2", "A6"], severity: "P2", blocking: true };
+    const initial = analysis([overmerged]);
+    const duplicated = analysis([overmerged, ledgerCandidate]);
+    const result = await runLedgerAxesRestoration([duplicated, duplicated], initial);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "blocked");
+    expectSecondSteeringRestorationMismatch(steeringSent(result), "A2:1=blocked");
+    expect(steeringSent(result)[1]).not.toMatch(
+      /A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/,
+    );
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "restoration mismatch feedback: exact duplicate reports A2:1=ambiguous without guessing a new operation",
+  async () => {
+    const duplicated = analysis([ledgerCandidate, ledgerCandidate]);
+    const result = await runLedgerAxesRestoration([duplicated, duplicated]);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "unapplied");
+    const messages = steeringSent(result);
+    const feedback = expectSecondSteeringRestorationMismatch(messages, "A2:1=ambiguous");
+    expect(feedback).not.toMatch(/\b(?:ADD|REPLACE)\b|findings\[/i);
+    expect(messages[1]).not.toMatch(/findings\[[01]\]/);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "restoration mismatch feedback: partial restoration reports only the missing confirmed key as A6:1=unmatched",
+  async () => {
+    const counterchecks: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "C1",
+                description: "C1",
+                assignment: "countercheck A2:1\nReview axis A2. Countercheck.",
+                inheritContext: "none",
+              },
+              {
+                id: "C2",
+                description: "C2",
+                assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+                inheritContext: "none",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const repaired = analysis([ledgerCandidate]);
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: FINAL }, counterchecks, awaitCritics, { text: repaired }, { text: repaired }],
+      (axis, toolResults, call, user) => {
+        if (axis !== "A2" && axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+        if (user?.includes(`countercheck ${axis}:1`))
+          return toolResults.length === 0
+            ? submit({
+                findings: [],
+                coverage: { [axis]: "Scripted countercheck." },
+                limitations: [],
+                countercheck: {
+                  candidate: `${axis}:1`,
+                  outcome: "confirmed",
+                  evidence: "Inspected the admitted change and cited line.",
+                  residualImpact: "The confirmed defect remains reachable.",
+                },
+              })
+            : submitted;
+        return toolResults.length === 0
+          ? submit({
+              findings: [axis === "A2" ? ledgerCandidate : movedSiteNewCandidate()],
+              coverage: { [axis]: "Scripted." },
+              limitations: [],
+            })
+          : submitted;
+      },
+      undefined,
+      undefined,
+      { fixtureFiles: MOVED_SITE_TRANSFER_FIXTURE },
+    );
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "unapplied");
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(8);
+    const messages = steeringSent(result);
+    expectSecondSteeringRestorationMismatch(messages, "A6:1=unmatched");
+    expect(messages[1]).not.toMatch(/A2:1=(?:site|axes|disposition|blocked|ambiguous|unmatched)\b/);
+  },
+  RUN_TIMEOUT,
+);
+
 test.concurrent(
   "original site after downgrade",
   async () => {

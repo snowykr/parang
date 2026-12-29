@@ -16,6 +16,7 @@ import {
   type ReviewCandidateFindingMatch,
   type ReviewCandidateReport,
   type ReviewCompletedCountercheck,
+  type ReviewRestorationMismatch,
   type ReviewRestorationPlan,
   validReviewSubmission,
 } from "./gjc-review-adjudication.js";
@@ -825,6 +826,15 @@ export class ReviewCriticEvidence {
   /** Findings restored to a confirmed candidate's exact severity and blocking disposition. */
   confirmedRestorations(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
     return this.adjudication.confirmedRestorations(analysis);
+  }
+
+  /** Why confirmed counterchecks from the original request did not restore, ignoring normal restorations. */
+  restorationMismatches(
+    analysis: NativeReviewAnalysis,
+    confirmedKeys: readonly string[],
+    blocked: readonly string[],
+  ): readonly ReviewRestorationMismatch[] {
+    return this.adjudication.restorationMismatches(analysis, confirmedKeys, blocked);
   }
 
   /** Completed refuted or confirmed counterchecks for candidates this analysis still requires. */

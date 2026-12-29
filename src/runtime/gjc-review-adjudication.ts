@@ -70,6 +70,11 @@ export interface ReviewRestorationPlan {
   readonly blocked: readonly string[];
 }
 
+export interface ReviewRestorationMismatch {
+  readonly candidate: string;
+  readonly reason: "site" | "axes" | "disposition" | "blocked" | "ambiguous" | "unmatched";
+}
+
 export interface ReviewCandidateDisposition {
   readonly candidate: string;
   readonly axes: readonly string[];
@@ -169,6 +174,7 @@ interface MutableCandidate {
 interface MutableFinding {
   readonly identity: string | undefined;
   readonly rootIdentity: string | undefined;
+  readonly logicalRoot: string | undefined;
   readonly logicalIdentity: string | undefined;
   readonly site: string | undefined;
   readonly axes: ReadonlySet<string>;
@@ -1350,6 +1356,7 @@ export class ReviewAdjudicationLedger {
       return {
         identity: identities?.identity,
         rootIdentity: identities?.root,
+        logicalRoot: identities?.logicalRoot,
         logicalIdentity: identities?.logicalIdentity,
         site: identities?.site,
         axes: new Set(identities?.axes ?? []),
@@ -1562,6 +1569,67 @@ export class ReviewAdjudicationLedger {
       transfers.push({ candidate: candidate.candidate, findingIndex: match.findingIndex });
     }
     return transfers;
+  }
+
+  /**
+   * Why confirmed counterchecks from the original request failed to restore.
+   * Normal restorations are excluded, and a frozen blocked candidate wins over
+   * every other reason. Dismissed candidates match only by normalized claim
+   * (never by title alone): a unique related finding distinguishes a moved site
+   * from changed axes, while multiple related findings stay ambiguous.
+   */
+  restorationMismatches(
+    analysis: NativeReviewAnalysis,
+    confirmedKeys: readonly string[],
+    blocked: readonly string[],
+  ): readonly ReviewRestorationMismatch[] {
+    const { findings, matches } = this.resolveMatches(analysis);
+    const blockedKeys = new Set(blocked);
+    const seen = new Set<string>();
+    const mismatches: ReviewRestorationMismatch[] = [];
+    for (const key of confirmedKeys) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const candidateIndex = this.candidates.findIndex((candidate) => candidate.candidate === key);
+      if (candidateIndex === -1) continue;
+      if (this.completedOutcome(key) !== "confirmed") continue;
+      if (blockedKeys.has(key)) {
+        mismatches.push({ candidate: key, reason: "blocked" });
+        continue;
+      }
+      const candidate = this.candidates[candidateIndex]!;
+      const match = matches[candidateIndex]!;
+      if (match.kind === "conflicted") {
+        mismatches.push({ candidate: key, reason: "ambiguous" });
+        continue;
+      }
+      if (match.kind === "retained") {
+        const finding = findings[match.findingIndex]!;
+        if (finding.severity === candidate.severity && finding.blocking === candidate.blocking) continue;
+        mismatches.push({ candidate: key, reason: "disposition" });
+        continue;
+      }
+      const related = findings.filter(
+        (finding) => finding.logicalRoot !== undefined && finding.logicalRoot === candidate.logicalRoot,
+      );
+      if (related.length > 1) {
+        mismatches.push({ candidate: key, reason: "ambiguous" });
+        continue;
+      }
+      const finding = related[0];
+      if (finding === undefined) {
+        mismatches.push({ candidate: key, reason: "unmatched" });
+        continue;
+      }
+      const sameAxes =
+        finding.axes.size === candidate.axes.size && [...candidate.axes].every((axis) => finding.axes.has(axis));
+      const sameSite = candidate.confirmationSite !== undefined && finding.site === candidate.confirmationSite;
+      mismatches.push({
+        candidate: key,
+        reason: sameAxes && !sameSite ? "site" : sameSite && !sameAxes ? "axes" : "unmatched",
+      });
+    }
+    return mismatches;
   }
 
   /** Findings restored to a confirmed candidate's exact disposition after that countercheck completed. */

@@ -783,6 +783,11 @@ export async function runReviewProcess(
                 criticEvidence.candidateDispositions(confirmed),
                 pendingRestoration.restoration.matches,
                 pendingRestoration.restoration.blocked,
+                criticEvidence.restorationMismatches(
+                  checked.analysis,
+                  confirmed,
+                  pendingRestoration.restoration.blocked,
+                ),
               )
             : steeringMessages.substance(changedBaseline);
         return { reason: "substance", message, fail: failSubstance };
