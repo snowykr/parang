@@ -3913,34 +3913,28 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
-// Two confirmed candidates with the same claim and axis at separate sites. The
-// coordinator confirms both before restoring the frozen result.
+// Two or three confirmed candidates with the same claim and axis at separate
+// sites. The coordinator confirms all before restoring the frozen result.
 function runMismatchOwnershipRestoration(
   repair: string,
   fixtureFiles: NonNullable<RunOptions["fixtureFiles"]> = MOVED_SITE_TRANSFER_FIXTURE,
+  thirdCandidate?: Finding,
 ) {
   const first = movedSiteNewCandidate();
   const second = movedSiteLibFinding("A6");
+  const candidates = thirdCandidate === undefined ? [first, second] : [first, second, thirdCandidate];
   const counterchecks: Turn = {
     tools: [
       {
         name: "task",
         arguments: {
           agent: "critic",
-          tasks: [
-            {
-              id: "C1",
-              description: "C1",
-              assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
-              inheritContext: "none",
-            },
-            {
-              id: "C2",
-              description: "C2",
-              assignment: "countercheck A6:2\nReview axis A6. Countercheck.",
-              inheritContext: "none",
-            },
-          ],
+          tasks: candidates.map((_, index) => ({
+            id: `C${index + 1}`,
+            description: `C${index + 1}`,
+            assignment: `countercheck A6:${index + 1}\nReview axis A6. Countercheck.`,
+            inheritContext: "none",
+          })),
         },
       },
     ],
@@ -3949,22 +3943,24 @@ function runMismatchOwnershipRestoration(
     [initialTask, awaitCritics, { text: FINAL }, counterchecks, awaitCritics, { text: repair }, { text: repair }],
     (axis, toolResults, call, user) => {
       if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
-      if (user?.includes("countercheck A6:"))
+      if (user?.includes("countercheck A6:")) {
+        const candidate = /countercheck (A6:[1-9][0-9]*)/.exec(user)![1]!;
         return toolResults.length === 0
           ? submit({
               findings: [],
               coverage: { A6: "Scripted countercheck." },
               limitations: [],
               countercheck: {
-                candidate: user.includes("countercheck A6:1") ? "A6:1" : "A6:2",
+                candidate,
                 outcome: "confirmed",
                 evidence: "Inspected the admitted change and cited line.",
                 residualImpact: "The confirmed defect remains reachable.",
               },
             })
           : submitted;
+      }
       return toolResults.length === 0
-        ? submit({ findings: [first, second], coverage: { A6: "Scripted." }, limitations: [] })
+        ? submit({ findings: candidates, coverage: { A6: "Scripted." }, limitations: [] })
         : submitted;
     },
     undefined,
@@ -4019,6 +4015,43 @@ test.concurrent(
     expect(result.requests.filter((request) => request.critic)).toHaveLength(8);
     const messages = steeringSent(result);
     expectSecondSteeringRestorationMismatch(messages, "A6:1=ambiguous; A6:2=ambiguous");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 mismatch ownership: restoring two of three same-claim separate-site candidates reports only A6:3=unmatched",
+  async () => {
+    const thirdSitePath = "src/third.ts";
+    const thirdSite: Finding = {
+      ...movedSiteNewCandidate(),
+      evidence: { revision: "head", path: thirdSitePath, startLine: 2, endLine: 2, quote: MOVED_SITE_QUOTE },
+      attribution: {
+        trigger: "A caller invokes read with null.",
+        before: `${thirdSitePath} did not contain read before this change.`,
+        after: `${thirdSitePath} adds an unguarded trim of a nullable value.`,
+        causalPath: "The added trim dereferences the nullable input.",
+        anchors: [{ revision: "head", path: thirdSitePath, startLine: 2, endLine: 2, quote: MOVED_SITE_QUOTE }],
+      },
+    };
+    const result = await runMismatchOwnershipRestoration(
+      analysis([movedSiteNewCandidate(), movedSiteLibFinding("A6")]),
+      {
+        ...MOVED_SITE_TRANSFER_FIXTURE,
+        head: { ...MOVED_SITE_TRANSFER_FIXTURE.head, [thirdSitePath]: MOVED_SITE_NEW },
+      },
+      thirdSite,
+    );
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "unapplied");
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(9);
+    const messages = steeringSent(result);
+    expectSecondSteeringRestorationMismatch(messages, "A6:3=unmatched");
+    expect(messages[1]).not.toMatch(/A6:[12]=(?:site|axes|disposition|blocked|ambiguous|unmatched)\b/);
   },
   RUN_TIMEOUT,
 );

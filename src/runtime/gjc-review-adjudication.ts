@@ -1591,6 +1591,7 @@ export class ReviewAdjudicationLedger {
     const mismatches: ReviewRestorationMismatch[] = [];
     const retained = new Set<number>();
     for (const match of matches) if (match.kind === "retained") retained.add(match.findingIndex);
+    const observations = findings.filter((_, findingIndex) => !retained.has(findingIndex));
     const remainingCandidatesByLogicalRoot = new Map<string, number>();
     for (const [candidateIndex, candidate] of this.candidates.entries()) {
       if (matches[candidateIndex]!.kind === "retained") continue;
@@ -1612,8 +1613,16 @@ export class ReviewAdjudicationLedger {
       const candidate = this.candidates[candidateIndex]!;
       const match = matches[candidateIndex]!;
       if (match.kind === "conflicted") {
-        mismatches.push({ candidate: key, reason: "ambiguous" });
-        continue;
+        if (match.reason !== "multiKey") {
+          mismatches.push({ candidate: key, reason: "ambiguous" });
+          continue;
+        }
+        let keyMatches = 0;
+        for (const finding of observations) if (intersected(candidate.keys, finding.keys)) keyMatches += 1;
+        if (keyMatches > 1) {
+          mismatches.push({ candidate: key, reason: "ambiguous" });
+          continue;
+        }
       }
       if (match.kind === "retained") {
         const finding = findings[match.findingIndex]!;
