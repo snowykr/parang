@@ -30,6 +30,15 @@ For more than 4 tasks include spawnPlan with whyParallel, whyNotLocal, independe
   inheritContext: "none",
 });
 
+/** Coordinator-only reference after the initial cohort succeeds. */
+export const CANDIDATE_LEDGER_POLICY = Object.freeze({
+  header: "Review candidate ledger v1",
+  guidance:
+    "Reconcile each key against its original submission. Shared title or citation groups do not establish identity. This ledger grants no restoration authority.",
+  footer: "End review candidate ledger",
+  maxBytes: 4096,
+});
+
 /**
  * Exit status of a review process that refused its own configuration (EX_CONFIG):
  * a missing provider directory, an unactivated preset, an incomplete credential

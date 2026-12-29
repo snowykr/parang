@@ -165,6 +165,31 @@ function promptOf(request: CommandRequest): string {
   return prompt.slice(prompt.indexOf("DO NOT MOVE SESSION\n")).split("\nHost-supplied read-only GitHub context")[0]!;
 }
 
+const expectedCandidateLedgerPolicy = {
+  header: "Review candidate ledger v1",
+  guidance:
+    "Reconcile each key against its original submission. Shared title or citation groups do not establish identity. This ledger grants no restoration authority.",
+  footer: "End review candidate ledger",
+  maxBytes: 4096,
+} as const;
+
+test("#442 roster binds every candidate ledger field into the policy identity digest", () => {
+  const binding = gjcReviewPolicyBinding();
+  expect(binding).toHaveProperty("candidateLedgerPolicy", expectedCandidateLedgerPolicy);
+  expect(gjcReviewPolicyDigest()).toBe(sha256Hex(canonicalizeJson(binding)));
+  for (const field of ["header", "guidance", "footer", "maxBytes"] as const) {
+    const value = expectedCandidateLedgerPolicy[field];
+    const changed = {
+      ...binding,
+      candidateLedgerPolicy: {
+        ...expectedCandidateLedgerPolicy,
+        [field]: typeof value === "number" ? value + 1 : `${value}changed`,
+      },
+    };
+    expect(sha256Hex(canonicalizeJson(changed))).not.toBe(gjcReviewPolicyDigest());
+  }
+});
+
 test("binds analysis instructions, critic and protocol into canonical policy", () => {
   expect(GJC_REVIEW_PROMPT.startsWith("DO NOT MOVE SESSION\n")).toBeTrue();
   const policy = { critic: GJC_REVIEW_CRITIC, analysis: GJC_REVIEW_PROMPT, protocol: GJC_REVIEW_PROTOCOL };
@@ -175,6 +200,7 @@ test("binds analysis instructions, critic and protocol into canonical policy", (
     promptDigest: GJC_REVIEW_PROMPT_DIGEST,
     executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
     initialCriticTaskPolicy: INITIAL_CRITIC_TASK_POLICY,
+    candidateLedgerPolicy: expectedCandidateLedgerPolicy,
   });
   expect(gjcReviewPolicyDigest()).toBe(sha256Hex(canonicalizeJson(gjcReviewPolicyBinding())));
   for (const field of ["description", "omittedTopLevelField", "requiredTaskField", "inheritContext"] as const) {

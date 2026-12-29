@@ -40,6 +40,7 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
     inheritContext: "none",
   });
   expect(Object.keys(binding).sort()).toEqual([
+    "candidateLedgerPolicy",
     "executionPolicy",
     "initialCriticTaskPolicy",
     "promptDigest",

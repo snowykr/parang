@@ -20,6 +20,7 @@ import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import { REVIEW_ADJUDICATION_ERROR, ReviewAdjudicationError } from "./gjc-review-adjudication.js";
 import { REVIEW_CRITIC_EVIDENCE_ERROR } from "./gjc-review-evidence.js";
 import {
+  CANDIDATE_LEDGER_POLICY,
   GJC_REVIEW_EXECUTION_POLICY,
   INITIAL_CRITIC_TASK_POLICY,
   REVIEW_CONFIG_EXIT_CODE,
@@ -122,6 +123,7 @@ export function gjcReviewPolicyBinding() {
     promptDigest: GJC_REVIEW_PROMPT_DIGEST,
     executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
     initialCriticTaskPolicy: INITIAL_CRITIC_TASK_POLICY,
+    candidateLedgerPolicy: CANDIDATE_LEDGER_POLICY,
   });
 }
 export function gjcReviewPolicyDigest(): string {
