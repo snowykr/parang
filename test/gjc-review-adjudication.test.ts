@@ -2677,3 +2677,168 @@ test("#1057: a bound attribution check child cannot overwrite its first terminal
     evidence: [independentCitation()],
   });
 });
+
+function adjudicationReceipt(overrides: Record<string, unknown> = {}) {
+  return {
+    overflow: false,
+    exact: false,
+    logical: false,
+    multiKey: false,
+    sameTitle: false,
+    missing: 0,
+    restoration: null,
+    ...overrides,
+  };
+}
+
+test("#461 receipt: exact conflicts report only the exact flag on failure", () => {
+  const f = fixture({ A2: [finding()] });
+  f.complete();
+  const receipts: unknown[] = [];
+  const final = analysis([finding(), finding()]);
+  expect(f.gate.adjudicationStatus(final, (receipt: unknown) => receipts.push(receipt))).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(receipts).toEqual([adjudicationReceipt({ exact: true })]);
+});
+
+test("#461 receipt: logical conflicts report only the logical flag on failure", () => {
+  const first = finding({ evidence: { ...baseFinding.evidence, path: "src/a.ts" } });
+  const second = finding({ evidence: { ...baseFinding.evidence, path: "src/b.ts" } });
+  const corrected = finding({ evidence: { ...baseFinding.evidence, path: "src/c.ts" } });
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const receipts: unknown[] = [];
+  const final = analysis([corrected]);
+  expect(f.gate.adjudicationStatus(final, (receipt: unknown) => receipts.push(receipt))).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(receipts).toEqual([adjudicationReceipt({ logical: true })]);
+});
+
+test("#461 receipt: multi-key conflicts report only the multiKey flag on failure", () => {
+  const candidate = finding({
+    title: "candidate title",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", quote: "return a - b;" },
+  });
+  const byTitle = finding({
+    title: "candidate title",
+    explanation: "Unrelated title collision.",
+    action: "Fix the unrelated title collision.",
+    axes: ["A3"],
+    evidence: { ...baseFinding.evidence, path: "src/title.ts", quote: "return a + b;" },
+  });
+  const byCitation = finding({
+    title: "unrelated citation collision",
+    explanation: "Unrelated citation collision.",
+    action: "Fix the unrelated citation collision.",
+    axes: ["A5"],
+    evidence: { ...baseFinding.evidence, path: "src/app.ts", quote: "return a - b;" },
+  });
+  const f = fixture({ A2: [candidate] });
+  f.complete();
+  const receipts: unknown[] = [];
+  expect(
+    f.gate.adjudicationStatus(analysis([byTitle, byCitation]), (receipt: unknown) => receipts.push(receipt)),
+  ).toEqual({ satisfied: false, reason: "countercheck_incomplete", conflicted: true, missingCounterchecks: [] });
+  expect(receipts).toEqual([adjudicationReceipt({ multiKey: true })]);
+});
+
+test("#461 receipt: same-title conflicts emit one receipt until an independent refutation resolves them", () => {
+  const first = finding({
+    title: "shared title",
+    explanation: "The first candidate reports a subtraction.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/first.ts" },
+  });
+  const second = finding({
+    title: "shared title",
+    explanation: "The second candidate reports a different subtraction.",
+    action: "Restore the original operand.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/second.ts" },
+  });
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([first]);
+  const receipts: unknown[] = [];
+  expect(f.gate.adjudicationStatus(final, (receipt: unknown) => receipts.push(receipt))).toMatchObject({
+    satisfied: false,
+    conflicted: true,
+    missingCounterchecks: ["A2:2"],
+  });
+  expect(receipts).toEqual([adjudicationReceipt({ sameTitle: true, missing: 1 })]);
+
+  countercheck(f, {
+    id: "C2",
+    assignment: "countercheck A2:2 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:2", "refuted"),
+  });
+  receipts.length = 0;
+  expect(f.gate.adjudicationStatus(final, (receipt: unknown) => receipts.push(receipt))).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(receipts).toEqual([]);
+});
+
+test("#461 receipt: ledger overflow reports the overflow flag without missing counterchecks", () => {
+  const bulk = Array.from({ length: 513 }, (_, index) =>
+    finding({
+      title: `candidate ${index + 1}`,
+      explanation: `Candidate ${index + 1} fails.`,
+      evidence: { ...baseFinding.evidence, path: `src/candidate-${index + 1}.ts` },
+    }),
+  );
+  const f = fixture({ A2: bulk });
+  f.complete();
+  const receipts: unknown[] = [];
+  const status = f.gate.adjudicationStatus(analysis(bulk.slice(0, 512)), (receipt: unknown) => receipts.push(receipt));
+  expect(status).toMatchObject({ satisfied: false, reason: "ledger_overflow", conflicted: false });
+  expect(receipts).toEqual([adjudicationReceipt({ overflow: true })]);
+});
+
+test("#461 receipt: missing counterchecks count only fixed fields and a valid prior refutation emits none", () => {
+  const candidate = finding({ title: `secret title ${secret}` });
+  const f = fixture({ A2: [candidate] });
+  f.complete();
+  const final = analysis([], "APPROVED");
+  const receipts: unknown[] = [];
+  expect(f.gate.adjudicationStatus(final, (receipt: unknown) => receipts.push(receipt))).toMatchObject({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+  });
+  expect(receipts).toEqual([adjudicationReceipt({ missing: 1 })]);
+  const captured = receipts[0] as Record<string, unknown>;
+  expect(Object.keys(captured)).toEqual([
+    "overflow",
+    "exact",
+    "logical",
+    "multiKey",
+    "sameTitle",
+    "missing",
+    "restoration",
+  ]);
+  expect(JSON.stringify(captured)).not.toContain(secret);
+  expect(JSON.stringify(captured)).not.toContain("A2:1");
+
+  countercheck(f, { data: countercheckSubmission("A2:1", "refuted") });
+  receipts.length = 0;
+  expect(f.gate.adjudicationStatus(final, (receipt: unknown) => receipts.push(receipt))).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(receipts).toEqual([]);
+});

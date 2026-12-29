@@ -34,6 +34,10 @@ interface AdjudicationEvaluation extends ReviewAdjudicationJudgment {
   readonly missingCounterchecks: readonly string[];
   /** Overlapping candidate keys or ambiguous final matches block satisfaction regardless of counterchecks. */
   readonly conflicted: boolean;
+  readonly exact: boolean;
+  readonly logical: boolean;
+  readonly multiKey: boolean;
+  readonly sameTitle: boolean;
   readonly overflow: boolean;
 }
 
@@ -43,6 +47,17 @@ export interface ReviewAdjudicationStatus {
   readonly reason: ReviewAdjudicationReason | null;
   readonly conflicted: boolean;
   readonly missingCounterchecks: readonly string[];
+}
+
+/** Fixed, non-secret failure flags for one unsuccessful adjudication or restoration. */
+export interface ReviewAdjudicationReceipt {
+  readonly overflow: boolean;
+  readonly exact: boolean;
+  readonly logical: boolean;
+  readonly multiKey: boolean;
+  readonly sameTitle: boolean;
+  readonly missing: number;
+  readonly restoration: "blocked" | "unapplied" | "check" | "baseline" | null;
 }
 
 export interface ReviewCandidateFindingMatch {
@@ -116,7 +131,7 @@ export function placeholderYield(data: unknown): boolean {
 
 const SEVERITY_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
 type Severity = keyof typeof SEVERITY_RANK;
-const MAX_CANDIDATE_REPORTS = 512;
+export const REVIEW_ADJUDICATION_RECEIPT_LIMIT = 512;
 const MAX_REQUEST_TASKS = 512;
 
 export type ReviewAttributionCheckRegistration = string | { readonly digest: string; readonly assignment?: string };
@@ -487,7 +502,7 @@ function intersected(left: ReadonlySet<string>, right: ReadonlySet<string>): boo
 type CandidateMatch =
   | { readonly kind: "retained"; readonly findingIndex: number }
   | { readonly kind: "dismissed" }
-  | { readonly kind: "conflicted" };
+  | { readonly kind: "conflicted"; readonly reason: "exact" | "logical" | "multiKey" };
 
 function matchCandidates(
   candidates: readonly MutableCandidate[],
@@ -511,7 +526,7 @@ function matchCandidates(
     if (exact.length === 0) continue;
     for (const findingIndex of exact) exactFindings.add(findingIndex);
     if (exact.length > 1) {
-      resolved[candidateIndex] = { kind: "conflicted" };
+      resolved[candidateIndex] = { kind: "conflicted", reason: "exact" };
       continue;
     }
     const findingIndex = exact[0]!;
@@ -521,7 +536,7 @@ function matchCandidates(
   }
   for (const [findingIndex, owners] of exactOwners) {
     if (owners.length > 1) {
-      for (const candidateIndex of owners) resolved[candidateIndex] = { kind: "conflicted" };
+      for (const candidateIndex of owners) resolved[candidateIndex] = { kind: "conflicted", reason: "exact" };
       continue;
     }
     resolved[owners[0]!] = { kind: "retained", findingIndex };
@@ -553,7 +568,8 @@ function matchCandidates(
       continue;
     }
     if (findingIndexes.length > 0 && (candidateIndexes.length > 1 || findingIndexes.length > 1)) {
-      for (const candidateIndex of candidateIndexes) resolved[candidateIndex] = { kind: "conflicted" };
+      for (const candidateIndex of candidateIndexes)
+        resolved[candidateIndex] = { kind: "conflicted", reason: "logical" };
     }
   }
 
@@ -563,7 +579,7 @@ function matchCandidates(
     for (const finding of findings) if (intersected(candidate.keys, finding.keys)) keyMatches += 1;
     // Sharing only a title or citation does not retain a candidate; multiple
     // collisions stay ambiguous and fail closed.
-    resolved[candidateIndex] = keyMatches > 1 ? { kind: "conflicted" } : { kind: "dismissed" };
+    resolved[candidateIndex] = keyMatches > 1 ? { kind: "conflicted", reason: "multiKey" } : { kind: "dismissed" };
   }
   return resolved.map((match) => match!);
 }
@@ -606,7 +622,7 @@ function captureCriticSubmissionResult(data: unknown): CandidateCapture {
   for (const [index, item] of body.findings.entries()) {
     const report = captureFinding(item, index + 1);
     if (!report) continue;
-    if (reports.length >= MAX_CANDIDATE_REPORTS) {
+    if (reports.length >= REVIEW_ADJUDICATION_RECEIPT_LIMIT) {
       overflow = true;
       break;
     }
@@ -1131,7 +1147,7 @@ export class ReviewAdjudicationLedger {
       for (const item of report.axes) existing.axes.add(item);
       return existing;
     }
-    if (this.candidates.length >= MAX_CANDIDATE_REPORTS) {
+    if (this.candidates.length >= REVIEW_ADJUDICATION_RECEIPT_LIMIT) {
       this.overflow = true;
       return undefined;
     }
@@ -1366,7 +1382,10 @@ export class ReviewAdjudicationLedger {
   private evaluate(analysis: NativeReviewAnalysis): AdjudicationEvaluation {
     let dismissed = 0;
     let downgraded = 0;
-    let conflicted = false;
+    let exact = false;
+    let logical = false;
+    let multiKey = false;
+    let sameTitle = false;
     const required = new Set<string>();
     const { findings, matches } = this.resolveMatches(analysis);
     const completed = new Set(this.requestTasks.filter((task) => task.completed).map((task) => task.candidate));
@@ -1393,12 +1412,14 @@ export class ReviewAdjudicationLedger {
         if (match.kind === "dismissed" && completed.has(this.candidates[index]!.candidate)) return false;
         return true;
       });
-      if (unresolved) conflicted = true;
+      if (unresolved) sameTitle = true;
     }
     for (const [candidateIndex, candidate] of this.candidates.entries()) {
       const match = matches[candidateIndex]!;
       if (match.kind === "conflicted") {
-        conflicted = true;
+        if (match.reason === "exact") exact = true;
+        else if (match.reason === "logical") logical = true;
+        else multiKey = true;
         continue;
       }
       if (match.kind === "dismissed") {
@@ -1418,6 +1439,7 @@ export class ReviewAdjudicationLedger {
     }
     const completedCounterchecks = [...required].filter((candidate) => completed.has(candidate)).length;
     const missingCounterchecks = [...required].filter((candidate) => !completed.has(candidate));
+    const conflicted = exact || logical || multiKey || sameTitle;
     return {
       required,
       requiredCounterchecks: required.size,
@@ -1426,6 +1448,10 @@ export class ReviewAdjudicationLedger {
       downgraded,
       missingCounterchecks,
       conflicted,
+      exact,
+      logical,
+      multiKey,
+      sameTitle,
       overflow: this.overflow,
       satisfied: !this.overflow && !conflicted && missingCounterchecks.length === 0,
     };
@@ -1586,8 +1612,21 @@ export class ReviewAdjudicationLedger {
     return { requiredCounterchecks, completedCounterchecks, dismissed, downgraded, satisfied };
   }
 
-  status(analysis: NativeReviewAnalysis): ReviewAdjudicationStatus {
+  status(
+    analysis: NativeReviewAnalysis,
+    onFailure?: (receipt: ReviewAdjudicationReceipt) => void,
+  ): ReviewAdjudicationStatus {
     const judgment = this.evaluate(analysis);
+    if (!judgment.satisfied && onFailure !== undefined)
+      onFailure({
+        overflow: judgment.overflow,
+        exact: judgment.exact,
+        logical: judgment.logical,
+        multiKey: judgment.multiKey,
+        sameTitle: judgment.sameTitle,
+        missing: Math.min(judgment.missingCounterchecks.length, REVIEW_ADJUDICATION_RECEIPT_LIMIT),
+        restoration: null,
+      });
     return {
       satisfied: judgment.satisfied,
       reason: judgment.satisfied ? null : judgment.overflow ? "ledger_overflow" : "countercheck_incomplete",

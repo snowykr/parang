@@ -20,6 +20,8 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createEvaluationDiagnosticCheckpoint,
+  parseEvaluationDiagnostics,
+  projectReviewExecutionDiagnostics,
   REVIEW_EVALUATION_DIAGNOSTIC_MAX_BYTES,
   unknownEvaluationDiagnostics,
 } from "../scripts/review-eval/diagnostics.js";
@@ -2157,6 +2159,107 @@ test("#461 critic rejection: projects only validated checkpoint reasons through 
         expect(diagnostics.criticRejection, name).toBe(expected);
       }
     }
+  }
+});
+
+test("#461 receipt: preserves optional adjudication receipts across projection, parsing and failure outputs", async () => {
+  expect(REVIEW_EVALUATION_DIAGNOSTIC_MAX_BYTES).toBe(32_768);
+  const legacy = projectionRecord(diagnosticFailureSnapshot());
+  const flagsOff = {
+    overflow: false,
+    exact: false,
+    logical: false,
+    multiKey: false,
+    sameTitle: false,
+    missing: 0,
+  } as const;
+  const receipts = [
+    { ...flagsOff, overflow: true, restoration: null },
+    { ...flagsOff, exact: true, restoration: null },
+    { ...flagsOff, logical: true, restoration: null },
+    { ...flagsOff, multiKey: true, restoration: null },
+    { ...flagsOff, sameTitle: true, restoration: null },
+    { ...flagsOff, missing: 512, restoration: null },
+    { ...flagsOff, restoration: "blocked" },
+    { ...flagsOff, restoration: "unapplied" },
+    { ...flagsOff, restoration: "check" },
+    { ...flagsOff, restoration: "baseline" },
+  ] as const;
+
+  const legacyProjected = projectReviewExecutionDiagnostics(legacy);
+  expect(Object.hasOwn(projectionRecord(legacyProjected), "adjudication")).toBe(false);
+  expect(Object.hasOwn(projectionRecord(parseEvaluationDiagnostics(legacyProjected)), "adjudication")).toBe(false);
+  for (const receipt of receipts) {
+    const projected = projectReviewExecutionDiagnostics({ ...legacy, adjudication: receipt });
+    expect(projectionRecord(projected).adjudication).toEqual(receipt);
+    const parsed = parseEvaluationDiagnostics(projected);
+    expect(projectionRecord(parsed).adjudication).toEqual(receipt);
+    expect(Buffer.byteLength(JSON.stringify(parsed), "utf8")).toBeLessThanOrEqual(
+      REVIEW_EVALUATION_DIAGNOSTIC_MAX_BYTES,
+    );
+  }
+
+  const receipt = { ...flagsOff, restoration: "unapplied" } as const;
+  const modules = diagnosticSessionModules({
+    snapshot: { ...legacy, adjudication: receipt },
+    outcome: "failed",
+    failureKind: "review_adjudication_error",
+  });
+  let workerResponse: EvaluationReviewWorkerResponse | undefined;
+  const transport: EvaluationWorkerTransport = async (request) => {
+    if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+    workerResponse = (await executeEvaluationWorkerRequest(
+      request,
+      workerDependencies(modules),
+    )) as EvaluationReviewWorkerResponse;
+    return workerResponse;
+  };
+  const result = await runReviewEvaluationPilot(diagnosticPilotOptions(transport));
+
+  expect(result.record.status).toBe("failed");
+  expect(result.record.errorCode).toBe("session_failed");
+  expect(result.record.failureKind).toBe("review_adjudication_error");
+  expect(result.run.status).toBe("failed");
+  for (const output of [workerResponse, result.run, result.record]) {
+    const diagnostics = projectionRecord(diagnosticsOf(output));
+    assertBoundedFailureDiagnostics(diagnostics);
+    expect(diagnostics.adjudication).toEqual(receipt);
+    expect(Buffer.byteLength(JSON.stringify(diagnostics), "utf8")).toBeLessThanOrEqual(
+      REVIEW_EVALUATION_DIAGNOSTIC_MAX_BYTES,
+    );
+  }
+});
+
+test("#461 receipt: rejects malformed adjudication receipts at projection and parse boundaries", () => {
+  const legacy = projectionRecord(diagnosticFailureSnapshot());
+  const flagsOff = {
+    overflow: false,
+    exact: false,
+    logical: false,
+    multiKey: false,
+    sameTitle: false,
+    missing: 0,
+  } as const;
+  const missingReceipt = { ...flagsOff, missing: 1, restoration: null } as const;
+  const valid = { ...flagsOff, restoration: "baseline" } as const;
+  const projected = projectReviewExecutionDiagnostics({ ...legacy, adjudication: missingReceipt });
+  expect(projectionRecord(projected).adjudication).toEqual(missingReceipt);
+  const canary = "raw-adjudication-secret-461";
+  const mutations: readonly { readonly name: string; readonly adjudication: unknown }[] = [
+    { name: "unknown restoration", adjudication: { ...flagsOff, restoration: canary } },
+    { name: "arbitrary key", adjudication: { ...valid, rawAdjudicationField: canary } },
+    { name: "missing over limit", adjudication: { ...flagsOff, missing: 513, restoration: null } },
+    { name: "negative missing", adjudication: { ...flagsOff, missing: -1, restoration: null } },
+    { name: "boolean typo string", adjudication: { ...missingReceipt, overflow: "true" } },
+    { name: "boolean typo number", adjudication: { ...missingReceipt, exact: 1 } },
+    { name: "free-form field", adjudication: canary },
+  ];
+  for (const mutation of mutations) {
+    const rejected = projectReviewExecutionDiagnostics({ ...legacy, adjudication: mutation.adjudication });
+    expect(projectionRecord(rejected), mutation.name).toEqual({ ...unknownEvaluationDiagnostics() });
+    expect(JSON.stringify(rejected), mutation.name).not.toContain(canary);
+    const forged = { ...projectionRecord(projected), adjudication: mutation.adjudication };
+    expect(() => parseEvaluationDiagnostics(forged), mutation.name).toThrow();
   }
 });
 
