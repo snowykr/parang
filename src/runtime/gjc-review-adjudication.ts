@@ -1575,8 +1575,10 @@ export class ReviewAdjudicationLedger {
    * Why confirmed counterchecks from the original request failed to restore.
    * Normal restorations are excluded, and a frozen blocked candidate wins over
    * every other reason. Dismissed candidates match only by normalized claim
-   * (never by title alone): a unique related finding distinguishes a moved site
-   * from changed axes, while multiple related findings stay ambiguous.
+   * (never by title alone) against unretained findings: a unique
+   * candidate-observation pair distinguishes a moved site from changed axes,
+   * while missing observations stay unmatched and multiple candidates or
+   * observations stay ambiguous.
    */
   restorationMismatches(
     analysis: NativeReviewAnalysis,
@@ -1587,6 +1589,16 @@ export class ReviewAdjudicationLedger {
     const blockedKeys = new Set(blocked);
     const seen = new Set<string>();
     const mismatches: ReviewRestorationMismatch[] = [];
+    const retained = new Set<number>();
+    for (const match of matches) if (match.kind === "retained") retained.add(match.findingIndex);
+    const remainingCandidatesByLogicalRoot = new Map<string, number>();
+    for (const [candidateIndex, candidate] of this.candidates.entries()) {
+      if (matches[candidateIndex]!.kind === "retained") continue;
+      remainingCandidatesByLogicalRoot.set(
+        candidate.logicalRoot,
+        (remainingCandidatesByLogicalRoot.get(candidate.logicalRoot) ?? 0) + 1,
+      );
+    }
     for (const key of confirmedKeys) {
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1610,17 +1622,20 @@ export class ReviewAdjudicationLedger {
         continue;
       }
       const related = findings.filter(
-        (finding) => finding.logicalRoot !== undefined && finding.logicalRoot === candidate.logicalRoot,
+        (finding, findingIndex) =>
+          !retained.has(findingIndex) &&
+          finding.logicalRoot !== undefined &&
+          finding.logicalRoot === candidate.logicalRoot,
       );
-      if (related.length > 1) {
-        mismatches.push({ candidate: key, reason: "ambiguous" });
-        continue;
-      }
-      const finding = related[0];
-      if (finding === undefined) {
+      if (related.length === 0) {
         mismatches.push({ candidate: key, reason: "unmatched" });
         continue;
       }
+      if (related.length > 1 || (remainingCandidatesByLogicalRoot.get(candidate.logicalRoot) ?? 0) > 1) {
+        mismatches.push({ candidate: key, reason: "ambiguous" });
+        continue;
+      }
+      const finding = related[0]!;
       const sameAxes =
         finding.axes.size === candidate.axes.size && [...candidate.axes].every((axis) => finding.axes.has(axis));
       const sameSite = candidate.confirmationSite !== undefined && finding.site === candidate.confirmationSite;
