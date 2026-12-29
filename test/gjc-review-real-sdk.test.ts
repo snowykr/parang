@@ -3786,6 +3786,31 @@ test.concurrent(
 );
 
 test.concurrent(
+  "#442 mismatch ownership: overmerge with a lone-surrogate causalPath reports A2:1=axes and a valid A2 retry succeeds",
+  async () => {
+    const surrogateOvermerged: Finding = {
+      ...ledgerCandidate,
+      axes: ["A2", "A6"],
+      attribution: {
+        ...ledgerCandidate.attribution,
+        causalPath: `${ledgerCandidate.attribution.causalPath}${String.fromCharCode(0xd800)}`,
+      },
+    };
+    const result = await runLedgerAxesRestoration([analysis([surrogateOvermerged]), ledgerRestored]);
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(ledgerRestored));
+    expect(result.terminalResults).toEqual([result.resolve(ledgerRestored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectSecondSteeringRestorationMismatch(steeringSent(result), "A2:1=axes");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
   "restoration mismatch feedback: same-identity disposition mismatch reports A2:1=disposition on the second steering",
   async () => {
     const downgraded = analysis([{ ...ledgerCandidate, severity: "P2", blocking: false }]);

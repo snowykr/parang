@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import { isValidAllocatedTaskId } from "@gajae-code/coding-agent/task/id";
-import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
+import { sha256Hex } from "../contracts/canonical.js";
 import { type NativeReviewAnalysis, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
 import type { AttributionIndependentEvidence } from "../review/attribution.js";
 
@@ -1582,20 +1583,20 @@ export class ReviewAdjudicationLedger {
     for (const match of restoration.matches)
       if (confirmed.has(match.candidate) && !restoration.blocked.includes(match.candidate))
         replaced.add(match.findingIndex);
-    const frozen = new Map<string, number>();
+    const frozen: NativeReviewAnalysis["findings"][number][] = [];
     for (const [index, finding] of previous.findings.entries()) {
       if (replaced.has(index)) continue;
-      const key = canonicalizeJson(finding as unknown as JsonValue);
-      frozen.set(key, (frozen.get(key) ?? 0) + 1);
+      frozen.push(finding);
     }
+    const consumed = new Set<number>();
     const excluded = new Set<number>();
     for (const [index, finding] of analysis.findings.entries()) {
-      const key = canonicalizeJson(finding as unknown as JsonValue);
-      const count = frozen.get(key) ?? 0;
-      if (count === 0) continue;
+      const match = frozen.findIndex(
+        (candidate, frozenIndex) => !consumed.has(frozenIndex) && isDeepStrictEqual(candidate, finding),
+      );
+      if (match === -1) continue;
+      consumed.add(match);
       excluded.add(index);
-      if (count === 1) frozen.delete(key);
-      else frozen.set(key, count - 1);
     }
     return excluded;
   }
