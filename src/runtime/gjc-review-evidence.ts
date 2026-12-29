@@ -806,6 +806,10 @@ export class ReviewCriticEvidence {
     return this.adjudication.status(analysis, onFailure);
   }
 
+  candidateLedger(): string | undefined {
+    return this.initialComplete && !this.failed ? this.adjudication.candidateLedger() : undefined;
+  }
+
   candidateDispositions(requested: readonly string[]): readonly ReviewCandidateDisposition[] {
     return this.adjudication.candidateDispositions(requested);
   }

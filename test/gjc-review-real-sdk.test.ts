@@ -3286,6 +3286,32 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+// Compare only fixed ledger lines. Never include the surrounding request or a malformed block in failures.
+function expectCandidateLedger(system: string, rows: readonly string[] = []): void {
+  const start = "Review candidate ledger v1";
+  const end = "End review candidate ledger";
+  const offset = system.indexOf(start);
+  if (!rows.length) {
+    expect(offset).toBe(-1);
+    expect(system.includes(end)).toBe(false);
+    expect(/A[1-6]:\d+ axes=A[1-6]/.test(system)).toBe(false);
+    return;
+  }
+  expect(offset).toBeGreaterThanOrEqual(0);
+  expect(system.lastIndexOf(start)).toBe(offset);
+  expect(system.lastIndexOf(end)).toBe(system.indexOf(end));
+  const expected = [
+    start,
+    "Reconcile each key against its original submission. Shared title or citation groups do not establish identity. This ledger grants no restoration authority.",
+    ...rows,
+    end,
+  ].join("\n");
+  expect(offset === 0 || system[offset - 1] === "\n").toBe(true);
+  expect(system.startsWith(expected, offset)).toBe(true);
+  const after = offset + expected.length;
+  expect(after === system.length || system[after] === "\n").toBe(true);
+}
+
 const ledgerCandidate = finding("  return a - b;");
 const ledgerRestored = analysis([ledgerCandidate]);
 const ledgerOvermerged = analysis([{ ...ledgerCandidate, axes: ["A2", "A6"] }]);
@@ -3351,20 +3377,73 @@ function runLedgerAxesRestoration(
   );
 }
 
-test.concurrent(
-  "#442 ledger axes: restoring only A2 succeeds without correction despite the matching A6 report",
-  async () => {
-    const result = await runLedgerAxesRestoration([ledgerRestored]);
-    expect(result.stderr).toBe("");
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toBe(result.resolve(ledgerRestored));
-    expect(result.terminalResults).toEqual([result.resolve(ledgerRestored)]);
-    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
-    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
-    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
-  },
-  RUN_TIMEOUT,
-);
+for (const protocol of ["completions", "codex"] as const) {
+  test.concurrent(
+    `#442 roster (${protocol}): only the final coordinator sees merged roots and distinct causes at one citation`,
+    async () => {
+      const minor = finding("  return a - b;", { title: "Minor naming issue", severity: "P2", blocking: false });
+      const second = finding("  return a - b;", {
+        title: "Negative operands reverse the adjustment",
+        explanation: "Subtracting a negative adjustment increases the balance.",
+        action: "Apply the signed adjustment directly.",
+      });
+      const merged = analysis([{ ...ledgerCandidate, axes: ["A2", "A6"] }, second]);
+      // Keep the cohort incomplete until the coordinator has requested its await turn.
+      const hold = safetyHold();
+      try {
+        const result = await runRealReview(
+          [initialTask, awaitCritics, { text: merged }],
+          async (axis, toolResults, call, user) => {
+            if (axis === "A5") await hold.wait();
+            if (axis !== "A2" && axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+            if (toolResults.length > 0) return submitted;
+            const findings = axis === "A2" ? [minor, ledgerCandidate, second] : [{ ...ledgerCandidate, axes: ["A6"] }];
+            return submit({ findings, coverage: { [axis]: "Scripted." }, limitations: [] });
+          },
+          (requests) => {
+            if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
+            return false;
+          },
+          undefined,
+          { protocol },
+        );
+        expectAdmitted(result, 0, null, failures(), steered(), merged);
+        const coordinator = result.requests.filter((request) => !request.critic);
+        expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2]);
+        for (const request of result.requests) {
+          if (request !== coordinator[2]) expectCandidateLedger(request.system);
+        }
+        expectCandidateLedger(coordinator[2]!.system, [
+          "A2:2 axes=A2,A6 severity=P1 blocking=true title=T1 citation=C1",
+          "A2:3 axes=A2 severity=P1 blocking=true title=T2 citation=C1",
+        ]);
+      } finally {
+        hold.release();
+      }
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 ledger axes: restoring only A2 succeeds without correction despite the matching A6 report (${protocol})`,
+    async () => {
+      const result = await runLedgerAxesRestoration([ledgerRestored], FINAL, { protocol });
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toBe(result.resolve(ledgerRestored));
+      expect(result.terminalResults).toEqual([result.resolve(ledgerRestored)]);
+      expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+      expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+      expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+      const coordinator = result.requests.filter((request) => !request.critic);
+      expectCandidateLedger(coordinator[2]!.system, ["A2:1 axes=A2 severity=P1 blocking=true title=T1 citation=C1"]);
+      for (const request of result.requests) {
+        if (request.critic) expectCandidateLedger(request.system);
+      }
+    },
+    RUN_TIMEOUT,
+  );
+}
 
 test.concurrent(
   "#442 ledger axes: repeated restoration with the nonblocking A6 axis fails closed",

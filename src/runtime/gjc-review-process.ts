@@ -388,8 +388,14 @@ export async function runReviewProcess(
   );
   const priorStream = session.agent.streamFn;
   const reviewStream: typeof priorStream = (model, context, options) => {
-    if (!criticEvidence.initialCohortPending() || !context.tools) return priorStream(model, context, options);
-    return priorStream(model, { ...context, tools: context.tools.map(advertiseIndependentCritics) }, options);
+    if (criticEvidence.initialCohortPending()) {
+      if (!context.tools) return priorStream(model, context, options);
+      return priorStream(model, { ...context, tools: context.tools.map(advertiseIndependentCritics) }, options);
+    }
+    // Keep the ledger on this coordinator request, never in shared history or the SDK's prompt array.
+    const ledger = criticEvidence.candidateLedger();
+    if (!ledger) return priorStream(model, context, options);
+    return priorStream(model, { ...context, systemPrompt: [...(context.systemPrompt ?? []), ledger] }, options);
   };
   session.agent.streamFn = reviewStream;
   // Across the whole review, steer/resume/pause/cancel are forbidden for the coordinator:

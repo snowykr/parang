@@ -3,6 +3,7 @@ import { isValidAllocatedTaskId } from "@gajae-code/coding-agent/task/id";
 import { sha256Hex } from "../contracts/canonical.js";
 import { type NativeReviewAnalysis, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
 import type { AttributionIndependentEvidence } from "../review/attribution.js";
+import { CANDIDATE_LEDGER_POLICY } from "./gjc-review-policy.js";
 
 export const REVIEW_ADJUDICATION_ERROR = "Review candidate adjudication is incomplete or invalid";
 
@@ -1505,6 +1506,35 @@ export class ReviewAdjudicationLedger {
     if (outcomes.size !== 1) return undefined;
     const [outcome] = outcomes;
     return outcome === "refuted" || outcome === "confirmed" ? outcome : undefined;
+  }
+
+  /** Render the entire merged ledger or nothing. Group numbers are local to this view. */
+  candidateLedger(): string | undefined {
+    if (this.overflow || !this.candidates.length) return undefined;
+    const { header, guidance, footer, maxBytes } = CANDIDATE_LEDGER_POLICY;
+    const lines: string[] = [header, guidance];
+    const titles = new Map<string, number>();
+    const citations = new Map<string, number>();
+    for (const { candidate, axes, severity, blocking, keys } of this.candidates) {
+      if (typeof candidate !== "string" || !/^A[1-6]:[1-9][0-9]*$/.test(candidate)) return undefined;
+      const orderedAxes = [...axes];
+      if (!orderedAxes.length || orderedAxes.some((axis) => typeof axis !== "string" || !AXIS_ID.test(axis)))
+        return undefined;
+      if (!parseSeverity(severity) || typeof blocking !== "boolean") return undefined;
+      if (keys.size !== 2) return undefined;
+      const pair = [...keys];
+      const title = pair.find((key) => typeof key === "string" && /^title:[a-f0-9]{64}$/.test(key));
+      const citation = pair.find((key) => typeof key === "string" && /^citation:[a-f0-9]{64}$/.test(key));
+      if (!title || !citation) return undefined;
+      if (!titles.has(title)) titles.set(title, titles.size + 1);
+      if (!citations.has(citation)) citations.set(citation, citations.size + 1);
+      lines.push(
+        `${candidate} axes=${orderedAxes.sort().join(",")} severity=${severity} blocking=${blocking} title=T${titles.get(title)} citation=C${citations.get(citation)}`,
+      );
+    }
+    lines.push(footer);
+    const ledger = lines.join("\n");
+    return Buffer.byteLength(ledger, "utf8") <= maxBytes ? ledger : undefined;
   }
 
   /** Only the merged disposition of requested consequential candidates, never report text or identity hashes. */
