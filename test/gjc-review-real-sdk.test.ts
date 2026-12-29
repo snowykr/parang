@@ -4086,6 +4086,82 @@ test.concurrent(
 );
 
 test.concurrent(
+  "#442 mismatch ownership: omitting a same-site P2 downgraded REPLACE while preserving a same-claim finding at another site reports A6:1=unmatched",
+  async () => {
+    const candidate = movedSiteNewCandidate();
+    const downgraded: Finding = { ...candidate, severity: "P2", blocking: false };
+    const preservedAtOtherSite = movedSiteLibFinding("A6");
+    const initial = analysis([downgraded, preservedAtOtherSite]);
+    const preservedOnly = analysis([preservedAtOtherSite]);
+    const countercheckTask: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [
+              {
+                id: "C1",
+                description: "C1",
+                assignment: "countercheck A6:1\nReview axis A6. Countercheck.",
+                inheritContext: "none",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview(
+      [
+        initialTask,
+        awaitCritics,
+        { text: initial },
+        countercheckTask,
+        awaitCritics,
+        { text: preservedOnly },
+        { text: preservedOnly },
+      ],
+      (axis, toolResults, call, user) => {
+        if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
+        if (user?.includes("countercheck A6:1"))
+          return toolResults.length === 0
+            ? submit({
+                findings: [],
+                coverage: { "A6:1": "Counterchecked A6:1" },
+                limitations: [],
+                countercheck: {
+                  candidate: "A6:1",
+                  outcome: "confirmed",
+                  evidence: "Inspected the newly added trim path.",
+                  residualImpact: "The newly added unguarded trim remains reachable.",
+                },
+              })
+            : submitted;
+        return toolResults.length === 0
+          ? submit({ findings: [candidate], coverage: { A6: "Scripted." }, limitations: [] })
+          : submitted;
+      },
+      undefined,
+      undefined,
+      { fixtureFiles: MOVED_SITE_TRANSFER_FIXTURE },
+    );
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "unapplied");
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    const messages = steeringSent(result);
+    expect(messages[0]).toContain("A6:1 axes=A6 severity=P1 blocking=true REPLACE findings[0]");
+    expect(messages[0]).not.toMatch(/A6:1 axes=A6 severity=P1 blocking=true ADD\b/);
+    expectSecondSteeringRestorationMismatch(messages, "A6:1=unmatched");
+    expect(messages[1]).not.toMatch(/A6:1=(?:site|axes|disposition|blocked|ambiguous)\b/);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
   "original site after downgrade",
   async () => {
     // A is the original P1 blocking candidate at the newly added site.

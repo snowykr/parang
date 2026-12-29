@@ -786,7 +786,8 @@ export async function runReviewProcess(
                 criticEvidence.restorationMismatches(
                   checked.analysis,
                   confirmed,
-                  pendingRestoration.restoration.blocked,
+                  pendingRestoration.previous,
+                  pendingRestoration.restoration,
                 ),
               )
             : steeringMessages.substance(changedBaseline);

@@ -832,9 +832,10 @@ export class ReviewCriticEvidence {
   restorationMismatches(
     analysis: NativeReviewAnalysis,
     confirmedKeys: readonly string[],
-    blocked: readonly string[],
+    previous: NativeReviewAnalysis,
+    restoration: ReviewRestorationPlan,
   ): readonly ReviewRestorationMismatch[] {
-    return this.adjudication.restorationMismatches(analysis, confirmedKeys, blocked);
+    return this.adjudication.restorationMismatches(analysis, confirmedKeys, previous, restoration);
   }
 
   /** Completed refuted or confirmed counterchecks for candidates this analysis still requires. */

@@ -1,5 +1,5 @@
 import { isValidAllocatedTaskId } from "@gajae-code/coding-agent/task/id";
-import { sha256Hex } from "../contracts/canonical.js";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { type NativeReviewAnalysis, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
 import type { AttributionIndependentEvidence } from "../review/attribution.js";
 
@@ -1571,6 +1571,35 @@ export class ReviewAdjudicationLedger {
     return transfers;
   }
 
+  private frozenObservationIndexes(
+    previous: NativeReviewAnalysis,
+    analysis: NativeReviewAnalysis,
+    confirmedKeys: readonly string[],
+    restoration: ReviewRestorationPlan,
+  ): ReadonlySet<number> {
+    const confirmed = new Set(confirmedKeys);
+    const replaced = new Set<number>();
+    for (const match of restoration.matches)
+      if (confirmed.has(match.candidate) && !restoration.blocked.includes(match.candidate))
+        replaced.add(match.findingIndex);
+    const frozen = new Map<string, number>();
+    for (const [index, finding] of previous.findings.entries()) {
+      if (replaced.has(index)) continue;
+      const key = canonicalizeJson(finding as unknown as JsonValue);
+      frozen.set(key, (frozen.get(key) ?? 0) + 1);
+    }
+    const excluded = new Set<number>();
+    for (const [index, finding] of analysis.findings.entries()) {
+      const key = canonicalizeJson(finding as unknown as JsonValue);
+      const count = frozen.get(key) ?? 0;
+      if (count === 0) continue;
+      excluded.add(index);
+      if (count === 1) frozen.delete(key);
+      else frozen.set(key, count - 1);
+    }
+    return excluded;
+  }
+
   /**
    * Why confirmed counterchecks from the original request failed to restore.
    * Normal restorations are excluded, and a frozen blocked candidate wins over
@@ -1583,13 +1612,15 @@ export class ReviewAdjudicationLedger {
   restorationMismatches(
     analysis: NativeReviewAnalysis,
     confirmedKeys: readonly string[],
-    blocked: readonly string[],
+    previous: NativeReviewAnalysis,
+    restoration: ReviewRestorationPlan,
   ): readonly ReviewRestorationMismatch[] {
     const { findings, matches } = this.resolveMatches(analysis);
-    const blockedKeys = new Set(blocked);
+    const blockedKeys = new Set(restoration.blocked);
     const retained = new Set<number>();
     for (const match of matches) if (match.kind === "retained") retained.add(match.findingIndex);
-    const observations = findings.filter((_, findingIndex) => !retained.has(findingIndex));
+    const frozen = this.frozenObservationIndexes(previous, analysis, confirmedKeys, restoration);
+    const observations = findings.filter((_, findingIndex) => !retained.has(findingIndex) && !frozen.has(findingIndex));
     const siteKey = (logicalRoot: string, site: string): string => `${logicalRoot}/${site}`;
     const seen = new Set<string>();
     const requested: Array<{ key: string; index: number }> = [];
