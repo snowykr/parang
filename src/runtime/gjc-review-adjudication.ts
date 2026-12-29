@@ -1587,42 +1587,64 @@ export class ReviewAdjudicationLedger {
   ): readonly ReviewRestorationMismatch[] {
     const { findings, matches } = this.resolveMatches(analysis);
     const blockedKeys = new Set(blocked);
-    const seen = new Set<string>();
-    const mismatches: ReviewRestorationMismatch[] = [];
     const retained = new Set<number>();
     for (const match of matches) if (match.kind === "retained") retained.add(match.findingIndex);
     const observations = findings.filter((_, findingIndex) => !retained.has(findingIndex));
-    const remainingCandidatesByLogicalRoot = new Map<string, number>();
-    for (const [candidateIndex, candidate] of this.candidates.entries()) {
-      if (matches[candidateIndex]!.kind === "retained") continue;
-      remainingCandidatesByLogicalRoot.set(
-        candidate.logicalRoot,
-        (remainingCandidatesByLogicalRoot.get(candidate.logicalRoot) ?? 0) + 1,
-      );
-    }
+    const siteKey = (logicalRoot: string, site: string): string => `${logicalRoot}/${site}`;
+    const seen = new Set<string>();
+    const requested: Array<{ key: string; index: number }> = [];
+    const eligible: number[] = [];
+    const ownedSites = new Set<string>();
     for (const key of confirmedKeys) {
       if (seen.has(key)) continue;
       seen.add(key);
-      const candidateIndex = this.candidates.findIndex((candidate) => candidate.candidate === key);
-      if (candidateIndex === -1) continue;
-      if (this.completedOutcome(key) !== "confirmed") continue;
+      const index = this.candidates.findIndex((candidate) => candidate.candidate === key);
+      if (index === -1 || this.completedOutcome(key) !== "confirmed") continue;
+      requested.push({ key, index });
+      const candidate = this.candidates[index]!;
+      if (candidate.confirmationSite !== undefined)
+        ownedSites.add(siteKey(candidate.logicalRoot, candidate.confirmationSite));
+      if (blockedKeys.has(key)) continue;
+      const match = matches[index]!;
+      if ((match.kind === "conflicted" && match.reason !== "multiKey") || match.kind === "retained") continue;
+      eligible.push(index);
+    }
+    const siteCandidates = new Map<string, number>();
+    for (const index of eligible) {
+      const candidate = this.candidates[index]!;
+      if (candidate.confirmationSite === undefined) continue;
+      const key = siteKey(candidate.logicalRoot, candidate.confirmationSite);
+      siteCandidates.set(key, (siteCandidates.get(key) ?? 0) + 1);
+    }
+    const siteObservations = new Map<string, number>();
+    for (const finding of observations) {
+      if (finding.logicalRoot === undefined || finding.site === undefined) continue;
+      const key = siteKey(finding.logicalRoot, finding.site);
+      if (ownedSites.has(key)) siteObservations.set(key, (siteObservations.get(key) ?? 0) + 1);
+    }
+    const fixed = new Map<number, ReviewRestorationMismatch["reason"]>();
+    const remainingCandidates = new Map<string, number>();
+    for (const index of eligible) {
+      const candidate = this.candidates[index]!;
+      const key =
+        candidate.confirmationSite === undefined
+          ? undefined
+          : siteKey(candidate.logicalRoot, candidate.confirmationSite);
+      const count = key === undefined ? 0 : (siteObservations.get(key) ?? 0);
+      if (count > 0) fixed.set(index, count === 1 && siteCandidates.get(key!) === 1 ? "axes" : "ambiguous");
+      else remainingCandidates.set(candidate.logicalRoot, (remainingCandidates.get(candidate.logicalRoot) ?? 0) + 1);
+    }
+    const mismatches: ReviewRestorationMismatch[] = [];
+    for (const { key, index } of requested) {
       if (blockedKeys.has(key)) {
         mismatches.push({ candidate: key, reason: "blocked" });
         continue;
       }
-      const candidate = this.candidates[candidateIndex]!;
-      const match = matches[candidateIndex]!;
-      if (match.kind === "conflicted") {
-        if (match.reason !== "multiKey") {
-          mismatches.push({ candidate: key, reason: "ambiguous" });
-          continue;
-        }
-        let keyMatches = 0;
-        for (const finding of observations) if (intersected(candidate.keys, finding.keys)) keyMatches += 1;
-        if (keyMatches > 1) {
-          mismatches.push({ candidate: key, reason: "ambiguous" });
-          continue;
-        }
+      const candidate = this.candidates[index]!;
+      const match = matches[index]!;
+      if (match.kind === "conflicted" && match.reason !== "multiKey") {
+        mismatches.push({ candidate: key, reason: "ambiguous" });
+        continue;
       }
       if (match.kind === "retained") {
         const finding = findings[match.findingIndex]!;
@@ -1630,17 +1652,22 @@ export class ReviewAdjudicationLedger {
         mismatches.push({ candidate: key, reason: "disposition" });
         continue;
       }
-      const related = findings.filter(
-        (finding, findingIndex) =>
-          !retained.has(findingIndex) &&
+      const reason = fixed.get(index);
+      if (reason !== undefined) {
+        mismatches.push({ candidate: key, reason });
+        continue;
+      }
+      const related = observations.filter(
+        (finding) =>
           finding.logicalRoot !== undefined &&
-          finding.logicalRoot === candidate.logicalRoot,
+          finding.logicalRoot === candidate.logicalRoot &&
+          (finding.site === undefined || !ownedSites.has(siteKey(candidate.logicalRoot, finding.site))),
       );
       if (related.length === 0) {
         mismatches.push({ candidate: key, reason: "unmatched" });
         continue;
       }
-      if (related.length > 1 || (remainingCandidatesByLogicalRoot.get(candidate.logicalRoot) ?? 0) > 1) {
+      if (related.length > 1 || (remainingCandidates.get(candidate.logicalRoot) ?? 0) > 1) {
         mismatches.push({ candidate: key, reason: "ambiguous" });
         continue;
       }

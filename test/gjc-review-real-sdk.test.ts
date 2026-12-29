@@ -3913,12 +3913,13 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
-// Two or three confirmed candidates with the same claim and axis at separate
-// sites. The coordinator confirms all before restoring the frozen result.
+// Two or three same-claim candidates with the same axis at separate sites.
+// The coordinator confirms all except `refuted` before restoring the frozen result.
 function runMismatchOwnershipRestoration(
   repair: string,
   fixtureFiles: NonNullable<RunOptions["fixtureFiles"]> = MOVED_SITE_TRANSFER_FIXTURE,
   thirdCandidate?: Finding,
+  refuted: readonly string[] = [],
 ) {
   const first = movedSiteNewCandidate();
   const second = movedSiteLibFinding("A6");
@@ -3945,6 +3946,7 @@ function runMismatchOwnershipRestoration(
       if (axis !== "A6") return yieldingCritic(axis, toolResults, call, user);
       if (user?.includes("countercheck A6:")) {
         const candidate = /countercheck (A6:[1-9][0-9]*)/.exec(user)![1]!;
+        const outcome = refuted.includes(candidate) ? "refuted" : "confirmed";
         return toolResults.length === 0
           ? submit({
               findings: [],
@@ -3952,9 +3954,12 @@ function runMismatchOwnershipRestoration(
               limitations: [],
               countercheck: {
                 candidate,
-                outcome: "confirmed",
+                outcome,
                 evidence: "Inspected the admitted change and cited line.",
-                residualImpact: "The confirmed defect remains reachable.",
+                residualImpact:
+                  outcome === "confirmed"
+                    ? "The confirmed defect remains reachable."
+                    : "The reported defect could not be established at the cited site.",
               },
             })
           : submitted;
@@ -3983,6 +3988,30 @@ test.concurrent(
     const messages = steeringSent(result);
     expectSecondSteeringRestorationMismatch(messages, "A6:2=unmatched");
     expect(messages[1]).not.toMatch(/A6:1=(?:site|axes|disposition|blocked|ambiguous|unmatched)\b/);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 mismatch ownership: exact-site axes overmerge for the confirmed candidate reports only A6:1=axes after A6:2 is refuted",
+  async () => {
+    const overmerged: Finding = { ...movedSiteNewCandidate(), axes: ["A2", "A6"] };
+    const result = await runMismatchOwnershipRestoration(
+      analysis([overmerged]),
+      MOVED_SITE_TRANSFER_FIXTURE,
+      undefined,
+      ["A6:2"],
+    );
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "unapplied");
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(8);
+    const messages = steeringSent(result);
+    expectSecondSteeringRestorationMismatch(messages, "A6:1=axes");
+    expect(messages[1]).not.toMatch(/A6:2=(?:site|axes|disposition|blocked|ambiguous|unmatched)\b/);
   },
   RUN_TIMEOUT,
 );
