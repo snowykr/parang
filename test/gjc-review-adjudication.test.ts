@@ -1010,6 +1010,57 @@ test("#442-adjudication: ambiguous candidate keys are never steered", () => {
   expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
 });
 
+test("#442 collision ordering", () => {
+  const candidateA = finding({
+    title: "shared colliding wording",
+    explanation: "The shared wording reports the same subtraction.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/candidate-a.ts", quote: "  return a - b;" },
+  });
+  const candidateB = finding({
+    title: "shared colliding wording",
+    explanation: "The shared wording reports the same subtraction.",
+    action: "Return the sum.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/candidate-b.ts", quote: "  return a - b;" },
+  });
+  const citationOnlyCollision = finding({
+    title: "unrelated citation collision",
+    explanation: "Unrelated citation collision at the shared site.",
+    action: "Fix the unrelated citation collision.",
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, path: "src/candidate-a.ts", quote: "  return a - b;" },
+  });
+  const f = fixture({ A2: [candidateA, candidateB] });
+  f.complete();
+  const final = analysis([candidateB, citationOnlyCollision]);
+  const receipts: unknown[] = [];
+  expect(f.gate.adjudicationStatus(final, (receipt: unknown) => receipts.push(receipt))).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(receipts).toEqual([adjudicationReceipt({ multiKey: true, sameTitle: true })]);
+
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:1", "refuted"),
+  });
+  receipts.length = 0;
+  const remaining = f.gate.adjudicationStatus(final, (receipt: unknown) => receipts.push(receipt));
+  expect(remaining).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(receipts).toEqual([adjudicationReceipt({ multiKey: true, sameTitle: true })]);
+  expect(steerableCounterchecks(remaining)).toEqual([]);
+});
+
 test("#442-adjudication: a countercheck repair keeps candidate identity and disposition meaning", () => {
   const candidate = finding({
     title: "stable candidate",

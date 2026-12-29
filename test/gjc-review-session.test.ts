@@ -848,6 +848,9 @@ test("requires complete critic analysis and structured final JSON without extern
   expect(prompt).toContain(
     "For an unmatched candidate, two or more distinct findings sharing its normalized title or its normalized path and exact quote block submission, even after refutation.",
   );
+  expect(prompt).toContain(
+    "Only candidates and findings without an exact match are eligible for one-to-one logical matching.",
+  );
 });
 
 // Prompt contracts below verify instructions, not empirical review quality or model behavior.
