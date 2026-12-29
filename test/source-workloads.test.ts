@@ -807,23 +807,40 @@ describe("benchmark scratch root", () => {
   test("concurrent runs under one parent get distinct children and never remove each other's or the caller's files", () =>
     withFixture(async (fixture) => {
       const parent = await callerDirectory(fixture);
-      const roots: string[] = [];
-      let release!: () => void;
-      const bothStarted = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const run = (fail: boolean) =>
-        withScratchRoot(parent, false, async (root) => {
-          roots.push(root);
+      const failure = new Error("one run failed");
+      const ready = [Promise.withResolvers<string>(), Promise.withResolvers<string>()] as const;
+      const bothReady = Promise.all([ready[0].promise, ready[1].promise]);
+      const inspected = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
+      const bothInspected = Promise.all([inspected[0].promise, inspected[1].promise]);
+      const run = (index: 0 | 1) => {
+        const done = withScratchRoot(parent, false, async (root) => {
           await writeFile(join(root, "own"), root);
-          if (roots.length === 2) release();
-          await bothStarted;
-          // Both children exist at once; each still holds only its own file.
-          for (const other of roots) expect(await readFile(join(other, "own"), "utf8")).toBe(other);
-          if (fail) throw new Error("one run failed");
+          ready[index].resolve(root);
+          const paths = await bothReady;
+          try {
+            for (const path of paths) expect(await readFile(join(path, "own"), "utf8")).toBe(path);
+          } finally {
+            // Neither child can be removed while the other callback is still reading.
+            inspected[index].resolve();
+            await bothInspected;
+          }
+          if (index === 0) throw failure;
         });
-      const outcomes = await Promise.allSettled([run(true), run(false)]);
+        // Setup or writing can fail before the callback publishes its root.
+        void done.catch(ready[index].reject);
+        return done;
+      };
+      const first = run(0);
+      const second = run(1);
+      let roots: [string, string];
+      let outcomes: [PromiseSettledResult<void>, PromiseSettledResult<void>];
+      try {
+        roots = await bothReady;
+      } finally {
+        outcomes = await Promise.allSettled([first, second]);
+      }
       expect(outcomes.map((outcome) => outcome.status)).toEqual(["rejected", "fulfilled"]);
+      if (outcomes[0].status === "rejected") expect(outcomes[0].reason).toBe(failure);
       expect(new Set(roots).size).toBe(2);
       for (const root of roots) {
         expect(dirname(root)).toBe(parent);
