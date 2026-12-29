@@ -2162,6 +2162,80 @@ test("#461 critic rejection: projects only validated checkpoint reasons through 
   }
 });
 
+const detailMultiReceipt = {
+  overflow: false,
+  exact: false,
+  logical: false,
+  multiKey: true,
+  sameTitle: false,
+  missing: 0,
+  restoration: null,
+};
+const detailUnappliedReceipt = { ...detailMultiReceipt, multiKey: false, restoration: "unapplied" };
+const detailCases = [
+  { receipt: detailMultiReceipt, detail: { titleOnly: true, citationOnly: false, mixed: true } },
+  {
+    receipt: detailUnappliedReceipt,
+    detail: { site: true, axes: false, disposition: true, blocked: false, ambiguous: true, unmatched: false },
+  },
+];
+
+test("#461 detail: evaluation copies compound flags and preserves receipt-only artifacts", () => {
+  const legacy = projectionRecord(diagnosticFailureSnapshot());
+  for (const { receipt, detail } of detailCases) {
+    const base = { ...legacy, adjudication: receipt };
+    const receiptOnly = projectReviewExecutionDiagnostics(base);
+    for (const value of [receiptOnly, parseEvaluationDiagnostics(receiptOnly)]) {
+      expect(projectionRecord(value).adjudication).toEqual(receipt);
+      expect(Object.hasOwn(projectionRecord(value), "adjudicationDetail")).toBe(false);
+    }
+    const input = { ...detail };
+    const projected = projectReviewExecutionDiagnostics({ ...base, adjudicationDetail: input });
+    const parsed = parseEvaluationDiagnostics(projected);
+    expect(projectionRecord(projected).adjudicationDetail).not.toBe(input);
+    expect(projectionRecord(parsed).adjudicationDetail).not.toBe(projectionRecord(projected).adjudicationDetail);
+    for (const value of [projected, parsed]) {
+      expect(projectionRecord(value).adjudication).toEqual(receipt);
+      expect(projectionRecord(value).adjudicationDetail).toEqual(detail);
+      expect(Buffer.byteLength(JSON.stringify(value), "utf8")).toBeLessThanOrEqual(
+        REVIEW_EVALUATION_DIAGNOSTIC_MAX_BYTES,
+      );
+    }
+  }
+});
+
+test("#461 detail: evaluation rejects malformed or mismatched detail without exposing raw fields", () => {
+  const legacy = projectionRecord(diagnosticFailureSnapshot());
+  const projected = projectionRecord(projectReviewExecutionDiagnostics(legacy));
+  const canary = "raw-detail-secret-461";
+  const reject = (fields: Record<string, unknown>) => {
+    const rejected = projectReviewExecutionDiagnostics({ ...legacy, ...fields });
+    expect(rejected).toEqual(unknownEvaluationDiagnostics());
+    expect(JSON.stringify(rejected)).not.toContain(canary);
+    expect(() => parseEvaluationDiagnostics({ ...projected, ...fields })).toThrow();
+  };
+  for (const { receipt, detail } of detailCases) {
+    reject({ adjudicationDetail: detail });
+    for (const adjudication of [
+      receipt === detailMultiReceipt ? detailUnappliedReceipt : detailMultiReceipt,
+      { ...detailMultiReceipt, multiKey: false, logical: true },
+      ...["blocked", "baseline", "check"].map((restoration) => ({ ...detailUnappliedReceipt, restoration })),
+    ])
+      reject({ adjudication, adjudicationDetail: detail });
+    const invalid = (adjudicationDetail: unknown) => reject({ adjudication: receipt, adjudicationDetail });
+    for (const value of [undefined, null, [], {}, canary, 1, false]) invalid(value);
+    for (const key of ["title", "citation", "key", "hash", canary]) invalid({ ...detail, [key]: true });
+    invalid({ ...detail, title: canary, key: canary, hash: "a".repeat(64) });
+    invalid(Object.fromEntries(Object.keys(detail).map((field) => [field, false])));
+    for (const field of Object.keys(detail)) {
+      const incomplete: Record<string, unknown> = { ...detail };
+      delete incomplete[field];
+      invalid(incomplete);
+      for (const value of [1, "true", canary, null, undefined]) invalid({ ...detail, [field]: value });
+    }
+  }
+});
+
 test("#461 receipt: preserves optional adjudication receipts across projection, parsing and failure outputs", async () => {
   expect(REVIEW_EVALUATION_DIAGNOSTIC_MAX_BYTES).toBe(32_768);
   const legacy = projectionRecord(diagnosticFailureSnapshot());

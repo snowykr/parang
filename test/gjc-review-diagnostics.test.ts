@@ -1687,6 +1687,73 @@ function adjudicationDiagnostic(overrides: Record<string, unknown> = {}) {
   };
 }
 
+const detailMultiReceipt = { ...adjudicationDiagnostic(), exact: false, multiKey: true };
+const detailUnappliedReceipt = {
+  ...adjudicationDiagnostic(),
+  exact: false,
+  restoration: "unapplied" as const,
+};
+const detailCases = [
+  { receipt: detailMultiReceipt, detail: { titleOnly: true, citationOnly: true, mixed: true } },
+  {
+    receipt: detailUnappliedReceipt,
+    detail: { site: true, axes: true, disposition: true, blocked: true, ambiguous: true, unmatched: true },
+  },
+] as const;
+
+test("#461 detail: observer detaches, updates and clears detail independently of the receipt", () => {
+  const { observer } = fixture();
+  for (const { receipt, detail } of detailCases) {
+    const input = { ...detail };
+    observer.setAdjudication(receipt, input);
+    Object.assign(input, Object.fromEntries(Object.keys(input).map((key) => [key, false])));
+    const snapshot = observer.snapshot();
+    expect(snapshot.adjudication).toEqual(receipt);
+    expect(snapshot.adjudicationDetail).toEqual(detail);
+    const parsed = parseReviewExecutionDiagnostics(snapshot);
+    expect(parsed.adjudicationDetail).toEqual(detail);
+    expect(parsed.adjudicationDetail).not.toBe(snapshot.adjudicationDetail);
+    expect(observer.snapshot().adjudicationDetail).not.toBe(snapshot.adjudicationDetail);
+    for (const field of Object.keys(detail)) {
+      const single = Object.assign({ ...input }, { [field]: true });
+      observer.setAdjudication(receipt, single);
+      expect(observer.snapshot().adjudicationDetail).toEqual(single);
+      expect(parseReviewExecutionDiagnostics(observer.snapshot()).adjudicationDetail).toEqual(single);
+    }
+    observer.setAdjudication(receipt);
+    const legacy = observer.snapshot();
+    expect(Object.hasOwn(legacy, "adjudicationDetail")).toBe(false);
+    expect(parseReviewExecutionDiagnostics(legacy).adjudication).toEqual(receipt);
+    expect(snapshot.adjudicationDetail).toEqual(detail);
+  }
+});
+
+test("#461 detail: strict diagnostics reject unpaired, mismatched, empty and non-boolean detail", () => {
+  const base = fixture().observer.snapshot();
+  const reject = (value: unknown) =>
+    expect(() => parseReviewExecutionDiagnostics(value)).toThrow("Invalid review execution diagnostics");
+  for (const { receipt, detail } of detailCases) {
+    reject({ ...base, adjudicationDetail: detail });
+    for (const adjudication of [
+      adjudicationDiagnostic(),
+      receipt === detailMultiReceipt ? detailUnappliedReceipt : detailMultiReceipt,
+      ...["blocked", "check", "baseline"].map((restoration) => ({ ...detailUnappliedReceipt, restoration })),
+    ])
+      reject({ ...base, adjudication, adjudicationDetail: detail });
+    const invalid = (adjudicationDetail: unknown) => reject({ ...base, adjudication: receipt, adjudicationDetail });
+    for (const value of [undefined, null, [], {}, secret, 1, false]) invalid(value);
+    for (const key of ["title", "citation", "key", "hash", secret]) invalid({ ...detail, [key]: true });
+    invalid({ ...detail, title: secret, key: secret, hash: "a".repeat(64) });
+    invalid(Object.fromEntries(Object.keys(detail).map((field) => [field, false])));
+    for (const field of Object.keys(detail)) {
+      const incomplete: Record<string, unknown> = { ...detail };
+      delete incomplete[field];
+      invalid(incomplete);
+      for (const value of [1, "true", secret, null, undefined]) invalid({ ...detail, [field]: value });
+    }
+  }
+});
+
 test("#461 receipt: snapshot records the adjudication receipt and parses older artifacts without it", () => {
   const { observer } = fixture();
   expect(observer.snapshot().adjudication).toBeUndefined();

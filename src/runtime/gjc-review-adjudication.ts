@@ -38,6 +38,7 @@ interface AdjudicationEvaluation extends ReviewAdjudicationJudgment {
   readonly exact: boolean;
   readonly logical: boolean;
   readonly multiKey: boolean;
+  readonly detail: MultiKeyDetail | undefined;
   readonly sameTitle: boolean;
   readonly overflow: boolean;
 }
@@ -60,6 +61,23 @@ export interface ReviewAdjudicationReceipt {
   readonly missing: number;
   readonly restoration: "blocked" | "unapplied" | "check" | "baseline" | null;
 }
+
+interface MultiKeyDetail {
+  readonly titleOnly: boolean;
+  readonly citationOnly: boolean;
+  readonly mixed: boolean;
+}
+
+export type ReviewAdjudicationDetail =
+  | MultiKeyDetail
+  | {
+      readonly site: boolean;
+      readonly axes: boolean;
+      readonly disposition: boolean;
+      readonly blocked: boolean;
+      readonly ambiguous: boolean;
+      readonly unmatched: boolean;
+    };
 
 export interface ReviewCandidateFindingMatch {
   readonly candidate: string;
@@ -501,15 +519,11 @@ function attributionCheckRequestDigest(assignment: string): string | null {
   return normalizeWitnessDigest(ATTRIBUTION_CHECK_REQUEST.exec(firstLine)?.[1]) ?? null;
 }
 
-function intersected(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
-  for (const key of left) if (right.has(key)) return true;
-  return false;
-}
-
 type CandidateMatch =
   | { readonly kind: "retained"; readonly findingIndex: number }
   | { readonly kind: "dismissed" }
-  | { readonly kind: "conflicted"; readonly reason: "exact" | "logical" | "multiKey" };
+  | { readonly kind: "conflicted"; readonly reason: "exact" | "logical" }
+  | { readonly kind: "conflicted"; readonly reason: "multiKey"; readonly collision: keyof MultiKeyDetail };
 
 function matchCandidates(
   candidates: readonly MutableCandidate[],
@@ -583,10 +597,24 @@ function matchCandidates(
   for (const [candidateIndex, candidate] of candidates.entries()) {
     if (resolved[candidateIndex] !== null) continue;
     let keyMatches = 0;
-    for (const finding of findings) if (intersected(candidate.keys, finding.keys)) keyMatches += 1;
+    let title = false;
+    let citation = false;
+    for (const finding of findings) {
+      // Count each finding once, but observe both keys even on the same finding.
+      let overlaps = false;
+      for (const key of finding.keys) {
+        if (!candidate.keys.has(key)) continue;
+        overlaps = true;
+        if (key.startsWith("title:")) title = true;
+        else if (key.startsWith("citation:")) citation = true;
+      }
+      if (overlaps) keyMatches += 1;
+    }
     // Sharing only a title or citation does not retain a candidate; multiple
     // collisions stay ambiguous and fail closed.
-    resolved[candidateIndex] = keyMatches > 1 ? { kind: "conflicted", reason: "multiKey" } : { kind: "dismissed" };
+    const collision = title && citation ? "mixed" : title ? "titleOnly" : "citationOnly";
+    resolved[candidateIndex] =
+      keyMatches > 1 ? { kind: "conflicted", reason: "multiKey", collision } : { kind: "dismissed" };
   }
   return resolved.map((match) => match!);
 }
@@ -1393,6 +1421,7 @@ export class ReviewAdjudicationLedger {
     let exact = false;
     let logical = false;
     let multiKey = false;
+    const collisions = { titleOnly: false, citationOnly: false, mixed: false };
     let sameTitle = false;
     const required = new Set<string>();
     const { findings, matches } = this.resolveMatches(analysis);
@@ -1427,7 +1456,10 @@ export class ReviewAdjudicationLedger {
       if (match.kind === "conflicted") {
         if (match.reason === "exact") exact = true;
         else if (match.reason === "logical") logical = true;
-        else multiKey = true;
+        else if (match.reason === "multiKey") {
+          multiKey = true;
+          collisions[match.collision] = true;
+        }
         continue;
       }
       if (match.kind === "dismissed") {
@@ -1459,6 +1491,7 @@ export class ReviewAdjudicationLedger {
       exact,
       logical,
       multiKey,
+      detail: multiKey ? collisions : undefined,
       sameTitle,
       overflow: this.overflow,
       satisfied: !this.overflow && !conflicted && missingCounterchecks.length === 0,
@@ -1765,19 +1798,22 @@ export class ReviewAdjudicationLedger {
 
   status(
     analysis: NativeReviewAnalysis,
-    onFailure?: (receipt: ReviewAdjudicationReceipt) => void,
+    onFailure?: (receipt: ReviewAdjudicationReceipt, detail?: ReviewAdjudicationDetail) => void,
   ): ReviewAdjudicationStatus {
     const judgment = this.evaluate(analysis);
     if (!judgment.satisfied && onFailure !== undefined)
-      onFailure({
-        overflow: judgment.overflow,
-        exact: judgment.exact,
-        logical: judgment.logical,
-        multiKey: judgment.multiKey,
-        sameTitle: judgment.sameTitle,
-        missing: Math.min(judgment.missingCounterchecks.length, REVIEW_ADJUDICATION_RECEIPT_LIMIT),
-        restoration: null,
-      });
+      onFailure(
+        {
+          overflow: judgment.overflow,
+          exact: judgment.exact,
+          logical: judgment.logical,
+          multiKey: judgment.multiKey,
+          sameTitle: judgment.sameTitle,
+          missing: Math.min(judgment.missingCounterchecks.length, REVIEW_ADJUDICATION_RECEIPT_LIMIT),
+          restoration: null,
+        },
+        judgment.detail,
+      );
     return {
       satisfied: judgment.satisfied,
       reason: judgment.satisfied ? null : judgment.overflow ? "ledger_overflow" : "countercheck_incomplete",

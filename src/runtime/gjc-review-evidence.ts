@@ -8,6 +8,7 @@ import type { AttributionIndependentEvidence } from "../review/attribution.js";
 import { parseCriticAxis, REVIEW_AXES, type ReviewAxis } from "../review/axes.js";
 import {
   placeholderYield,
+  type ReviewAdjudicationDetail,
   ReviewAdjudicationLedger,
   type ReviewAdjudicationReceipt,
   type ReviewAdjudicationStatus,
@@ -800,7 +801,7 @@ export class ReviewCriticEvidence {
   /** What independent counterchecks the final analysis still requires, without rejecting. */
   adjudicationStatus(
     analysis: NativeReviewAnalysis,
-    onFailure?: (receipt: ReviewAdjudicationReceipt) => void,
+    onFailure?: (receipt: ReviewAdjudicationReceipt, detail?: ReviewAdjudicationDetail) => void,
   ): ReviewAdjudicationStatus {
     return this.adjudication.status(analysis, onFailure);
   }

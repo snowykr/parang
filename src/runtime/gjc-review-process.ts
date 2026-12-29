@@ -32,8 +32,10 @@ import {
 import { REVIEW_ATTRIBUTION_BUDGET } from "../review/change-inventory.js";
 import {
   REVIEW_ADJUDICATION_ERROR,
+  type ReviewAdjudicationDetail,
   ReviewAdjudicationError,
   type ReviewAdjudicationReceipt,
+  type ReviewRestorationMismatch,
   type ReviewRestorationPlan,
   steerableCounterchecks,
   stripTaskDuplicatePolicy,
@@ -187,6 +189,19 @@ export interface ReviewProcessOptions {
 
 function consequentialFinding(finding: NativeReviewAnalysis["findings"][number]): boolean {
   return finding.blocking || finding.severity === "P0" || finding.severity === "P1";
+}
+
+function unappliedDetail(mismatches: readonly ReviewRestorationMismatch[]): ReviewAdjudicationDetail | undefined {
+  if (!mismatches.length) return undefined;
+  const reasons = new Set(mismatches.map(({ reason }) => reason));
+  return {
+    site: reasons.has("site"),
+    axes: reasons.has("axes"),
+    disposition: reasons.has("disposition"),
+    blocked: reasons.has("blocked"),
+    ambiguous: reasons.has("ambiguous"),
+    unmatched: reasons.has("unmatched"),
+  };
 }
 
 function restorationFailureReceipt(
@@ -715,12 +730,15 @@ export async function runReviewProcess(
       let invalidRestoration: ReviewSubstance | undefined;
       let failedRestoration: Exclude<ReviewAdjudicationReceipt["restoration"], null> | undefined;
       const pendingRestoration = pendingAdjudicationRestoration;
+      let confirmedKeys: readonly string[] | undefined;
       if (pendingRestoration !== undefined) {
         const { matches, blocked } = pendingRestoration.restoration;
         const confirmed = criticEvidence.confirmedRestorations(checked.analysis);
-        const unappliedRestoration = criticEvidence
-          .confirmedCounterchecks(pendingRestoration.requested)
-          .some((candidate) => !confirmed.some((match) => match.candidate === candidate));
+        // Read outcomes against the frozen original request even when the attempted repair moved the site.
+        confirmedKeys = criticEvidence.confirmedCounterchecks(pendingRestoration.requested);
+        const unappliedRestoration = confirmedKeys.some(
+          (candidate) => !confirmed.some((match) => match.candidate === candidate),
+        );
         const blockedRestoration = confirmed.some(
           ({ candidate }) => pendingRestoration.requested.includes(candidate) && blocked.includes(candidate),
         );
@@ -765,9 +783,23 @@ export async function runReviewProcess(
         baseline !== undefined && !sameSubstance(baseline, substance) ? baseline : invalidRestoration;
       if (changedBaseline !== undefined) {
         const fail = failWith("Review analysis repair changed its findings or verdict");
+        let mismatches: readonly ReviewRestorationMismatch[] | undefined;
+        const restorationMismatches = () => {
+          if (!pendingRestoration || !confirmedKeys?.length) return [];
+          mismatches ??= criticEvidence.restorationMismatches(
+            checked.analysis,
+            confirmedKeys,
+            pendingRestoration.previous,
+            pendingRestoration.restoration,
+          );
+          return mismatches;
+        };
         // Preserve the fixed receipt only when this substance step actually fails.
         const failSubstance = (): never => {
-          diagnostics?.setAdjudication(restorationFailureReceipt(failedRestoration ?? "baseline"));
+          diagnostics?.setAdjudication(
+            restorationFailureReceipt(failedRestoration ?? "baseline"),
+            failedRestoration === "unapplied" ? unappliedDetail(restorationMismatches()) : undefined,
+          );
           return fail();
         };
         // One request to restore; a second change fails.
@@ -775,20 +807,13 @@ export async function runReviewProcess(
           steering.unresolved = "substance";
           failSubstance();
         }
-        // Read outcomes against the frozen original request even when the attempted repair moved the site.
-        const confirmed = pendingRestoration ? criticEvidence.confirmedCounterchecks(pendingRestoration.requested) : [];
         const message =
-          pendingRestoration && confirmed.length
+          pendingRestoration && confirmedKeys?.length
             ? steeringMessages.restoration(
-                criticEvidence.candidateDispositions(confirmed),
+                criticEvidence.candidateDispositions(confirmedKeys),
                 pendingRestoration.restoration.matches,
                 pendingRestoration.restoration.blocked,
-                criticEvidence.restorationMismatches(
-                  checked.analysis,
-                  confirmed,
-                  pendingRestoration.previous,
-                  pendingRestoration.restoration,
-                ),
+                restorationMismatches(),
               )
             : steeringMessages.substance(changedBaseline);
         return { reason: "substance", message, fail: failSubstance };
@@ -808,10 +833,22 @@ export async function runReviewProcess(
         };
       }
       let adjudicationFailure: ReviewAdjudicationReceipt | undefined;
-      const adjudication = criticEvidence.adjudicationStatus(checked.analysis, (receipt) => {
-        adjudicationFailure = receipt;
-      });
+      let adjudicationDetail: ReviewAdjudicationDetail | undefined;
+      const adjudication = criticEvidence.adjudicationStatus(
+        checked.analysis,
+        diagnostics
+          ? (receipt, detail) => {
+              adjudicationFailure = receipt;
+              adjudicationDetail = detail;
+            }
+          : undefined,
+      );
       const requireCounterchecks = (missing: readonly string[]): Step => {
+        const recordFailure = () =>
+          diagnostics?.setAdjudication(
+            adjudicationFailure ?? restorationFailureReceipt(null, missing.length),
+            adjudicationDetail,
+          );
         if (missing.length > 0 && steering.byReason.adjudication === 0) {
           const restoration = criticEvidence.restorationMatches(checked.analysis);
           pendingAdjudicationRestoration = {
@@ -829,13 +866,13 @@ export async function runReviewProcess(
             ),
             fail: () => {
               steering.unresolved = "adjudication";
-              diagnostics?.setAdjudication(adjudicationFailure ?? restorationFailureReceipt(null, missing.length));
+              recordFailure();
               throw new ReviewAdjudicationError("countercheck_incomplete");
             },
           };
         }
         if (steering.byReason.adjudication > 0) steering.unresolved = "adjudication";
-        diagnostics?.setAdjudication(adjudicationFailure ?? restorationFailureReceipt(null, missing.length));
+        recordFailure();
         throw new ReviewAdjudicationError(adjudication.reason ?? "countercheck_incomplete");
       };
       if (!adjudication.satisfied) return requireCounterchecks(steerableCounterchecks(adjudication));
