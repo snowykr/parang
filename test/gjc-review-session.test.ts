@@ -844,6 +844,12 @@ test("requires complete critic analysis and structured final JSON without extern
   expect(prompt).toContain("Do not give publication instructions to subagents");
   expect(prompt).toContain("SDK enforces the tool allowlist and shell prefixes");
   expect(prompt).toContain("not an OS sandbox or protection against compromised same-user binaries");
+  expect(prompt).toContain(
+    "Before the first submission, reconcile every ledger candidate against the entire draft.",
+  );
+  expect(prompt).toContain(
+    "For an unmatched candidate, two or more distinct findings sharing its normalized title or its normalized path and exact quote block submission, even after refutation.",
+  );
 });
 
 // Prompt contracts below verify instructions, not empirical review quality or model behavior.
