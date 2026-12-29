@@ -2802,6 +2802,45 @@ test("#461 receipt: multi-key conflicts report only the multiKey flag on failure
   expect(receipts).toEqual([adjudicationReceipt({ multiKey: true })]);
 });
 
+test("#461 detail: distinguish title, citation and mixed collisions per candidate before combining flags", () => {
+  const candidate = finding({ title: secret });
+  const otherSite = { ...baseFinding.evidence, path: "src/other.ts", quote: "return a + b;" };
+  const other = finding({ title: "Another candidate", evidence: otherSite, explanation: "A separate defect." });
+  const byTitle = finding({
+    title: candidate.title,
+    evidence: { ...otherSite, path: "src/title.ts" },
+    explanation: "Different claim sharing a title.",
+    axes: ["A3"],
+  });
+  const byCitation = finding({ title: "Different claim", explanation: "Shared citation only.", axes: ["A5"] });
+  const both = finding({ ...byCitation, title: candidate.title });
+  const otherCitation = finding({ ...byCitation, evidence: otherSite });
+  function check(candidates: Finding[], findings: Finding[], expected: Record<string, boolean>) {
+    const f = fixture({ A2: candidates });
+    f.complete();
+    const failures: unknown[] = [];
+    const status = f.gate.adjudicationStatus(analysis(findings), (receipt, detail) =>
+      failures.push({ receipt, detail }),
+    );
+    expect(status).toEqual({
+      satisfied: false,
+      reason: "countercheck_incomplete",
+      conflicted: true,
+      missingCounterchecks: [],
+    });
+    expect(failures).toStrictEqual([{ receipt: adjudicationReceipt({ multiKey: true }), detail: expected }]);
+  }
+  check([candidate], [byTitle, byTitle], { titleOnly: true, citationOnly: false, mixed: false });
+  check([candidate], [byCitation, byCitation], { titleOnly: false, citationOnly: true, mixed: false });
+  check([candidate], [byTitle, byCitation], { titleOnly: false, citationOnly: false, mixed: true });
+  check([candidate], [both, byTitle], { titleOnly: false, citationOnly: false, mixed: true });
+  check([candidate, other], [byTitle, byTitle, otherCitation, otherCitation], {
+    titleOnly: true,
+    citationOnly: true,
+    mixed: false,
+  });
+});
+
 test("#461 receipt: same-title conflicts emit one receipt until an independent refutation resolves them", () => {
   const first = finding({
     title: "shared title",

@@ -2,7 +2,11 @@ import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-s
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import { sha256Hex } from "../contracts/canonical.js";
 import { REVIEW_AXES, type ReviewAxis } from "../review/axes.js";
-import { REVIEW_ADJUDICATION_RECEIPT_LIMIT, type ReviewAdjudicationReceipt } from "./gjc-review-adjudication.js";
+import {
+  REVIEW_ADJUDICATION_RECEIPT_LIMIT,
+  type ReviewAdjudicationDetail,
+  type ReviewAdjudicationReceipt,
+} from "./gjc-review-adjudication.js";
 import {
   emptyReviewControlRecovery,
   REVIEW_CONTROL_ACTIONS,
@@ -159,6 +163,7 @@ export interface ReviewExecutionDiagnostics {
    * Absent in files written before the field existed.
    */
   adjudication?: ReviewAdjudicationReceipt;
+  adjudicationDetail?: ReviewAdjudicationDetail;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -241,6 +246,37 @@ export function parseReviewAdjudicationReceipt(value: unknown): ReviewAdjudicati
     restoration: restoration as ReviewAdjudicationReceipt["restoration"],
   };
 }
+
+function adjudicationDetailKeys(receipt: ReviewAdjudicationReceipt | undefined) {
+  if (receipt?.multiKey) return ["titleOnly", "citationOnly", "mixed"] as const;
+  if (receipt?.restoration === "unapplied")
+    return ["site", "axes", "disposition", "blocked", "ambiguous", "unmatched"] as const;
+  return [] as const;
+}
+
+function copyAdjudicationDetail(value: unknown, receipt: ReviewAdjudicationReceipt | undefined) {
+  const raw = record(value);
+  if (!raw) return undefined;
+  const detail: Record<string, boolean> = {};
+  for (const key of adjudicationDetailKeys(receipt)) {
+    const flag = raw[key];
+    if (!Object.hasOwn(raw, key) || typeof flag !== "boolean") return undefined;
+    detail[key] = flag;
+  }
+  return Object.values(detail).includes(true) ? (detail as ReviewAdjudicationDetail) : undefined;
+}
+
+export function parseReviewAdjudicationDetail(
+  value: unknown,
+  receipt: ReviewAdjudicationReceipt | undefined,
+): ReviewAdjudicationDetail {
+  const raw = record(value);
+  const detail = copyAdjudicationDetail(raw, receipt);
+  if (!raw || !detail || Object.keys(raw).length !== Object.keys(detail).length)
+    throw new TypeError("Invalid review adjudication detail");
+  return detail;
+}
+
 function aggregate(role: Role): ReviewDiagnosticAggregate {
   return {
     role,
@@ -356,8 +392,8 @@ export class ReviewDiagnosticsObserver {
     this.dirty = true;
   }
 
-  /** Copies only the fixed receipt fields, detached from the caller's object. */
-  setAdjudication(receipt: ReviewAdjudicationReceipt): void {
+  /** Copy only fixed receipt and detail fields, detached from the caller's objects. */
+  setAdjudication(receipt: ReviewAdjudicationReceipt, detail?: ReviewAdjudicationDetail): void {
     const next: ReviewAdjudicationReceipt = {
       overflow: receipt.overflow,
       exact: receipt.exact,
@@ -367,8 +403,15 @@ export class ReviewDiagnosticsObserver {
       missing: receipt.missing,
       restoration: receipt.restoration,
     };
-    if (JSON.stringify(this.data.adjudication) === JSON.stringify(next)) return;
+    const nextDetail = copyAdjudicationDetail(detail, next);
+    if (
+      JSON.stringify(this.data.adjudication) === JSON.stringify(next) &&
+      JSON.stringify(this.data.adjudicationDetail) === JSON.stringify(nextDetail)
+    )
+      return;
     this.data.adjudication = next;
+    if (nextDetail) this.data.adjudicationDetail = nextDetail;
+    else delete this.data.adjudicationDetail;
     this.dirty = true;
   }
 
@@ -698,13 +741,13 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "criticWatchdog",
     "progress",
     "adjudication",
+    "adjudicationDetail",
   ]);
-  if (Object.hasOwn(root, "adjudication")) {
-    try {
-      parseReviewAdjudicationReceipt(root.adjudication);
-    } catch {
-      invalid();
-    }
+  try {
+    const receipt = Object.hasOwn(root, "adjudication") ? parseReviewAdjudicationReceipt(root.adjudication) : undefined;
+    if (Object.hasOwn(root, "adjudicationDetail")) parseReviewAdjudicationDetail(root.adjudicationDetail, receipt);
+  } catch {
+    invalid();
   }
   if (Object.hasOwn(root, "criticWatchdog")) counters(root.criticWatchdog, REVIEW_CRITIC_WATCHDOG_REASONS);
   if (Object.hasOwn(root, "steering")) {

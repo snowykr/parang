@@ -807,9 +807,25 @@ function expectRestorationReceipt(
     missing: 0,
     restoration,
   });
+  if (restoration !== "unapplied") expect(Object.hasOwn(result.snapshot, "adjudicationDetail")).toBeFalse();
+}
+
+function expectUnappliedDetail(
+  result: RealReview,
+  reasons: readonly ("site" | "axes" | "disposition" | "ambiguous" | "unmatched")[],
+): void {
+  expect(result.snapshot.adjudicationDetail).toStrictEqual({
+    site: reasons.includes("site"),
+    axes: reasons.includes("axes"),
+    disposition: reasons.includes("disposition"),
+    blocked: false,
+    ambiguous: reasons.includes("ambiguous"),
+    unmatched: reasons.includes("unmatched"),
+  });
 }
 
 function expectNoAdjudicationReceipt(result: RealReview): void {
+  expect(Object.hasOwn(result.snapshot, "adjudicationDetail")).toBeFalse();
   expect(Object.hasOwn(result.snapshot, "adjudication")).toBeFalse();
   expect(result.snapshot.adjudication).toBeUndefined();
 }
@@ -3766,6 +3782,7 @@ test.concurrent(
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
     expectRestorationReceipt(result, "unapplied");
+    expectUnappliedDetail(result, ["site"]);
     expectSecondSteeringRestorationMismatch(steeringSent(result), "A6:1=site");
   },
   RUN_TIMEOUT,
@@ -3780,6 +3797,8 @@ test.concurrent(
       "Review analysis repair changed its findings or verdict",
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
+    expectRestorationReceipt(result, "unapplied");
+    expectUnappliedDetail(result, ["axes"]);
     expectSecondSteeringRestorationMismatch(steeringSent(result), "A2:1=axes");
   },
   RUN_TIMEOUT,
@@ -3805,6 +3824,7 @@ test.concurrent(
     expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
     expect(result.snapshot.criticEvidence?.rejection).toBeNull();
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expectNoAdjudicationReceipt(result);
     expectSecondSteeringRestorationMismatch(steeringSent(result), "A2:1=axes");
   },
   RUN_TIMEOUT,
@@ -3821,6 +3841,7 @@ test.concurrent(
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
     expectRestorationReceipt(result, "unapplied");
+    expectUnappliedDetail(result, ["disposition"]);
     expectSecondSteeringRestorationMismatch(steeringSent(result), "A2:1=disposition");
   },
   RUN_TIMEOUT,
@@ -3859,6 +3880,7 @@ test.concurrent(
     );
     expectRestorationReceipt(result, "unapplied");
     const messages = steeringSent(result);
+    expectUnappliedDetail(result, ["ambiguous"]);
     const feedback = expectSecondSteeringRestorationMismatch(messages, "A2:1=ambiguous");
     expect(feedback).not.toMatch(/\b(?:ADD|REPLACE)\b|findings\[/i);
     expect(messages[1]).not.toMatch(/findings\[[01]\]/);
@@ -3932,6 +3954,7 @@ test.concurrent(
     expectRestorationReceipt(result, "unapplied");
     expect(result.requests.filter((request) => request.critic)).toHaveLength(8);
     const messages = steeringSent(result);
+    expectUnappliedDetail(result, ["unmatched"]);
     expectSecondSteeringRestorationMismatch(messages, "A6:1=unmatched");
     expect(messages[1]).not.toMatch(/A2:1=(?:site|axes|disposition|blocked|ambiguous|unmatched)\b/);
   },
@@ -3998,6 +4021,39 @@ function runMismatchOwnershipRestoration(
     { fixtureFiles },
   );
 }
+
+test.concurrent(
+  "#461 detail: report only the final failed correction, not the first axes mismatch",
+  async () => {
+    const downgraded = analysis([{ ...ledgerCandidate, severity: "P2", blocking: false }]);
+    const result = await runLedgerAxesRestoration([ledgerOvermerged, downgraded]);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectSecondSteeringRestorationMismatch(steeringSent(result), "A2:1=axes");
+    expectRestorationReceipt(result, "unapplied");
+    expectUnappliedDetail(result, ["disposition"]);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#461 detail: combine a downgraded confirmed candidate and a missing one without exposing their keys",
+  async () => {
+    const downgraded = analysis([{ ...movedSiteNewCandidate(), severity: "P2", blocking: false }]);
+    const result = await runMismatchOwnershipRestoration(downgraded);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "unapplied");
+    expectUnappliedDetail(result, ["disposition", "unmatched"]);
+  },
+  RUN_TIMEOUT,
+);
 
 test.concurrent(
   "#442 mismatch ownership: restoring only the first same-claim separate-site candidate reports the omitted key as A6:2=unmatched",
