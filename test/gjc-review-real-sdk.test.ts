@@ -4619,6 +4619,189 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
+// #442 owned collision: A, B and C are distinct consequential claims at one
+// citation. Only A and B are exactly retained, so C needs an independent check.
+function ownedCollisionFinding(title: string, explanation: string, action: string): Finding {
+  return finding("  return a - b;", { title, explanation, action });
+}
+function ownedCollisionCountercheck(outcome: "confirmed" | "refuted"): Turn {
+  return submit({
+    findings: [],
+    coverage: { A2: "Scripted countercheck." },
+    limitations: [],
+    countercheck: {
+      candidate: "A2:3",
+      outcome,
+      evidence: "Inspected the shared citation independently.",
+      residualImpact:
+        outcome === "confirmed"
+          ? "The third distinct defect remains reachable."
+          : "The third distinct defect could not be established at the shared citation.",
+    },
+  });
+}
+async function runOwnedCollisionReview(
+  outcome: "confirmed" | "refuted",
+  tail: (results: { readonly omitted: string; readonly restored: string }) => readonly Turn[],
+) {
+  const candidateA = ownedCollisionFinding(
+    "add returns a difference for candidate A",
+    "Candidate A reports that the function named add subtracts its second operand.",
+    "Add both operands for candidate A.",
+  );
+  const candidateB = ownedCollisionFinding(
+    "operand sign flips for candidate B",
+    "Candidate B reports a distinct subtraction defect at the same citation.",
+    "Restore the original operand for candidate B.",
+  );
+  const candidateC = ownedCollisionFinding(
+    "negative operand raises the result for candidate C",
+    "Candidate C reports another distinct subtraction defect at the same citation.",
+    "Apply the signed adjustment directly for candidate C.",
+  );
+  const omitted = analysis([candidateA, candidateB]);
+  const restored = analysis([candidateA, candidateB, candidateC]);
+  const countercheckTask: Turn = {
+    tools: [
+      {
+        name: "task",
+        arguments: {
+          agent: "critic",
+          tasks: [
+            {
+              id: "C3",
+              description: "C3",
+              assignment: "countercheck A2:3\nReview axis A2. Countercheck.",
+              inheritContext: "none",
+            },
+          ],
+        },
+      },
+    ],
+  };
+  const result = await runRealReview(
+    [initialTask, awaitCritics, { text: omitted }, countercheckTask, awaitCritics, ...tail({ omitted, restored })],
+    (axis, toolResults, call, user) => {
+      if (axis !== "A2") return yieldingCritic(axis, toolResults, call, user);
+      if (user?.includes("countercheck A2:3"))
+        return toolResults.length === 0 ? ownedCollisionCountercheck(outcome) : submitted;
+      return toolResults.length === 0
+        ? submit({
+            findings: [candidateA, candidateB, candidateC],
+            coverage: { A2: "Scripted." },
+            limitations: [],
+          })
+        : submitted;
+    },
+  );
+  return { result, candidateA, candidateB, candidateC, omitted, restored };
+}
+function expectOwnedCollisionCountercheckRequest(result: RealReview): void {
+  const critics = result.requests.filter((request) => request.critic);
+  expect(critics).toHaveLength(7);
+  expect(critics.filter((request) => request.axis === "A2")).toHaveLength(2);
+  const checks = critics.filter((request) => request.users.some((user) => user.includes("countercheck A2:3")));
+  expect(checks).toHaveLength(1);
+  expect(checks[0]!.axis).toBe("A2");
+  expect(checks[0]!.users.join("\n")).toContain("Review axis A2.");
+  expectNoInheritedContext(checks[0]!);
+}
+function expectOwnedCollisionAddLedger(messages: readonly string[], index: number): void {
+  expect(messages[index]).toContain("A2:3 axes=A2 severity=P1 blocking=true ADD");
+  expect(messages[index]).not.toMatch(/A2:3 axes=A2 severity=P1 blocking=true REPLACE findings/);
+}
+
+test.concurrent(
+  "#442 owned collision: a refuted omitted citation-collision candidate keeps the two exact owners unchanged",
+  async () => {
+    const { result, candidateA, candidateB, candidateC, omitted } = await runOwnedCollisionReview(
+      "refuted",
+      ({ omitted: initial }) => [{ text: initial }],
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(omitted));
+    expect(result.terminalResults).toEqual([result.resolve(omitted)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expectNoAdjudicationReceipt(result);
+    expectOwnedCollisionCountercheckRequest(result);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatch(/Host ledger: A2:3 axes=A2 severity=P1 blocking=true ADD\./);
+    expect(messages[0]).not.toContain("A2:1 axes=");
+    expect(messages[0]).not.toContain("A2:2 axes=");
+    expect(messages[0]).not.toContain("Restoration mismatch:");
+    const handoff = JSON.parse(result.terminalResults[0]!) as { findings: Finding[]; verdict: string };
+    expect(handoff.findings).toEqual([candidateA, candidateB]);
+    expect(handoff.verdict).toBe("CHANGES_REQUESTED");
+    expect(result.stdout).not.toContain(candidateC.title);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 owned collision: a confirmed omitted citation-collision candidate fails when it is not restored",
+  async () => {
+    const { result } = await runOwnedCollisionReview("confirmed", ({ omitted }) => [
+      { text: omitted },
+      { text: omitted },
+    ]);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "unapplied");
+    expectUnappliedDetail(result, ["unmatched"]);
+    expectOwnedCollisionCountercheckRequest(result);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).not.toContain("Restoration mismatch:");
+    expect(messages[0]).toMatch(/Host ledger: A2:3 axes=A2 severity=P1 blocking=true ADD\./);
+    expect(messages[0]).not.toContain("A2:1 axes=");
+    expect(messages[0]).not.toContain("A2:2 axes=");
+    expectSecondSteeringRestorationMismatch(messages, "A2:3=unmatched");
+    expectOwnedCollisionAddLedger(messages, 1);
+    expect(messages[1]).not.toContain("A2:1 axes=");
+    expect(messages[1]).not.toContain("A2:2 axes=");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#442 owned collision: a confirmed omitted citation-collision candidate succeeds after exact ADD",
+  async () => {
+    const { result, candidateA, candidateB, candidateC, restored } = await runOwnedCollisionReview(
+      "confirmed",
+      ({ omitted, restored: repaired }) => [{ text: omitted }, { text: repaired }],
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(restored));
+    expect(result.terminalResults).toEqual([result.resolve(restored)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered({ adjudication: 1, substance: 1 }));
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expectNoAdjudicationReceipt(result);
+    expectOwnedCollisionCountercheckRequest(result);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).not.toContain("Restoration mismatch:");
+    expect(messages[0]).toMatch(/Host ledger: A2:3 axes=A2 severity=P1 blocking=true ADD\./);
+    expect(messages[0]).not.toContain("A2:1 axes=");
+    expect(messages[0]).not.toContain("A2:2 axes=");
+    expectSecondSteeringRestorationMismatch(messages, "A2:3=unmatched");
+    expectOwnedCollisionAddLedger(messages, 1);
+    const handoff = JSON.parse(result.terminalResults[0]!) as { findings: Finding[]; verdict: string };
+    expect(handoff.findings.slice(0, 2)).toEqual([candidateA, candidateB]);
+    expect(handoff.findings).toEqual([candidateA, candidateB, candidateC]);
+    expect(handoff.verdict).toBe("CHANGES_REQUESTED");
+  },
+  RUN_TIMEOUT,
+);
+
 // #272-sdk: the fixture changes a caller that reaches an untouched failure site.
 const UNTOUCHED_SITE = "export function read(value: string | null): string {\n  return value!.trim();\n}\n";
 const UNTOUCHED_QUOTE = "  return value!.trim();";

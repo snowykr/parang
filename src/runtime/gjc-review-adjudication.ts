@@ -474,6 +474,14 @@ function candidateLogicalIdentity(candidate: MutableCandidate): string {
   return hashTuple("logical-identity", [candidate.logicalRoot, [...candidate.axes].sort().join(",")]);
 }
 
+function dispositionDowngraded(candidate: MutableCandidate, finding: MutableFinding): boolean {
+  const severityDowngraded =
+    candidate.severity !== undefined &&
+    (finding.severity === undefined || SEVERITY_RANK[finding.severity] > SEVERITY_RANK[candidate.severity]);
+  const blockingDowngraded = candidate.blocking && !finding.blocking;
+  return severityDowngraded || blockingDowngraded;
+}
+
 // Only a strict axis superset of the same root at the confirmed canonical site
 // with the identical disposition may stand in for a dismissed candidate during
 // the first restoration check. Everything else stays ambiguous and fails closed.
@@ -522,7 +530,7 @@ function attributionCheckRequestDigest(assignment: string): string | null {
 
 type CandidateMatch =
   | { readonly kind: "retained"; readonly findingIndex: number }
-  | { readonly kind: "dismissed" }
+  | { readonly kind: "dismissed"; readonly ownedCitationOnly?: true }
   | { readonly kind: "conflicted"; readonly reason: "exact" | "logical" }
   | { readonly kind: "conflicted"; readonly reason: "multiKey"; readonly collision: keyof MultiKeyDetail };
 
@@ -600,7 +608,8 @@ function matchCandidates(
     let keyMatches = 0;
     let title = false;
     let citation = false;
-    for (const finding of findings) {
+    let ownedCitationCollision = true;
+    for (const [findingIndex, finding] of findings.entries()) {
       // Count each finding once, but observe both keys even on the same finding.
       let overlaps = false;
       for (const key of finding.keys) {
@@ -609,13 +618,37 @@ function matchCandidates(
         if (key.startsWith("title:")) title = true;
         else if (key.startsWith("citation:")) citation = true;
       }
-      if (overlaps) keyMatches += 1;
+      if (!overlaps) continue;
+      keyMatches += 1;
+      const exact = exactOwners.get(findingIndex);
+      // exactOwners records only unambiguous exact matches whose candidate
+      // matched this single finding (multiple exact findings or multiple
+      // candidate owners never register a length-1 entry), so each overlapping
+      // finding has a distinct owner without a duplicate-owner check.
+      if (exact?.length !== 1) {
+        ownedCitationCollision = false;
+        continue;
+      }
+      const ownerIndex = exact[0]!;
+      const ownerMatch = resolved[ownerIndex];
+      if (
+        ownerMatch?.kind !== "retained" ||
+        ownerMatch.findingIndex !== findingIndex ||
+        dispositionDowngraded(candidates[ownerIndex]!, finding)
+      )
+        ownedCitationCollision = false;
     }
     // Sharing only a title or citation does not retain a candidate; multiple
-    // collisions stay ambiguous and fail closed.
+    // collisions stay ambiguous and fail closed unless every overlapping
+    // finding is uniquely exact-retained by a non-downgraded owner.
     const collision = title && citation ? "mixed" : title ? "titleOnly" : "citationOnly";
+    const ownedCitationOnly = keyMatches > 1 && collision === "citationOnly" && ownedCitationCollision;
     resolved[candidateIndex] =
-      keyMatches > 1 ? { kind: "conflicted", reason: "multiKey", collision } : { kind: "dismissed" };
+      keyMatches > 1 && !ownedCitationOnly
+        ? { kind: "conflicted", reason: "multiKey", collision }
+        : ownedCitationOnly
+          ? { kind: "dismissed", ownedCitationOnly: true }
+          : { kind: "dismissed" };
   }
   return resolved.map((match) => match!);
 }
@@ -1427,6 +1460,15 @@ export class ReviewAdjudicationLedger {
     const required = new Set<string>();
     const { findings, matches } = this.resolveMatches(analysis);
     const completed = new Set(this.requestTasks.filter((task) => task.completed).map((task) => task.candidate));
+    for (const [candidateIndex, candidate] of this.candidates.entries()) {
+      const match = matches[candidateIndex]!;
+      // Only the owned citation-collision dismissal exception must reject a
+      // refuted task when another completed outcome contradicts it; existing
+      // dismissal judgments keep the original per-task completed latch.
+      if (match.kind !== "dismissed" || match.ownedCitationOnly !== true) continue;
+      if (completed.has(candidate.candidate) && this.completedOutcome(candidate.candidate) !== "refuted")
+        completed.delete(candidate.candidate);
+    }
     const owners = new Map<string, number[]>();
     for (const [candidateIndex, candidate] of this.candidates.entries()) {
       for (const key of candidate.keys) {
@@ -1469,11 +1511,7 @@ export class ReviewAdjudicationLedger {
         continue;
       }
       const matched = findings[match.findingIndex]!;
-      const severityDowngraded =
-        candidate.severity !== undefined &&
-        (matched.severity === undefined || SEVERITY_RANK[matched.severity] > SEVERITY_RANK[candidate.severity]);
-      const blockingDowngraded = candidate.blocking && !matched.blocking;
-      if (severityDowngraded || blockingDowngraded) {
+      if (dispositionDowngraded(candidate, matched)) {
         downgraded += 1;
         required.add(candidate.candidate);
       }
