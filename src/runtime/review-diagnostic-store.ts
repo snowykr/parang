@@ -490,6 +490,21 @@ function readHostRecord(path: string): Record<string, unknown> {
     throw new Error("Pending review diagnostic host checkpoint is invalid");
   }
 }
+const knownReviewDiagnosticOutcomes = new Set<string>([
+  "running",
+  "blocked",
+  "completed",
+  "failed",
+  "timeout",
+  "cancelled",
+  "closed",
+  "deferred",
+  "interrupted",
+  "expired",
+]);
+function hasKnownReviewDiagnosticOutcome(record: Record<string, unknown>): boolean {
+  return typeof record.outcome === "string" && knownReviewDiagnosticOutcomes.has(record.outcome);
+}
 function captureAnalysis(
   record: Record<string, unknown>,
   stdout: string,
@@ -586,7 +601,7 @@ export function matchesPendingReviewDiagnostic(input: {
     for (const entry of entries) ownedFile(join(producerDirectory, entry), REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES);
     ownedFile(path, REVIEW_DIAGNOSTIC_MAX_BYTES);
     const record = readHostRecord(path);
-    if (record.outcome !== "running" && record.outcome !== "interrupted") return false;
+    if (!hasKnownReviewDiagnosticOutcome(record)) return false;
     if (
       record.jobDigest !== sha256Hex(input.jobId) ||
       record.attemptDigest !== sha256Hex(input.attemptId) ||
@@ -626,21 +641,7 @@ function finalizePendingReviewDiagnostics(root: string, name: string, outcome: "
   ownedFile(executionPath, REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES);
   const path = join(root, `${name}.json`);
   let record = readHostRecord(path);
-  if (
-    record.schemaVersion !== 1 ||
-    ![
-      "running",
-      "blocked",
-      "completed",
-      "failed",
-      "timeout",
-      "cancelled",
-      "closed",
-      "deferred",
-      "interrupted",
-      "expired",
-    ].includes(String(record.outcome))
-  )
+  if (record.schemaVersion !== 1 || !hasKnownReviewDiagnosticOutcome(record))
     throw new Error("Pending review diagnostic has no recoverable host checkpoint");
   // The durable caller has excluded the prior execution owner. Discard only a
   // safely owned incomplete host write, never a link or an unknown namespace.

@@ -246,7 +246,10 @@ export class AgentWorktreeCustody {
     try {
       ownedDirectory(path);
       ownedDirectory(join(path, ".git"));
-      fd = openSync(join(path, ".git", agentWorktreeMarkerName), constants.O_RDONLY | constants.O_NOFOLLOW);
+      fd = openSync(
+        join(path, ".git", agentWorktreeMarkerName),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
       const stat = fstatSync(fd);
       if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || stat.size > 4096) return false;
       const marker = readFileSync(fd, "utf8");
