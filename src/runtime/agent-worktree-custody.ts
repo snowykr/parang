@@ -24,7 +24,7 @@ import {
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
-import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
+import { finalizeReviewDiagnosticsForCleanup, matchesPendingReviewDiagnostic } from "./review-diagnostic-store.js";
 import { type SourceObservation, sourceOutcomeOf, sourcePhaseEnd, sourcePhaseStart } from "./source-observations.js";
 
 export const agentWorktreeMarkerName = ".parang-agent-custody-v1";
@@ -259,6 +259,40 @@ export class AgentWorktreeCustody {
     } finally {
       if (fd !== undefined) closeSync(fd);
     }
+  }
+  /** Finalize a pending diagnostic only for this exact HELD checkout; never release or delete custody. */
+  finalizeRecoveredDiagnostics(attempt: ReviewAgentAttempt): void {
+    if (!this.matches(attempt)) return;
+    const row = this.row(attempt.descriptor.attemptId);
+    if (
+      !row ||
+      row.state !== "HELD" ||
+      row.environment_id !== this.options.environmentId ||
+      row.descriptor_digest !== attempt.descriptorDigest ||
+      row.workspace_root !== this.workspaceRoot ||
+      row.evidence_root !== join(this.runtimeRoot, "evidence") ||
+      row.checkout_name !== attempt.descriptor.attemptId
+    )
+      return;
+    try {
+      privateDirectory(row.workspace_root);
+      if (!this.markerMatches(join(row.workspace_root, row.checkout_name), row)) return;
+    } catch {
+      return;
+    }
+    const { descriptor } = attempt;
+    if (
+      !matchesPendingReviewDiagnostic({
+        workspaceRoot: row.workspace_root,
+        checkoutName: row.checkout_name,
+        jobId: descriptor.jobId,
+        attemptId: descriptor.attemptId,
+        headSha: descriptor.headSha,
+        baseSha: descriptor.baseSha,
+      })
+    )
+      return;
+    finalizeReviewDiagnosticsForCleanup(row.workspace_root, row.checkout_name);
   }
   release(request: ReviewWorktreeReleaseMessage, attempt: ReviewAgentAttempt): Promise<ReviewWorktreeReleaseAck> {
     const result = this.releaseQueue.then(() => this.observedRelease(request, attempt));

@@ -1,6 +1,7 @@
 import { chmod, lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { sha256Hex } from "../contracts/canonical.js";
 import type { AgentReviewExecutor } from "./agent-review-execution.js";
 import { AgentWorktreeCustody } from "./agent-worktree-custody.js";
 import {
@@ -27,6 +28,7 @@ import {
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
+import { pendingReviewDiagnosticHashes } from "./review-diagnostic-store.js";
 import { type ReviewSourceFailure, ReviewSourceFetchError } from "./review-source-identity.js";
 
 /** Total resident hold from the original soft deadline while the controller decides once. */
@@ -203,8 +205,19 @@ export class ResidentReviewAgent {
       environmentId: this.options.environmentId,
       agentIncarnation: this.options.agentIncarnation,
     });
+    let pendingDiagnostics: ReadonlySet<string> = new Set();
+    try {
+      pendingDiagnostics = pendingReviewDiagnosticHashes(
+        this.options.workspaceRoot ?? join(this.options.runtimeRoot, "workspaces"),
+      );
+    } catch {
+      // An unsafe or unreadable diagnostic root retains every pending diagnostic.
+    }
+    const diagnosticCandidates: { attemptId: string; descriptorDigest: string }[] = [];
     for (const attempt of this.journal.list()) {
       const { attemptId } = attempt.descriptor;
+      if (pendingDiagnostics.has(sha256Hex(attemptId)))
+        diagnosticCandidates.push({ attemptId, descriptorDigest: attempt.descriptorDigest });
       if (this.closeRecoveredPreparation(attempt)) continue;
       const entry = this.journal.reconcile([{ attemptId, descriptorDigest: attempt.descriptorDigest }]).attempts[0];
       if (entry?.admissionReceipt?.decision === "never_admit" && !entry.admissionReceipt.closedNoResult) {
@@ -252,6 +265,8 @@ export class ResidentReviewAgent {
       }
       this.journal.closeOperatorNoResult(attemptId, attempt.descriptorDigest, this.options.agentId);
     }
+    for (const candidate of diagnosticCandidates)
+      this.finalizeRecoveredDiagnostic(candidate.attemptId, candidate.descriptorDigest);
     // Releases before direct preparation spooled controller bundles here; no admitted attempt reads them now.
     await rm(join(this.options.runtimeRoot, "transfers"), { recursive: true, force: true });
     // Without a checkout no release request will come for a source copy. The executor refuses if one exists.
@@ -1278,6 +1293,46 @@ export class ResidentReviewAgent {
   }
   private async discardPreparation(attempt: ReviewAgentAttempt): Promise<void> {
     await this.options.discardPreparedSource?.(attempt.descriptor);
+  }
+  private finalizeRecoveredDiagnostic(attemptId: string, descriptorDigest: string): void {
+    try {
+      const attempt = this.journal.get(attemptId);
+      if (!attempt || attempt.descriptorDigest !== descriptorDigest || attempt.state !== "drained") return;
+      const { descriptor } = attempt;
+      if (
+        descriptor.attemptId !== attemptId ||
+        descriptor.environmentId !== this.options.environmentId ||
+        descriptor.agentIncarnation === this.options.agentIncarnation ||
+        reviewAttemptDescriptorDigest(descriptor) !== attempt.descriptorDigest
+      )
+        return;
+      const original = this.journal.reconcile([{ attemptId, descriptorDigest }]).attempts[0]?.drainReceipt;
+      if (
+        !original ||
+        original.evidence !== "supervisor_drained" ||
+        original.attemptId !== attemptId ||
+        original.descriptorDigest !== descriptorDigest ||
+        original.environmentId !== this.options.environmentId ||
+        original.agentId !== this.options.agentId ||
+        original.agentIncarnation !== descriptor.agentIncarnation
+      )
+        return;
+      const recovered = this.options.recoverDrainProof?.(attempt);
+      if (
+        !recovered ||
+        recovered.evidence !== "supervisor_drained" ||
+        recovered.evidence !== original.evidence ||
+        recovered.attemptId !== original.attemptId ||
+        recovered.descriptorDigest !== original.descriptorDigest ||
+        recovered.environmentId !== original.environmentId ||
+        recovered.agentId !== original.agentId ||
+        recovered.agentIncarnation !== original.agentIncarnation
+      )
+        return;
+      this.custody.finalizeRecoveredDiagnostics(attempt);
+    } catch {
+      // A conflicting or damaged diagnostic/custody record is retained; other attempts stay independent.
+    }
   }
   private discardInBackground(attempt: ReviewAgentAttempt): void {
     // With a checkout, its release deletes the source copy too. It must never run beside this.

@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import type { AgentReviewExecutor, createAgentReviewExecutor } from "../src/runtime/agent-review-execution.js";
-import { agentWorktreeMarkerName } from "../src/runtime/agent-worktree-custody.js";
+import { AgentWorktreeCustody, agentWorktreeMarkerName } from "../src/runtime/agent-worktree-custody.js";
 import {
   COMPUTE_REQUIRED_CAPABILITIES,
   COMPUTE_SDK_VERSION,
@@ -7539,3 +7539,224 @@ test("#456 pipe-held past attachment is reaped without disturbing a live success
     finish.resolve();
   }
 }, 20_000);
+
+test("restart interrupts only exact native-drained HELD diagnostics and restores capacity", async () => {
+  const { createReviewDiagnosticStore } = await import("../src/runtime/review-diagnostic-store.js");
+  const f = await fixture(async () => {
+    throw new Error("Recovered work must never execute");
+  });
+  await f.close();
+  const workspaceRoot = join(f.runtimeRoot, "workspaces");
+  const diagnosticsRoot = join(workspaceRoot, ".review-diagnostics");
+  const result = {
+    category: "analysis_completed" as const,
+    analysis: "reviewed",
+    diagnostic: "fixture",
+    sourceDigest: "c".repeat(64),
+    synthesisDigest: "e".repeat(64),
+  };
+  const resultDigest = reviewAgentResultDigest(result);
+  const attempts: {
+    readonly attemptId: string;
+    readonly descriptor: ReviewAttemptDescriptor;
+    readonly digest: string;
+    readonly receipt: ReviewAgentDrainReceipt;
+  }[] = [];
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    for (let index = 0; index < 32; index++) {
+      const attemptId = `held-diagnostic-${index}`;
+      const d: ReviewAttemptDescriptor = { ...descriptor(), attemptId, jobId: `job-${attemptId}` };
+      const digest = reviewAttemptDescriptorDigest(d);
+      startPreparedAttempt(journal, d, 1, "agent-1");
+      journal.recordResult({
+        version: 1,
+        type: "result",
+        attemptId,
+        descriptorDigest: digest,
+        agentIncarnation: d.agentIncarnation,
+        result,
+        resultDigest,
+      });
+      const receipt: ReviewAgentDrainReceipt = {
+        attemptId,
+        descriptorDigest: digest,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: "supervisor_drained",
+      };
+      journal.markDrained(attemptId, digest, { waitpidEchild: true, outputEof: true }, receipt);
+      attempts.push({ attemptId, descriptor: d, digest, receipt });
+      const checkout = join(workspaceRoot, attemptId);
+      await mkdir(checkout, { mode: 0o700 });
+      await mkdir(join(checkout, ".git"), { mode: 0o700 });
+      await writeFile(
+        join(checkout, ".git", agentWorktreeMarkerName),
+        agentWorktreeMarker(d.environmentId, attemptId, digest),
+        { mode: 0o600 },
+      );
+      await writeFile(join(checkout, "held.txt"), attemptId, { mode: 0o600 });
+      await mkdir(join(f.runtimeRoot, "evidence", attemptId), { mode: 0o700 });
+    }
+  } finally {
+    journal.close();
+  }
+  const candidate = attempts[0]!;
+  const ledgerPath = join(f.runtimeRoot, "supervisors.sqlite");
+  await writeFile(ledgerPath, "", { mode: 0o600 });
+  const ledger = new Database(ledgerPath, { create: false, readwrite: true, strict: true });
+  try {
+    ledger.exec(`CREATE TABLE controller_worktree_executions_v1 (
+      id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('OPEN','DRAINED','NOT_STARTED'))
+    );
+    CREATE TABLE agent_execution_owners (
+      attempt_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+      agent_incarnation TEXT NOT NULL, descriptor_digest TEXT NOT NULL
+    ) STRICT;`);
+    for (const [index, a] of attempts.entries()) {
+      ledger
+        .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+        .run(a.attemptId, a.descriptor.environmentId, "agent-1", a.descriptor.agentIncarnation, a.digest);
+      ledger
+        .query("INSERT INTO controller_worktree_executions_v1 VALUES (?,?,?)")
+        .run(`native-${a.attemptId}`, a.attemptId, index === 0 ? "DRAINED" : "OPEN");
+    }
+  } finally {
+    ledger.close();
+  }
+  const recoverDrainProof = (attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null => {
+    const { descriptor: d, descriptorDigest } = attempt;
+    if (descriptorDigest !== reviewAttemptDescriptorDigest(d)) return null;
+    const native = new Database(ledgerPath, { readonly: true, strict: true });
+    try {
+      const owner = native
+        .query<
+          { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+          [string]
+        >(
+          "SELECT environment_id, agent_id, agent_incarnation, descriptor_digest FROM agent_execution_owners WHERE attempt_id=?",
+        )
+        .get(d.attemptId);
+      if (
+        !owner ||
+        owner.environment_id !== d.environmentId ||
+        owner.agent_id !== "agent-1" ||
+        owner.agent_incarnation !== d.agentIncarnation ||
+        owner.descriptor_digest !== descriptorDigest
+      )
+        return null;
+      const rows = native
+        .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
+        .all(d.attemptId);
+      if (
+        rows.some((row) => row.state !== "DRAINED" && row.state !== "NOT_STARTED") ||
+        !rows.some((row) => row.state === "DRAINED")
+      )
+        return null;
+      return {
+        attemptId: d.attemptId,
+        descriptorDigest,
+        environmentId: owner.environment_id,
+        agentId: owner.agent_id,
+        agentIncarnation: owner.agent_incarnation,
+        evidence: "supervisor_drained",
+      };
+    } finally {
+      native.close();
+    }
+  };
+  const custody = new AgentWorktreeCustody({
+    runtimeRoot: f.runtimeRoot,
+    environmentId: "ssh-1",
+    agentIncarnation: "boot-1",
+  });
+  const reader = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    for (const a of attempts) {
+      const attempt = reader.get(a.attemptId)!;
+      expect(recoverDrainProof(attempt)).toEqual(a.attemptId === candidate.attemptId ? a.receipt : null);
+      expect(custody.getCustody(attempt)).toMatchObject({
+        attemptId: a.attemptId,
+        descriptorDigest: a.digest,
+        checkoutName: a.attemptId,
+        workspaceRoot,
+        custodyDisposition: "normal_success",
+        resultDigest,
+        drained: a.attemptId === candidate.attemptId,
+      });
+    }
+  } finally {
+    reader.close();
+    custody.close();
+  }
+  const reserve = (checkoutName: string) =>
+    createReviewDiagnosticStore({
+      workspaceRoot,
+      checkoutName,
+      jobId: `job-${checkoutName}`,
+      attemptId: checkoutName,
+      headSha: candidate.descriptor.headSha,
+      baseSha: candidate.descriptor.baseSha,
+      environment: {},
+    });
+  for (const a of attempts) reserve(a.attemptId);
+  expect(() => reserve("fresh-before-restart")).toThrow("Review diagnostic capacity exhausted");
+  const restarted = await restart(f, { recoverDrainProof });
+  const diagnosticPath = (attemptId: string) => join(diagnosticsRoot, `${sha256Hex(attemptId)}.json`);
+  const producerPath = (attemptId: string) => join(diagnosticsRoot, `${sha256Hex(attemptId)}.producer`);
+  expect(JSON.parse(await readFile(diagnosticPath(candidate.attemptId), "utf8"))).toMatchObject({
+    schemaVersion: 1,
+    outcome: "interrupted",
+    recoveredDuringCleanup: true,
+  });
+  await expect(lstat(producerPath(candidate.attemptId))).rejects.toThrow();
+  for (const a of attempts.slice(1)) {
+    expect(JSON.parse(await readFile(diagnosticPath(a.attemptId), "utf8"))).toMatchObject({ outcome: "running" });
+    expect((await lstat(producerPath(a.attemptId))).isDirectory()).toBe(true);
+    expect(await Bun.file(join(producerPath(a.attemptId), "execution.json")).exists()).toBe(true);
+  }
+  const fresh = reserve("regular-after-restart");
+  fresh.finish("completed");
+  expect(JSON.parse(await readFile(fresh.path, "utf8"))).toMatchObject({ outcome: "completed" });
+  expect(await Bun.file(fresh.executionPath).exists()).toBeFalse();
+  for (const a of attempts) {
+    expect(await readFile(join(workspaceRoot, a.attemptId, "held.txt"), "utf8")).toBe(a.attemptId);
+    expect(await readFile(join(workspaceRoot, a.attemptId, ".git", agentWorktreeMarkerName), "utf8")).toBe(
+      agentWorktreeMarker(a.descriptor.environmentId, a.attemptId, a.digest),
+    );
+    expect((await lstat(join(f.runtimeRoot, "evidence", a.attemptId))).isDirectory()).toBe(true);
+  }
+  for (const a of attempts.slice(1)) {
+    expect(JSON.parse(await readFile(diagnosticPath(a.attemptId), "utf8"))).toMatchObject({ outcome: "running" });
+  }
+  await restarted.close();
+  const journalDb = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+  try {
+    for (const a of attempts) {
+      const row = journalDb
+        .query<{ state: string; result_json: string; result_digest: string }, [string]>(
+          "SELECT state, result_json, result_digest FROM agent_attempts WHERE attempt_id=?",
+        )
+        .get(a.attemptId)!;
+      expect(row.state).toBe("drained");
+      expect(row.result_digest).toBe(resultDigest);
+      expect(JSON.parse(row.result_json)).toEqual(result);
+    }
+  } finally {
+    journalDb.close();
+  }
+  const custodyDb = new Database(join(f.runtimeRoot, "worktree-custody.sqlite"), { readonly: true });
+  try {
+    for (const a of attempts) {
+      expect(
+        custodyDb
+          .query("SELECT state, custody_disposition, result_digest FROM worktrees WHERE attempt_id=?")
+          .get(a.attemptId),
+      ).toEqual({ state: "HELD", custody_disposition: "normal_success", result_digest: resultDigest });
+    }
+  } finally {
+    custodyDb.close();
+  }
+});

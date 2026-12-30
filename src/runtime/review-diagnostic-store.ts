@@ -544,6 +544,67 @@ export function finalizeReviewDiagnosticsForCleanup(workspaceRoot: string, check
   finalizePendingReviewDiagnostics(root, name, "interrupted");
 }
 
+/** Pending producer hashes under a private workspace diagnostic root. */
+export function pendingReviewDiagnosticHashes(workspaceRoot: string): ReadonlySet<string> {
+  const root = join(resolve(workspaceRoot), directoryName);
+  try {
+    lstatSync(root);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return new Set();
+    throw error;
+  }
+  ownedDirectory(root);
+  return new Set(
+    readdirSync(root)
+      .filter((name) => producerName.test(name))
+      .map((name) => name.slice(0, 64)),
+  );
+}
+
+/** True only for a clean pending barrier whose host checkpoint matches this exact attempt. */
+export function matchesPendingReviewDiagnostic(input: {
+  workspaceRoot: string;
+  checkoutName: string;
+  jobId: string;
+  attemptId: string;
+  headSha: string;
+  baseSha: string;
+}): boolean {
+  const root = join(resolve(input.workspaceRoot), directoryName);
+  const name = sha256Hex(input.checkoutName);
+  const path = join(root, `${name}.json`);
+  const producerDirectory = join(root, `${name}.producer`);
+  try {
+    ownedDirectory(root);
+    ownedDirectory(producerDirectory);
+    const entries = readdirSync(producerDirectory);
+    if (
+      !entries.includes("execution.json") ||
+      entries.some((entry) => entry !== "execution.json" && entry !== "execution.json.tmp")
+    )
+      return false;
+    for (const entry of entries) ownedFile(join(producerDirectory, entry), REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES);
+    ownedFile(path, REVIEW_DIAGNOSTIC_MAX_BYTES);
+    const record = readHostRecord(path);
+    if (record.outcome !== "running" && record.outcome !== "interrupted") return false;
+    if (
+      record.jobDigest !== sha256Hex(input.jobId) ||
+      record.attemptDigest !== sha256Hex(input.attemptId) ||
+      record.headSha !== input.headSha ||
+      record.baseSha !== input.baseSha
+    )
+      return false;
+    try {
+      ownedFile(`${path}.tmp`, REVIEW_DIAGNOSTIC_MAX_BYTES);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function finalizePendingReviewDiagnostics(root: string, name: string, outcome: "interrupted" | "expired"): void {
   const executionPath = join(root, `${name}.producer`, "execution.json");
   try {
