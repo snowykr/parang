@@ -330,12 +330,11 @@ function reviewPreviewRawArgumentsValid(rawArgs: unknown, hasIntent: boolean): b
   if (typeof args.findingsJson !== "string") return false;
   const extraKeys = Object.keys(args).filter((key) => key !== "findingsJson");
   if (extraKeys.length === 0) return true;
-  return (
-    hasIntent &&
-    extraKeys.length === 1 &&
-    extraKeys[0] === REVIEW_PREVIEW_INTENT_FIELD &&
-    typeof args[REVIEW_PREVIEW_INTENT_FIELD] === "string"
-  );
+  if (extraKeys.length !== 1 || extraKeys[0] !== REVIEW_PREVIEW_INTENT_FIELD) return false;
+  const intent = args[REVIEW_PREVIEW_INTENT_FIELD];
+  // Strict OpenAI schemas advertise `_i` as a required nullable omission marker;
+  // the SDK strips it before schema validation and derives no intent from null.
+  return intent === null || (hasIntent && typeof intent === "string");
 }
 
 // The SDK generates one inventory row, or one detailed tool block when

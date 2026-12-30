@@ -345,11 +345,6 @@ export function parseNativeReviewFindings(
   });
 }
 
-/** Normalizes a model-authored limitations list with the final result parser's text rules. */
-export function parseNativeReviewLimitations(value: unknown): readonly string[] {
-  return list(value, 25, "limitations").map((entry, index) => text(entry, 512, `limitations[${index}]`, true));
-}
-
 function parseNativeReviewAnalysisValue(
   stdout: string,
   headSha: string,
@@ -403,7 +398,9 @@ function parseNativeReviewAnalysisValue(
     verification: list(result.verification, 25, "verification").map((entry, index) =>
       text(entry, 512, `verification[${index}]`, true),
     ),
-    limitations: parseNativeReviewLimitations(result.limitations),
+    limitations: list(result.limitations, 25, "limitations").map((entry, index) =>
+      text(entry, 512, `limitations[${index}]`, true),
+    ),
     axes,
   };
 }

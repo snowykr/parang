@@ -13,6 +13,7 @@ import {
   ReviewAdjudicationLedger,
   steerableCounterchecks,
   stripTaskDuplicatePolicy,
+  validReviewSubmission,
 } from "../src/runtime/gjc-review-adjudication.js";
 import { parseReviewExecutionDiagnostics, ReviewDiagnosticsObserver } from "../src/runtime/gjc-review-diagnostics.js";
 import { ReviewCriticEvidence } from "../src/runtime/gjc-review-evidence.js";
@@ -823,6 +824,11 @@ test("#442 preview: a 65,536-byte draft array previews while 65,537 and the full
   expect(preview === expectedPreview).toBe(true);
   expect(preview.includes(secret)).toBe(false);
 
+  // Unlike the preview's findings-only budget, critic validation serializes the
+  // array into the synthetic analysis whose wrapper exceeds 65,536 bytes.
+  expect(validReviewSubmission(submission([finding()]), "A2")).toBe(true);
+  expect(validReviewSubmission(submission(drafts), "A2")).toBe(false);
+
   const overDrafts = drafts.map((item, index) =>
     index === drafts.length - 1 ? { ...item, explanation: `${item.explanation}x` } : item,
   );
@@ -830,6 +836,17 @@ test("#442 preview: a 65,536-byte draft array previews while 65,537 and the full
   expect(overDrafts.length).toBe(30);
   expect(Buffer.byteLength(overJson, "utf8")).toBe(65_537);
   expectPreviewUnavailable(ledger, overJson, [secret, "byte boundary"]);
+  expect(validReviewSubmission(submission(overDrafts), "A2")).toBe(false);
+
+  const gateFixture = fixture({ A2: [finding()] });
+  gateFixture.complete();
+  const dismissed = analysis([], "APPROVED");
+  const refutation = countercheckSubmission("A2:1", "refuted") as Record<string, unknown>;
+  countercheck(gateFixture, { data: { ...refutation, findings: drafts } });
+  expect(gateFixture.gate.completedCounterchecks(dismissed)).toEqual([]);
+  expect(() => gateFixture.gate.assertAdjudicated(dismissed)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  countercheck(gateFixture, { id: "C2", data: refutation });
+  expect(() => gateFixture.gate.assertAdjudicated(dismissed)).not.toThrow();
 
   const syntheticHead = "0".repeat(40);
   const syntheticBase = "1".repeat(40);

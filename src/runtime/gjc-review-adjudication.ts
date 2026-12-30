@@ -3,8 +3,8 @@ import { isValidAllocatedTaskId } from "@gajae-code/coding-agent/task/id";
 import { sha256Hex } from "../contracts/canonical.js";
 import {
   type NativeReviewAnalysis,
+  parseNativeReviewAnalysis,
   parseNativeReviewFindings,
-  parseNativeReviewLimitations,
   ReviewResultError,
 } from "../review/analysis.js";
 import type { AttributionIndependentEvidence } from "../review/attribution.js";
@@ -711,16 +711,35 @@ export function captureCriticSubmission(data: unknown): readonly ReviewCandidate
   return captureCriticSubmissionResult(data).reports;
 }
 
-const MAX_PARSED_FINDINGS = 30;
+const SYNTHETIC_HEAD = "0".repeat(40);
+const SYNTHETIC_BASE = "1".repeat(40);
+const SYNTHETIC_AXES = {
+  A1: { coverage: "Checked." },
+  A2: { coverage: "Checked." },
+  A3: { coverage: "Checked." },
+  A4: { coverage: "Checked." },
+  A5: { coverage: "Checked." },
+  A6: { coverage: "Checked." },
+};
+const PARSER_FINDING_BATCH = 30;
 const MAX_PREVIEW_INPUT_BYTES = 65_536;
 const REVIEW_PREVIEW_HEADER = "Review preview only; final validation required.";
 const REVIEW_PREVIEW_FAILURE = "Review preview unavailable.";
 
-/** Reuses the final analysis parser's finding and limitation validation. */
+/** Reuses the final analysis parser's v2 structure and finding validation. */
 function parserAccepts(findings: readonly unknown[], limitations: readonly unknown[]): boolean {
+  const payload = {
+    schemaVersion: 2,
+    headSha: SYNTHETIC_HEAD,
+    baseSha: SYNTHETIC_BASE,
+    summary: "Critic submission validation.",
+    findings,
+    verification: [],
+    limitations,
+    axes: SYNTHETIC_AXES,
+  };
   try {
-    parseNativeReviewFindings(findings, true);
-    parseNativeReviewLimitations(limitations);
+    parseNativeReviewAnalysis(JSON.stringify(payload), SYNTHETIC_HEAD, SYNTHETIC_BASE);
     return true;
   } catch (error) {
     if (error instanceof ReviewResultError) return false;
@@ -769,8 +788,8 @@ function validCriticSubmissionBody(
   if (!Array.isArray(findings)) return false;
   const limitations = body.limitations === undefined ? [] : body.limitations;
   if (!Array.isArray(limitations) || !parserAccepts([], limitations)) return false;
-  for (let start = 0; start < findings.length; start += MAX_PARSED_FINDINGS) {
-    if (!parserAccepts(findings.slice(start, start + MAX_PARSED_FINDINGS), [])) return false;
+  for (let start = 0; start < findings.length; start += PARSER_FINDING_BATCH) {
+    if (!parserAccepts(findings.slice(start, start + PARSER_FINDING_BATCH), [])) return false;
   }
   return true;
 }

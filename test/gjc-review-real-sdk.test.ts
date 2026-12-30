@@ -323,23 +323,54 @@ function taskWire(tools: unknown) {
   };
 }
 
+function wireToolName(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const tool = value as Record<string, unknown>;
+  const fn = tool.function;
+  if (typeof tool.name === "string") return tool.name;
+  if (fn && typeof fn === "object" && typeof (fn as Record<string, unknown>).name === "string")
+    return (fn as Record<string, unknown>).name as string;
+  return undefined;
+}
+
 /** Tool names advertised in either protocol's request body. */
 function advertisedTools(tools: unknown): string[] {
   const list = Array.isArray(tools) ? tools : [];
   const names: string[] = [];
   for (const value of list) {
-    if (!value || typeof value !== "object") continue;
-    const tool = value as Record<string, unknown>;
-    const fn = tool.function;
-    const name =
-      typeof tool.name === "string"
-        ? tool.name
-        : fn && typeof fn === "object" && typeof (fn as Record<string, unknown>).name === "string"
-          ? (fn as Record<string, unknown>).name
-          : undefined;
-    if (typeof name === "string") names.push(name);
+    const name = wireToolName(value);
+    if (name !== undefined) names.push(name);
   }
   return names;
+}
+
+function acceptsNull(schema: WireSchema | undefined): boolean {
+  if (!schema) return false;
+  if (schema.type === "null") return true;
+  if (Array.isArray(schema.type) && schema.type.includes("null")) return true;
+  return (schema.anyOf ?? []).some(acceptsNull);
+}
+
+/** Fixed wire observations of the coordinator-only preview tool, never its full definition. */
+function previewWire(tools: unknown) {
+  const list = Array.isArray(tools) ? tools : [];
+  const matches = list.filter((value) => wireToolName(value) === "review_preview");
+  if (matches.length === 0) return undefined;
+  const matched = matches.length === 1 ? matches[0] : undefined;
+  const tool = matched && typeof matched === "object" ? (matched as Record<string, unknown>) : undefined;
+  const fn =
+    tool?.function && typeof tool.function === "object" ? (tool.function as Record<string, unknown>) : undefined;
+  const root = (fn?.parameters ?? tool?.parameters) as WireSchema | undefined;
+  const properties = root?.properties ?? {};
+  const required = root?.required ?? [];
+  return {
+    count: matches.length,
+    intent: properties._i !== undefined,
+    intentNullable: acceptsNull(properties._i),
+    intentRequired: required.includes("_i"),
+    findingsJson: properties.findingsJson !== undefined,
+    findingsJsonRequired: required.includes("findingsJson"),
+  };
 }
 
 /** The parts of a request the script reads, from either protocol's body. */
@@ -382,6 +413,7 @@ function startScriptedModel(
   const requests: Array<{
     critic: boolean;
     task?: ReturnType<typeof taskWire>;
+    preview?: ReturnType<typeof previewWire>;
     axis?: Axis;
     tools: string[];
     system: string;
@@ -407,10 +439,12 @@ function startScriptedModel(
       // Follow-up user messages the review process sent this coordinator.
       const steering = isCritic ? [] : users.filter((value) => value.startsWith("[Parang review host]"));
       const task = !isCritic && protocol === "codex" ? taskWire(body.tools) : undefined;
+      const preview = previewWire(body.tools);
       requests.push({
         critic: isCritic,
         ...(axis && { axis }),
         ...(task && { task }),
+        ...(preview && { preview }),
         tools: advertisedTools(body.tools),
         system,
         users,
@@ -493,6 +527,8 @@ async function runSlot(): Promise<() => void> {
 
 interface RunOptions {
   readonly protocol?: Protocol;
+  /** Advertise OpenAI strict tool schemas on the scripted completions provider. */
+  readonly strictToolSchemas?: boolean;
   /** Critic watchdog limits for this run; `Infinity` disables one. Unset: the production entrypoint and limits. */
   readonly watchdog?: Partial<ReviewCriticWatchdogLimits>;
   /** Called once for each newly persisted checkpoint while the review runs. */
@@ -596,6 +632,7 @@ async function runRealReviewInSlot(
               "    api: openai-completions",
               `    baseUrl: http://127.0.0.1:${server.port}/v1`,
               "    apiKey: scripted-local-key",
+              ...(options.strictToolSchemas ? ["    compat:", "      supportsStrictMode: true"] : []),
               "    models:",
               "      - id: scripted-model",
               "        contextWindow: 200000",
@@ -4986,6 +5023,80 @@ for (const protocol of ["completions", "codex"] as const) {
       expect(previewResponse).toBe("Review preview unavailable.");
       expect(previewResponse).not.toContain(ledgerCandidate.evidence.quote);
       expect(previewResponse).not.toContain(unexpected);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): the SDK advertises _i and accepts its null omission only for a valid findingsJson request`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const unexpected = `unexpected null-intent preview argument ${ledgerCandidate.evidence.quote}`;
+      const nullIntentPreview: Turn = {
+        tools: [
+          {
+            name: "review_preview",
+            arguments: { _i: null, findingsJson: JSON.stringify(previewDraft) },
+          },
+        ],
+      };
+      const nullIntentExtra: Turn = {
+        tools: [
+          {
+            name: "review_preview",
+            arguments: {
+              _i: null,
+              findingsJson: JSON.stringify([ledgerCandidate]),
+              unexpected,
+            },
+          },
+        ],
+      };
+      const hold = safetyHold();
+      try {
+        const result = await runRealReview(
+          [initialTask, awaitCritics, nullIntentPreview, nullIntentExtra, { text: canonical }],
+          previewCritic(hold),
+          (requests) => {
+            if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
+            return false;
+          },
+          undefined,
+          { protocol, strictToolSchemas: true },
+        );
+        expectAdmitted(result, 0, null, failures(), steered(), canonical);
+        expectNoAdjudicationReceipt(result);
+        const coordinator = result.requests.filter((request) => !request.critic);
+        expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3, 4]);
+        for (const request of result.requests) {
+          const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 2;
+          expect(request.tools.includes("review_preview")).toBe(lateCoordinator);
+          if (!lateCoordinator) {
+            expect(request.preview).toBeUndefined();
+            continue;
+          }
+          expect(request.preview?.count).toBe(1);
+          expect(request.preview?.intent).toBe(true);
+          expect(request.preview?.findingsJson).toBe(true);
+          expect(request.preview?.findingsJsonRequired).toBe(true);
+          if (protocol === "completions") {
+            expect(request.preview?.intentNullable).toBe(true);
+            expect(request.preview?.intentRequired).toBe(true);
+          }
+        }
+        const toolResults = coordinator.at(-1)?.toolResults ?? [];
+        expect(toolResults.length).toBe(4);
+        const previewResponse = toolResults[2] ?? "";
+        expect(previewResponse).toContain("Review preview only; final validation required.");
+        expect(previewResponse).toContain("A2:1 conflict=citationOnly");
+        expect(previewResponse).not.toContain("return a - b");
+        const refusedResponse = toolResults[3] ?? "";
+        expect(refusedResponse).toBe("Review preview unavailable.");
+        expect(refusedResponse).not.toContain(ledgerCandidate.evidence.quote);
+        expect(refusedResponse).not.toContain(unexpected);
+      } finally {
+        hold.release();
+      }
     },
     RUN_TIMEOUT,
   );
