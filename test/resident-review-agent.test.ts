@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import type { AgentReviewExecutor, createAgentReviewExecutor } from "../src/runtime/agent-review-execution.js";
-import { agentWorktreeMarkerName } from "../src/runtime/agent-worktree-custody.js";
+import { AgentWorktreeCustody, agentWorktreeMarkerName } from "../src/runtime/agent-worktree-custody.js";
 import {
   COMPUTE_REQUIRED_CAPABILITIES,
   COMPUTE_SDK_VERSION,
@@ -7537,5 +7537,450 @@ test("#456 pipe-held past attachment is reaped without disturbing a live success
     expect(active.socket.destroyed).toBe(false);
   } finally {
     finish.resolve();
+  }
+}, 20_000);
+
+async function heldDiagnosticDrainProofReader(
+  f: Awaited<ReturnType<typeof fixture>>,
+  ledgerPath: string,
+): Promise<(attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null> {
+  if (process.platform === "linux") {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+    });
+    cleanups.push(async () => {
+      backend.close();
+      lock();
+    });
+    return (attempt) => backend.recoverDrainProof(attempt);
+  }
+  // The production native owner imports Linux libc; keep the ledger-only check on other hosts.
+  return (attempt) => {
+    const { descriptor: d, descriptorDigest } = attempt;
+    if (descriptorDigest !== reviewAttemptDescriptorDigest(d)) return null;
+    const native = new Database(ledgerPath, { readonly: true, strict: true });
+    try {
+      const owner = native
+        .query<
+          { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+          [string]
+        >(
+          "SELECT environment_id, agent_id, agent_incarnation, descriptor_digest FROM agent_execution_owners WHERE attempt_id=?",
+        )
+        .get(d.attemptId);
+      if (
+        !owner ||
+        owner.environment_id !== d.environmentId ||
+        owner.agent_id !== "agent-1" ||
+        owner.agent_incarnation !== d.agentIncarnation ||
+        owner.descriptor_digest !== descriptorDigest
+      )
+        return null;
+      const rows = native
+        .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
+        .all(d.attemptId);
+      if (
+        rows.some((row) => row.state !== "DRAINED" && row.state !== "NOT_STARTED") ||
+        !rows.some((row) => row.state === "DRAINED")
+      )
+        return null;
+      return {
+        attemptId: d.attemptId,
+        descriptorDigest,
+        environmentId: owner.environment_id,
+        agentId: owner.agent_id,
+        agentIncarnation: owner.agent_incarnation,
+        evidence: "supervisor_drained",
+      };
+    } finally {
+      native.close();
+    }
+  };
+}
+
+async function startBoundedFifoSafetyWriter(fifoPath: string, statusPath: string, fallbackMs = 2000) {
+  const script = `
+    import { closeSync, constants, openSync, writeFileSync } from "node:fs";
+    const fifo = process.env.FIFO_PATH;
+    const status = process.env.FIFO_STATUS;
+    const writeStatus = (value) => writeFileSync(status, value, { mode: 0o600 });
+    const deadline = Date.now() + Number(process.env.FIFO_FALLBACK_MS);
+    writeStatus("ready");
+    await Bun.sleep(Number(process.env.FIFO_FALLBACK_MS));
+    for (;;) {
+      try {
+        const fd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+        closeSync(fd);
+        writeStatus("connected");
+        process.exit(0);
+      } catch {}
+      if (Date.now() >= deadline + 2000) {
+        try {
+          const fd = openSync(fifo, constants.O_WRONLY);
+          closeSync(fd);
+          writeStatus("connected");
+        } catch {
+          writeStatus("expired");
+        }
+        process.exit(0);
+      }
+      await Bun.sleep(10);
+    }
+  `;
+  const child = Bun.spawn([process.execPath, "--eval", script], {
+    env: {
+      ...process.env,
+      FIFO_PATH: fifoPath,
+      FIFO_STATUS: statusPath,
+      FIFO_FALLBACK_MS: String(fallbackMs),
+    },
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  await waitForFile(statusPath, true, 3000);
+  expect(await readFile(statusPath, "utf8")).toBe("ready");
+  return child;
+}
+
+async function heldDiagnosticRecoverySetup(drainedIndexes: readonly number[] = [0]) {
+  const { createReviewDiagnosticStore } = await import("../src/runtime/review-diagnostic-store.js");
+  const f = await fixture(async () => {
+    throw new Error("Recovered work must never execute");
+  });
+  await f.close();
+  const workspaceRoot = join(f.runtimeRoot, "workspaces");
+  const result = {
+    category: "analysis_completed" as const,
+    analysis: "reviewed",
+    diagnostic: "fixture",
+    sourceDigest: "c".repeat(64),
+    synthesisDigest: "e".repeat(64),
+  };
+  const resultDigest = reviewAgentResultDigest(result);
+  const attempts: {
+    readonly attemptId: string;
+    readonly descriptor: ReviewAttemptDescriptor;
+    readonly digest: string;
+    readonly receipt: ReviewAgentDrainReceipt;
+  }[] = [];
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    for (let index = 0; index < 32; index++) {
+      const attemptId = `held-diagnostic-${index}`;
+      const d: ReviewAttemptDescriptor = { ...descriptor(), attemptId, jobId: `job-${attemptId}` };
+      const digest = reviewAttemptDescriptorDigest(d);
+      startPreparedAttempt(journal, d, 1, "agent-1");
+      journal.recordResult({
+        version: 1,
+        type: "result",
+        attemptId,
+        descriptorDigest: digest,
+        agentIncarnation: d.agentIncarnation,
+        result,
+        resultDigest,
+      });
+      const receipt: ReviewAgentDrainReceipt = {
+        attemptId,
+        descriptorDigest: digest,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: "supervisor_drained",
+      };
+      journal.markDrained(attemptId, digest, { waitpidEchild: true, outputEof: true }, receipt);
+      attempts.push({ attemptId, descriptor: d, digest, receipt });
+      const checkout = join(workspaceRoot, attemptId);
+      await mkdir(checkout, { mode: 0o700 });
+      await mkdir(join(checkout, ".git"), { mode: 0o700 });
+      await writeFile(
+        join(checkout, ".git", agentWorktreeMarkerName),
+        agentWorktreeMarker(d.environmentId, attemptId, digest),
+        { mode: 0o600 },
+      );
+      await writeFile(join(checkout, "held.txt"), attemptId, { mode: 0o600 });
+      await mkdir(join(f.runtimeRoot, "evidence", attemptId), { mode: 0o700 });
+    }
+  } finally {
+    journal.close();
+  }
+  const candidate = attempts[0]!;
+  const ledgerPath = join(f.runtimeRoot, "supervisors.sqlite");
+  await writeFile(ledgerPath, "", { mode: 0o600 });
+  const ledger = new Database(ledgerPath, { create: false, readwrite: true, strict: true });
+  try {
+    ledger.exec(`CREATE TABLE controller_worktree_executions_v1 (
+      id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('OPEN','DRAINED','NOT_STARTED'))
+    );
+    CREATE TABLE agent_execution_owners (
+      attempt_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+      agent_incarnation TEXT NOT NULL, descriptor_digest TEXT NOT NULL
+    ) STRICT;`);
+    for (const [index, a] of attempts.entries()) {
+      ledger
+        .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+        .run(a.attemptId, a.descriptor.environmentId, "agent-1", a.descriptor.agentIncarnation, a.digest);
+      ledger
+        .query("INSERT INTO controller_worktree_executions_v1 VALUES (?,?,?)")
+        .run(`native-${a.attemptId}`, a.attemptId, drainedIndexes.includes(index) ? "DRAINED" : "OPEN");
+    }
+  } finally {
+    ledger.close();
+  }
+  const recoverDrainProof = await heldDiagnosticDrainProofReader(f, ledgerPath);
+  const reserve = (checkoutName: string) =>
+    createReviewDiagnosticStore({
+      workspaceRoot,
+      checkoutName,
+      jobId: `job-${checkoutName}`,
+      attemptId: checkoutName,
+      headSha: candidate.descriptor.headSha,
+      baseSha: candidate.descriptor.baseSha,
+      environment: {},
+    });
+  const diagnosticPath = (attemptId: string) =>
+    join(workspaceRoot, ".review-diagnostics", `${sha256Hex(attemptId)}.json`);
+  const producerPath = (attemptId: string) =>
+    join(workspaceRoot, ".review-diagnostics", `${sha256Hex(attemptId)}.producer`);
+  return {
+    f,
+    workspaceRoot,
+    result,
+    resultDigest,
+    attempts,
+    candidate,
+    recoverDrainProof,
+    reserve,
+    diagnosticPath,
+    producerPath,
+  };
+}
+
+test("restart interrupts only exact native-drained HELD diagnostics and restores capacity", async () => {
+  const {
+    f,
+    workspaceRoot,
+    result,
+    resultDigest,
+    attempts,
+    candidate,
+    recoverDrainProof,
+    reserve,
+    diagnosticPath,
+    producerPath,
+  } = await heldDiagnosticRecoverySetup();
+  const custody = new AgentWorktreeCustody({
+    runtimeRoot: f.runtimeRoot,
+    environmentId: "ssh-1",
+    agentIncarnation: "boot-1",
+  });
+  const reader = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    for (const a of attempts) {
+      const attempt = reader.get(a.attemptId)!;
+      expect(recoverDrainProof(attempt)).toEqual(a.attemptId === candidate.attemptId ? a.receipt : null);
+      expect(custody.getCustody(attempt)).toMatchObject({
+        attemptId: a.attemptId,
+        descriptorDigest: a.digest,
+        checkoutName: a.attemptId,
+        workspaceRoot,
+        custodyDisposition: "normal_success",
+        resultDigest,
+        drained: a.attemptId === candidate.attemptId,
+      });
+    }
+  } finally {
+    reader.close();
+    custody.close();
+  }
+  for (const a of attempts) reserve(a.attemptId);
+  expect(() => reserve("fresh-before-restart")).toThrow("Review diagnostic capacity exhausted");
+  const restarted = await restart(f, { recoverDrainProof });
+  expect(JSON.parse(await readFile(diagnosticPath(candidate.attemptId), "utf8"))).toMatchObject({
+    schemaVersion: 1,
+    outcome: "interrupted",
+    recoveredDuringCleanup: true,
+  });
+  await expect(lstat(producerPath(candidate.attemptId))).rejects.toThrow();
+  for (const a of attempts.slice(1)) {
+    expect(JSON.parse(await readFile(diagnosticPath(a.attemptId), "utf8"))).toMatchObject({ outcome: "running" });
+    expect((await lstat(producerPath(a.attemptId))).isDirectory()).toBe(true);
+    expect(await Bun.file(join(producerPath(a.attemptId), "execution.json")).exists()).toBe(true);
+  }
+  const fresh = reserve("regular-after-restart");
+  fresh.finish("completed");
+  expect(JSON.parse(await readFile(fresh.path, "utf8"))).toMatchObject({ outcome: "completed" });
+  expect(await Bun.file(fresh.executionPath).exists()).toBeFalse();
+  for (const a of attempts) {
+    expect(await readFile(join(workspaceRoot, a.attemptId, "held.txt"), "utf8")).toBe(a.attemptId);
+    expect(await readFile(join(workspaceRoot, a.attemptId, ".git", agentWorktreeMarkerName), "utf8")).toBe(
+      agentWorktreeMarker(a.descriptor.environmentId, a.attemptId, a.digest),
+    );
+    expect((await lstat(join(f.runtimeRoot, "evidence", a.attemptId))).isDirectory()).toBe(true);
+  }
+  for (const a of attempts.slice(1)) {
+    expect(JSON.parse(await readFile(diagnosticPath(a.attemptId), "utf8"))).toMatchObject({ outcome: "running" });
+  }
+  await restarted.close();
+  const journalDb = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+  try {
+    for (const a of attempts) {
+      const row = journalDb
+        .query<{ state: string; result_json: string; result_digest: string }, [string]>(
+          "SELECT state, result_json, result_digest FROM agent_attempts WHERE attempt_id=?",
+        )
+        .get(a.attemptId)!;
+      expect(row.state).toBe("drained");
+      expect(row.result_digest).toBe(resultDigest);
+      expect(JSON.parse(row.result_json)).toEqual(result);
+    }
+  } finally {
+    journalDb.close();
+  }
+  const custodyDb = new Database(join(f.runtimeRoot, "worktree-custody.sqlite"), { readonly: true });
+  try {
+    for (const a of attempts) {
+      expect(
+        custodyDb
+          .query("SELECT state, custody_disposition, result_digest FROM worktrees WHERE attempt_id=?")
+          .get(a.attemptId),
+      ).toEqual({ state: "HELD", custody_disposition: "normal_success", result_digest: resultDigest });
+    }
+  } finally {
+    custodyDb.close();
+  }
+});
+
+test("restart preserves an already completed host diagnostic and removes only its producer", async () => {
+  const { f, workspaceRoot, attempts, candidate, recoverDrainProof, reserve, diagnosticPath, producerPath } =
+    await heldDiagnosticRecoverySetup();
+  const custody = new AgentWorktreeCustody({
+    runtimeRoot: f.runtimeRoot,
+    environmentId: "ssh-1",
+    agentIncarnation: "boot-1",
+  });
+  const reader = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    for (const a of attempts) {
+      const attempt = reader.get(a.attemptId)!;
+      expect(recoverDrainProof(attempt)).toEqual(a.attemptId === candidate.attemptId ? a.receipt : null);
+      expect(custody.getCustody(attempt)).toMatchObject({
+        attemptId: a.attemptId,
+        descriptorDigest: a.digest,
+        checkoutName: a.attemptId,
+        workspaceRoot,
+        custodyDisposition: "normal_success",
+        drained: a.attemptId === candidate.attemptId,
+      });
+    }
+  } finally {
+    reader.close();
+    custody.close();
+  }
+  for (const a of attempts) reserve(a.attemptId);
+  expect(() => reserve("fresh-before-restart")).toThrow("Review diagnostic capacity exhausted");
+  const completedPath = diagnosticPath(candidate.attemptId);
+  const running = JSON.parse(await readFile(completedPath, "utf8")) as Record<string, unknown>;
+  expect(running.outcome).toBe("running");
+  const completedBytes = JSON.stringify({
+    ...running,
+    outcome: "completed",
+    updatedAt: Date.now(),
+    durationMs: 1,
+  });
+  await writeFile(completedPath, completedBytes, { mode: 0o600 });
+  expect((await lstat(producerPath(candidate.attemptId))).isDirectory()).toBe(true);
+  expect(await Bun.file(join(producerPath(candidate.attemptId), "execution.json")).exists()).toBe(true);
+  const restarted = await restart(f, { recoverDrainProof });
+  expect(await readFile(completedPath, "utf8")).toBe(completedBytes);
+  await expect(lstat(producerPath(candidate.attemptId))).rejects.toThrow();
+  for (const a of attempts.slice(1)) {
+    expect(JSON.parse(await readFile(diagnosticPath(a.attemptId), "utf8"))).toMatchObject({ outcome: "running" });
+    expect((await lstat(producerPath(a.attemptId))).isDirectory()).toBe(true);
+    expect(await Bun.file(join(producerPath(a.attemptId), "execution.json")).exists()).toBe(true);
+  }
+  for (const a of attempts) {
+    expect(await readFile(join(workspaceRoot, a.attemptId, "held.txt"), "utf8")).toBe(a.attemptId);
+    expect(await readFile(join(workspaceRoot, a.attemptId, ".git", agentWorktreeMarkerName), "utf8")).toBe(
+      agentWorktreeMarker(a.descriptor.environmentId, a.attemptId, a.digest),
+    );
+    expect((await lstat(join(f.runtimeRoot, "evidence", a.attemptId))).isDirectory()).toBe(true);
+  }
+  await restarted.close();
+}, 20_000);
+
+test("restart never blocks on or removes another candidate's FIFO marker", async () => {
+  const { f, workspaceRoot, attempts, candidate, recoverDrainProof, reserve, diagnosticPath, producerPath } =
+    await heldDiagnosticRecoverySetup([0, 1]);
+  const fifoCandidate = attempts[1]!;
+  const custody = new AgentWorktreeCustody({
+    runtimeRoot: f.runtimeRoot,
+    environmentId: "ssh-1",
+    agentIncarnation: "boot-1",
+  });
+  const reader = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    for (const [index, a] of attempts.entries()) {
+      const attempt = reader.get(a.attemptId)!;
+      expect(recoverDrainProof(attempt)).toEqual(index < 2 ? a.receipt : null);
+      expect(custody.getCustody(attempt)).toMatchObject({
+        attemptId: a.attemptId,
+        descriptorDigest: a.digest,
+        checkoutName: a.attemptId,
+        workspaceRoot,
+        custodyDisposition: "normal_success",
+        drained: index < 2,
+      });
+    }
+  } finally {
+    reader.close();
+    custody.close();
+  }
+  for (const a of attempts) reserve(a.attemptId);
+  expect(() => reserve("fresh-before-restart")).toThrow("Review diagnostic capacity exhausted");
+  const markerPath = join(workspaceRoot, fifoCandidate.attemptId, ".git", agentWorktreeMarkerName);
+  await rm(markerPath);
+  const created = Bun.spawnSync(["mkfifo", markerPath]);
+  expect(created.exitCode).toBe(0);
+  expect((await lstat(markerPath)).isFIFO()).toBe(true);
+  const statusPath = join(f.root, "fifo-writer.status");
+  let fifoWriter: ReturnType<typeof Bun.spawn> | undefined;
+  let restarted: Awaited<ReturnType<typeof restart>> | undefined;
+  try {
+    fifoWriter = await startBoundedFifoSafetyWriter(markerPath, statusPath);
+    restarted = await restart(f, { recoverDrainProof });
+    await Bun.sleep(50);
+    expect(await readFile(statusPath, "utf8")).not.toBe("connected");
+    expect((await lstat(markerPath)).isFIFO()).toBe(true);
+    expect(JSON.parse(await readFile(diagnosticPath(candidate.attemptId), "utf8"))).toMatchObject({
+      schemaVersion: 1,
+      outcome: "interrupted",
+      recoveredDuringCleanup: true,
+    });
+    await expect(lstat(producerPath(candidate.attemptId))).rejects.toThrow();
+    expect(JSON.parse(await readFile(diagnosticPath(fifoCandidate.attemptId), "utf8"))).toMatchObject({
+      outcome: "running",
+    });
+    expect((await lstat(producerPath(fifoCandidate.attemptId))).isDirectory()).toBe(true);
+    expect(await Bun.file(join(producerPath(fifoCandidate.attemptId), "execution.json")).exists()).toBe(true);
+    for (const a of attempts.slice(2)) {
+      expect(JSON.parse(await readFile(diagnosticPath(a.attemptId), "utf8"))).toMatchObject({ outcome: "running" });
+      expect((await lstat(producerPath(a.attemptId))).isDirectory()).toBe(true);
+      expect(await Bun.file(join(producerPath(a.attemptId), "execution.json")).exists()).toBe(true);
+    }
+    expect(await readFile(join(workspaceRoot, fifoCandidate.attemptId, "held.txt"), "utf8")).toBe(
+      fifoCandidate.attemptId,
+    );
+    expect((await lstat(join(f.runtimeRoot, "evidence", fifoCandidate.attemptId))).isDirectory()).toBe(true);
+  } finally {
+    if (fifoWriter?.exitCode === null) fifoWriter.kill("SIGKILL");
+    await fifoWriter?.exited;
+    await restarted?.close();
   }
 }, 20_000);
