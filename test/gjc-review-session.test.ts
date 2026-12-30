@@ -173,6 +173,13 @@ const expectedCandidateLedgerPolicy = {
   maxBytes: 4096,
 } as const;
 
+const expectedReviewPreviewPolicy = {
+  name: "review_preview",
+  description:
+    "Read-only diagnostic for the coordinator after the initial critic cohort. Before your first submission, check the actual v2 draft findings array through the single argument findingsJson, the JSON string of that array. When a conflict is reported, compare it against the original critic submissions; do not delete findings arbitrarily or fit them to the ledger. This preview is a diagnostic only, not a final judgment: final validation is still required, and it grants no approval, omission or restoration authority. At most 2 calls per session.",
+  limit: 2,
+} as const;
+
 test("#442 roster binds every candidate ledger field into the policy identity digest", () => {
   const binding = gjcReviewPolicyBinding();
   expect(binding).toHaveProperty("candidateLedgerPolicy", expectedCandidateLedgerPolicy);
@@ -183,6 +190,26 @@ test("#442 roster binds every candidate ledger field into the policy identity di
       ...binding,
       candidateLedgerPolicy: {
         ...expectedCandidateLedgerPolicy,
+        [field]: typeof value === "number" ? value + 1 : `${value}changed`,
+      },
+    };
+    expect(sha256Hex(canonicalizeJson(changed))).not.toBe(gjcReviewPolicyDigest());
+  }
+});
+
+test("#442 preview binds every review preview field into the policy identity digest", () => {
+  const binding = gjcReviewPolicyBinding();
+  expect(binding).toHaveProperty("reviewPreviewPolicy", expectedReviewPreviewPolicy);
+  expect(binding.reviewPreviewPolicy.name).toBe("review_preview");
+  expect(binding.reviewPreviewPolicy.limit).toBe(2);
+  expect(GJC_REVIEW_EXECUTION_POLICY.toolNames).not.toContain(expectedReviewPreviewPolicy.name);
+  expect(gjcReviewPolicyDigest()).toBe(sha256Hex(canonicalizeJson(binding)));
+  for (const field of ["name", "description", "limit"] as const) {
+    const value = expectedReviewPreviewPolicy[field];
+    const changed = {
+      ...binding,
+      reviewPreviewPolicy: {
+        ...expectedReviewPreviewPolicy,
         [field]: typeof value === "number" ? value + 1 : `${value}changed`,
       },
     };
@@ -201,6 +228,7 @@ test("binds analysis instructions, critic and protocol into canonical policy", (
     executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
     initialCriticTaskPolicy: INITIAL_CRITIC_TASK_POLICY,
     candidateLedgerPolicy: expectedCandidateLedgerPolicy,
+    reviewPreviewPolicy: expectedReviewPreviewPolicy,
   });
   expect(gjcReviewPolicyDigest()).toBe(sha256Hex(canonicalizeJson(gjcReviewPolicyBinding())));
   for (const field of ["description", "omittedTopLevelField", "requiredTaskField", "inheritContext"] as const) {

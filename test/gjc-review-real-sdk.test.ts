@@ -323,6 +323,25 @@ function taskWire(tools: unknown) {
   };
 }
 
+/** Tool names advertised in either protocol's request body. */
+function advertisedTools(tools: unknown): string[] {
+  const list = Array.isArray(tools) ? tools : [];
+  const names: string[] = [];
+  for (const value of list) {
+    if (!value || typeof value !== "object") continue;
+    const tool = value as Record<string, unknown>;
+    const fn = tool.function;
+    const name =
+      typeof tool.name === "string"
+        ? tool.name
+        : fn && typeof fn === "object" && typeof (fn as Record<string, unknown>).name === "string"
+          ? (fn as Record<string, unknown>).name
+          : undefined;
+    if (typeof name === "string") names.push(name);
+  }
+  return names;
+}
+
 /** The parts of a request the script reads, from either protocol's body. */
 function scriptedRequest(protocol: Protocol, body: Record<string, unknown>) {
   if (protocol === "codex") {
@@ -364,6 +383,7 @@ function startScriptedModel(
     critic: boolean;
     task?: ReturnType<typeof taskWire>;
     axis?: Axis;
+    tools: string[];
     system: string;
     users: string[];
     toolResults: string[];
@@ -391,6 +411,7 @@ function startScriptedModel(
         critic: isCritic,
         ...(axis && { axis }),
         ...(task && { task }),
+        tools: advertisedTools(body.tools),
         system,
         users,
         toolResults,
@@ -4801,6 +4822,182 @@ test.concurrent(
   },
   RUN_TIMEOUT,
 );
+
+// #442 preview: a read-only coordinator check of a draft findings array against
+// the candidate ledger. Both draft findings share only the sole A2 candidate's
+// citation, and neither is an exact draft finding owning that collision.
+const previewDraft = [
+  finding("  return a - b;", {
+    title: "draft reports a first defect at the shared citation",
+    explanation: "The draft reports one distinct defect at the shared citation.",
+    action: "Fix the first draft defect.",
+  }),
+  finding("  return a - b;", {
+    title: "draft reports a second defect at the shared citation",
+    explanation: "The draft reports another distinct defect at the shared citation.",
+    action: "Fix the second draft defect.",
+  }),
+];
+const previewCall: Turn = {
+  tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify(previewDraft) } }],
+};
+const previewRetainedCall: Turn = {
+  tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify([ledgerCandidate]) } }],
+};
+const previewThirdCall: Turn = {
+  tools: [
+    {
+      name: "review_preview",
+      arguments: {
+        findingsJson: JSON.stringify([
+          finding("  return a - b;", {
+            title: "draft reports a third defect at the shared citation",
+            explanation: "The third valid draft reports another distinct defect at the shared citation.",
+            action: "Fix the third draft defect.",
+          }),
+        ]),
+      },
+    },
+  ],
+};
+
+function previewCritic(hold: ReturnType<typeof safetyHold>): Critic {
+  return async (axis, toolResults) => {
+    if (axis === "A5") await hold.wait();
+    if (toolResults.length > 0) return submitted;
+    return submit({
+      findings: axis === "A2" ? [ledgerCandidate] : [],
+      coverage: { [axis]: "Scripted." },
+      limitations: [],
+    });
+  };
+}
+
+async function runPreviewReview(finalText: string, protocol: Protocol) {
+  const hold = safetyHold();
+  try {
+    return await runRealReview(
+      [initialTask, awaitCritics, previewCall, { text: finalText }],
+      previewCritic(hold),
+      (requests) => {
+        if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
+        return false;
+      },
+      undefined,
+      { protocol },
+    );
+  } finally {
+    hold.release();
+  }
+}
+
+/** Only the post-cohort coordinator advertises the read-only preview tool. */
+function expectPreviewAdvertising(result: RealReview): void {
+  const coordinator = result.requests.filter((request) => !request.critic);
+  expect(coordinator).toHaveLength(4);
+  expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3]);
+  for (const request of result.requests) {
+    const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 2;
+    if (lateCoordinator) expect(request.tools).toContain("review_preview");
+    else expect(request.tools).not.toContain("review_preview");
+  }
+  const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+  expect(previewResponse).toContain("Review preview only; final validation required.");
+  expect(previewResponse).toContain("A2:1 conflict=citationOnly");
+  expect(previewResponse).not.toContain("return a - b");
+}
+
+for (const protocol of ["completions", "codex"] as const) {
+  test.concurrent(
+    `#442 preview (${protocol}): the coordinator previews an unowned citation collision without source text and the canonical candidate still succeeds`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const result = await runPreviewReview(canonical, protocol);
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      expectPreviewAdvertising(result);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): an unresolved citation collision is still rejected after its preview`,
+    async () => {
+      const conflicting = analysis(previewDraft);
+      const result = await runPreviewReview(conflicting, protocol);
+      expectFailed(result, "Review candidate adjudication is incomplete or invalid", steered());
+      expect(result.snapshot.adjudication).toEqual({
+        overflow: false,
+        exact: false,
+        logical: false,
+        multiKey: true,
+        sameTitle: false,
+        missing: 0,
+        restoration: null,
+      });
+      expect(result.snapshot.adjudicationDetail).toEqual({ titleOnly: false, citationOnly: true, mixed: false });
+      expectPreviewAdvertising(result);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): a guessed pre-cohort call and a third post-cohort call return fixed refusals without leaking ledger or draft text`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const hold = safetyHold();
+      try {
+        const result = await runRealReview(
+          [
+            initialTask,
+            previewCall,
+            awaitCritics,
+            previewCall,
+            previewRetainedCall,
+            previewThirdCall,
+            { text: canonical },
+          ],
+          previewCritic(hold),
+          (requests) => {
+            if (requests.some((request) => !request.critic && request.toolResults.length === 2)) hold.release();
+            return false;
+          },
+          undefined,
+          { protocol },
+        );
+        expectAdmitted(result, 0, null, failures(), steered(), canonical);
+        expectNoAdjudicationReceipt(result);
+        const coordinator = result.requests.filter((request) => !request.critic);
+        expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+        for (const request of result.requests) {
+          const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 3;
+          expect(request.tools.includes("review_preview")).toBe(lateCoordinator);
+          if (lateCoordinator)
+            expectCandidateLedger(request.system, ["A2:1 axes=A2 severity=P1 blocking=true title=T1 citation=C1"]);
+          else expectCandidateLedger(request.system);
+        }
+        const toolResults = coordinator.at(-1)?.toolResults ?? [];
+        expect(toolResults.length === 6).toBe(true);
+        expect(
+          toolResults[1] ===
+            "Review preview is available only to the post-cohort coordinator after the initial critic cohort completes successfully.",
+        ).toBe(true);
+        expect(
+          toolResults[3] ===
+            ["Review preview only; final validation required.", "A2:1 conflict=citationOnly"].join("\n"),
+        ).toBe(true);
+        expect(
+          toolResults[4] ===
+            ["Review preview only; final validation required.", "A2:1 retained findingIndex=0"].join("\n"),
+        ).toBe(true);
+        expect(toolResults[5] === "Review preview unavailable.").toBe(true);
+      } finally {
+        hold.release();
+      }
+    },
+    RUN_TIMEOUT,
+  );
+}
 
 // #272-sdk: the fixture changes a caller that reaches an untouched failure site.
 const UNTOUCHED_SITE = "export function read(value: string | null): string {\n  return value!.trim();\n}\n";

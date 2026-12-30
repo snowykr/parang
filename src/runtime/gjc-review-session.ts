@@ -24,6 +24,7 @@ import {
   GJC_REVIEW_EXECUTION_POLICY,
   INITIAL_CRITIC_TASK_POLICY,
   REVIEW_CONFIG_EXIT_CODE,
+  REVIEW_PREVIEW_POLICY,
 } from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
@@ -124,6 +125,7 @@ export function gjcReviewPolicyBinding() {
     executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
     initialCriticTaskPolicy: INITIAL_CRITIC_TASK_POLICY,
     candidateLedgerPolicy: CANDIDATE_LEDGER_POLICY,
+    reviewPreviewPolicy: REVIEW_PREVIEW_POLICY,
   });
 }
 export function gjcReviewPolicyDigest(): string {

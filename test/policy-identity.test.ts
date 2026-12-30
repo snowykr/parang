@@ -45,6 +45,7 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
     "initialCriticTaskPolicy",
     "promptDigest",
     "protocol",
+    "reviewPreviewPolicy",
   ]);
   const canonicalPolicy = canonicalizeJson({
     repository: {

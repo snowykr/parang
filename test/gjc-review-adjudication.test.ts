@@ -560,6 +560,277 @@ test("#442: the 4096-byte limit omits the entire ledger, not just the overflowin
   expect(ledger.candidateDispositions(["A6:1"])).toHaveLength(1);
 });
 
+function expectPreviewUnavailable(
+  ledger: ReviewAdjudicationLedger,
+  findingsJson: string,
+  forbidden: readonly string[],
+): void {
+  const output = ledger.previewFindings(findingsJson);
+  expect(output === "Review preview unavailable.").toBe(true);
+  expect(output.includes(secret)).toBe(false);
+  for (const value of forbidden) expect(output.includes(value)).toBe(false);
+}
+
+test("#442 preview: retained candidate rows use zero-based draft finding indexes after the fixed first line", () => {
+  const first = finding({
+    title: "first preview candidate",
+    explanation: "The first candidate reports a subtraction.",
+    action: "Return the sum for the first candidate.",
+    evidence: { ...baseFinding.evidence, path: "src/first-preview.ts" },
+  });
+  const second = finding({
+    title: "second preview candidate",
+    explanation: "The second candidate reports another subtraction.",
+    action: "Return the sum for the second candidate.",
+    evidence: { ...baseFinding.evidence, path: "src/second-preview.ts" },
+  });
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([first, second])));
+  const output = ledger.previewFindings(JSON.stringify([second, first]));
+  expect(output.split("\n")[0]).toBe("Review preview only; final validation required.");
+  const expected = [
+    "Review preview only; final validation required.",
+    "A2:1 retained findingIndex=1",
+    "A2:2 retained findingIndex=0",
+  ].join("\n");
+  expect(output === expected).toBe(true);
+  expect(output.includes(secret)).toBe(false);
+  expect(output.includes("src/")).toBe(false);
+  expect(/[a-f0-9]{64}/i.test(output)).toBe(false);
+});
+
+test("#442 preview: downgraded and omitted candidates report fixed dispositions without changing status", () => {
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([finding()])));
+  const omittedAnalysis = analysis([], "APPROVED");
+  const downgradedAnalysis = analysis([finding({ severity: "P2", blocking: false })], "APPROVED");
+  const beforeOmitted = ledger.status(omittedAnalysis);
+  const beforeDowngraded = ledger.status(downgradedAnalysis);
+  expect(beforeOmitted).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:1"],
+  });
+  expect(beforeDowngraded).toEqual(beforeOmitted);
+
+  const downgraded = ledger.previewFindings(JSON.stringify([finding({ severity: "P2", blocking: false })]));
+  expect(
+    downgraded === ["Review preview only; final validation required.", "A2:1 downgraded findingIndex=0"].join("\n"),
+  ).toBe(true);
+  const omitted = ledger.previewFindings("[]");
+  expect(omitted === ["Review preview only; final validation required.", "A2:1 omitted"].join("\n")).toBe(true);
+
+  expect(ledger.status(omittedAnalysis)).toEqual(beforeOmitted);
+  expect(ledger.status(downgradedAnalysis)).toEqual(beforeDowngraded);
+  expect(() => ledger.assertAdjudicated(omittedAnalysis)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  expect(() => ledger.assertAdjudicated(downgradedAnalysis)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442 preview: a canonical retained draft is not approval evidence and leaves real status unchanged", () => {
+  const evidence = { ...baseFinding.evidence, path: `src/${secret}.ts`, quote: `quote ${secret}` };
+  const candidate = finding({
+    title: `Title ${secret}`,
+    explanation: `Explanation ${secret}`,
+    action: `Action ${secret}`,
+    evidence,
+    attribution: {
+      ...baseFinding.attribution,
+      anchors: [{ ...baseFinding.attribution.anchors[0]!, path: evidence.path, quote: evidence.quote }],
+    },
+  });
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([candidate])));
+  const canonical = analysis([candidate]);
+  const omitted = analysis([], "APPROVED");
+  const downgraded = analysis([finding({ ...candidate, severity: "P2", blocking: false })], "APPROVED");
+  const beforeCanonical = ledger.status(canonical);
+  const beforeOmitted = ledger.status(omitted);
+  const beforeDowngraded = ledger.status(downgraded);
+  expect(beforeCanonical).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(beforeOmitted).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:1"],
+  });
+
+  const output = ledger.previewFindings(JSON.stringify([candidate]));
+  expect(
+    output === ["Review preview only; final validation required.", "A2:1 retained findingIndex=0"].join("\n"),
+  ).toBe(true);
+  expect(output.includes(secret)).toBe(false);
+  expect(output.includes(evidence.path)).toBe(false);
+  expect(output.includes("quote")).toBe(false);
+  expect(/[a-f0-9]{64}/i.test(output)).toBe(false);
+
+  expect(ledger.status(canonical)).toEqual(beforeCanonical);
+  expect(ledger.status(omitted)).toEqual(beforeOmitted);
+  expect(ledger.status(downgraded)).toEqual(beforeDowngraded);
+  expect(() => ledger.assertAdjudicated(canonical)).not.toThrow();
+  expect(() => ledger.assertAdjudicated(omitted)).toThrow(REVIEW_ADJUDICATION_ERROR);
+  expect(() => ledger.assertAdjudicated(downgraded)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442 preview: citation-only collision renders conflict=citationOnly and leaves matching results unchanged", () => {
+  const sharedEvidence = { ...baseFinding.evidence, path: `src/${secret}.ts`, quote: `quote ${secret}` };
+  const attribution = {
+    ...baseFinding.attribution,
+    anchors: [{ ...baseFinding.attribution.anchors[0]!, path: sharedEvidence.path, quote: sharedEvidence.quote }],
+  };
+  const candidate = finding({
+    title: `Candidate ${secret}`,
+    explanation: `Explanation ${secret}`,
+    action: `Action ${secret}`,
+    evidence: sharedEvidence,
+    attribution,
+  });
+  const draftA = finding({
+    title: `Draft A ${secret}`,
+    explanation: "The first draft finding shares only the candidate citation.",
+    action: "Fix the first draft finding.",
+    evidence: sharedEvidence,
+    attribution,
+  });
+  const draftB = finding({
+    title: `Draft B ${secret}`,
+    explanation: "The second draft finding shares only the candidate citation.",
+    action: "Fix the second draft finding.",
+    evidence: sharedEvidence,
+    attribution,
+  });
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([candidate])));
+  const canonical = analysis([candidate]);
+  const conflicted = analysis([draftA, draftB]);
+  const beforeCanonical = ledger.status(canonical);
+  const beforeConflicted = ledger.status(conflicted);
+  const beforeLedger = ledger.candidateLedger();
+  expect(beforeCanonical.satisfied).toBe(true);
+  expect(beforeConflicted).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  const beforeCanonicalPreview = ledger.previewFindings(JSON.stringify([candidate]));
+
+  const output = ledger.previewFindings(JSON.stringify([draftA, draftB]));
+  expect(output.split("\n")[0]).toBe("Review preview only; final validation required.");
+  expect(output === ["Review preview only; final validation required.", "A2:1 conflict=citationOnly"].join("\n")).toBe(
+    true,
+  );
+  expect(output.includes(secret)).toBe(false);
+  expect(output.includes("src/")).toBe(false);
+  expect(output.includes("quote")).toBe(false);
+  expect(/[a-f0-9]{64}/i.test(output)).toBe(false);
+
+  expect(ledger.status(canonical)).toEqual(beforeCanonical);
+  expect(ledger.status(conflicted)).toEqual(beforeConflicted);
+  expect(ledger.candidateLedger()).toBe(beforeLedger);
+  expect(ledger.previewFindings(JSON.stringify([candidate]))).toBe(beforeCanonicalPreview);
+  expect(ledger.previewFindings(JSON.stringify([draftA, draftB]))).toBe(output);
+  expect(() => ledger.assertAdjudicated(canonical)).not.toThrow();
+  expect(() => ledger.assertAdjudicated(conflicted)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442 preview: an exact duplicate draft finding renders conflict=exact", () => {
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([finding()])));
+  const output = ledger.previewFindings(JSON.stringify([finding(), finding()]));
+  expect(output === ["Review preview only; final validation required.", "A2:1 conflict=exact"].join("\n")).toBe(true);
+});
+
+test("#442 preview: more than 30 draft findings are rejected without leaking text or state", () => {
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([finding()])));
+  const beforeLedger = ledger.candidateLedger();
+  const beforeStatus = ledger.status(analysis([finding()]));
+  const leakedPath = `src/${secret}/draft.ts`;
+  const thirty = Array.from({ length: 30 }, (_, index) =>
+    finding({
+      title: `Draft boundary ${index}`,
+      explanation: `The draft boundary finding ${index} is independent.`,
+      action: `Fix the draft boundary finding ${index}.`,
+      evidence: {
+        ...baseFinding.evidence,
+        path: `src/draft-boundary-${index}.ts`,
+        quote: `draft boundary quote ${index}`,
+      },
+    }),
+  );
+  const accepted = ledger.previewFindings(JSON.stringify(thirty));
+  expect(accepted === ["Review preview only; final validation required.", "A2:1 omitted"].join("\n")).toBe(true);
+
+  const tooMany = Array.from({ length: 31 }, (_, index) =>
+    finding({
+      title: index === 0 ? `Draft secret ${secret}` : `Draft over ${index}`,
+      explanation: `The oversized draft finding ${index} is independent.`,
+      action: `Fix the oversized draft finding ${index}.`,
+      evidence: {
+        ...baseFinding.evidence,
+        path: index === 0 ? leakedPath : `src/draft-over-${index}.ts`,
+        quote: index === 0 ? `quote ${secret}` : `draft over quote ${index}`,
+      },
+    }),
+  );
+  expectPreviewUnavailable(ledger, JSON.stringify(tooMany), [leakedPath, "src/", "Draft secret", secret]);
+  expect(ledger.candidateLedger()).toBe(beforeLedger);
+  expect(ledger.status(analysis([finding()]))).toEqual(beforeStatus);
+});
+
+test("#442 preview: malformed JSON and non-array payloads are unavailable without echoing raw input", () => {
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([finding()])));
+  const leakedPath = `src/${secret}/leak.ts`;
+  const cases: readonly { readonly raw: string; readonly forbidden: readonly string[] }[] = [
+    {
+      raw: `[{"title":"${secret}","evidence":{"path":"${leakedPath}"`,
+      forbidden: [secret, leakedPath, "evidence"],
+    },
+    { raw: "", forbidden: ["src/"] },
+    { raw: "   ", forbidden: ["src/"] },
+    { raw: "null", forbidden: [] },
+    { raw: JSON.stringify({ findings: [finding()], secret }), forbidden: [secret, "findings"] },
+    { raw: JSON.stringify(`top ${secret}`), forbidden: [secret, "top"] },
+  ];
+  const beforeLedger = ledger.candidateLedger();
+  for (const item of cases) expectPreviewUnavailable(ledger, item.raw, item.forbidden);
+  expect(ledger.candidateLedger()).toBe(beforeLedger);
+});
+
+test("#442 preview: invalid findings are rejected without leaking text, path, secret or ledger state", () => {
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([finding()])));
+  const leakedPath = `src/${secret}/invalid.ts`;
+  const invalidDrafts: readonly unknown[] = [
+    [{ ...finding(), title: "   ", evidence: { ...baseFinding.evidence, path: leakedPath } }],
+    [{ ...finding(), title: `title ${secret}`, axes: [] }],
+    [{ ...finding(), explanation: "", evidence: { ...baseFinding.evidence, path: leakedPath } }],
+    [{ ...finding(), severity: "P4", evidence: { ...baseFinding.evidence, path: leakedPath } }],
+    [{ ...finding(), blocking: "yes", evidence: { ...baseFinding.evidence, path: leakedPath } }],
+    [{ ...finding(), axes: ["A7"], evidence: { ...baseFinding.evidence, path: leakedPath } }],
+    [{ ...finding(), evidence: { ...baseFinding.evidence, path: "../escape.ts", quote: `quote ${secret}` } }],
+    [{ ...finding(), evidence: { ...baseFinding.evidence, quote: "   " } }],
+    [{ ...finding(), evidence: { ...baseFinding.evidence, startLine: 0 } }],
+    [finding(), { ...finding(), title: "   ", evidence: { ...baseFinding.evidence, path: leakedPath } }],
+    [null],
+    [`string ${secret}`],
+  ];
+  const beforeLedger = ledger.candidateLedger();
+  const beforeStatus = ledger.status(analysis([finding()]));
+  for (const draft of invalidDrafts) {
+    expectPreviewUnavailable(ledger, JSON.stringify(draft), [leakedPath, "src/", "../escape.ts", "P4"]);
+  }
+  expect(ledger.candidateLedger()).toBe(beforeLedger);
+  expect(ledger.status(analysis([finding()]))).toEqual(beforeStatus);
+});
+
 test("candidate keys use the final accepted axis submission's 1-based finding ordinal", () => {
   const minor = finding({
     title: "minor wording",

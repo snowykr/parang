@@ -810,6 +810,12 @@ export class ReviewCriticEvidence {
     return this.initialComplete && !this.failed ? this.adjudication.candidateLedger() : undefined;
   }
 
+  /** Read-only draft preview; unavailable until the initial cohort completes and while rejected. */
+  previewFindings(findingsJson: string): string | undefined {
+    if (this.initialCohortPending() || this.failed) return undefined;
+    return this.adjudication.previewFindings(findingsJson);
+  }
+
   candidateDispositions(requested: readonly string[]): readonly ReviewCandidateDisposition[] {
     return this.adjudication.candidateDispositions(requested);
   }

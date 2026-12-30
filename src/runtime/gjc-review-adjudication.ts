@@ -716,11 +716,13 @@ const SYNTHETIC_AXES = {
   A5: { coverage: "Checked." },
   A6: { coverage: "Checked." },
 };
-const PARSER_FINDING_BATCH = 30;
+const MAX_PARSED_FINDINGS = 30;
+const MAX_PREVIEW_INPUT_BYTES = 65_536;
+const REVIEW_PREVIEW_HEADER = "Review preview only; final validation required.";
+const REVIEW_PREVIEW_FAILURE = "Review preview unavailable.";
 
-/** Reuses the final analysis parser's v2 structure and finding validation. */
-function parserAccepts(findings: readonly unknown[], limitations: readonly unknown[]): boolean {
-  const payload = {
+function syntheticCriticPayload(findings: readonly unknown[], limitations: readonly unknown[]) {
+  return {
     schemaVersion: 2,
     headSha: SYNTHETIC_HEAD,
     baseSha: SYNTHETIC_BASE,
@@ -730,12 +732,38 @@ function parserAccepts(findings: readonly unknown[], limitations: readonly unkno
     limitations,
     axes: SYNTHETIC_AXES,
   };
+}
+
+function syntheticCriticJson(findings: readonly unknown[], limitations: readonly unknown[]): string {
+  return JSON.stringify(syntheticCriticPayload(findings, limitations));
+}
+
+/** Reuses the final analysis parser's v2 structure and finding validation. */
+function parserAccepts(findings: readonly unknown[], limitations: readonly unknown[]): boolean {
   try {
-    parseNativeReviewAnalysis(JSON.stringify(payload), SYNTHETIC_HEAD, SYNTHETIC_BASE);
+    parseNativeReviewAnalysis(syntheticCriticJson(findings, limitations), SYNTHETIC_HEAD, SYNTHETIC_BASE);
     return true;
   } catch (error) {
     if (error instanceof ReviewResultError) return false;
     throw error;
+  }
+}
+
+function previewAnalysis(findingsJson: string): NativeReviewAnalysis | undefined {
+  if (typeof findingsJson !== "string") return undefined;
+  const bytes = Buffer.byteLength(findingsJson, "utf8");
+  if (bytes < 1 || bytes > MAX_PREVIEW_INPUT_BYTES) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(findingsJson) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed) || parsed.length > MAX_PARSED_FINDINGS) return undefined;
+  try {
+    return parseNativeReviewAnalysis(syntheticCriticJson(parsed, []), SYNTHETIC_HEAD, SYNTHETIC_BASE);
+  } catch {
+    return undefined;
   }
 }
 
@@ -762,8 +790,8 @@ function validCriticSubmissionBody(
   if (!Array.isArray(findings)) return false;
   const limitations = body.limitations === undefined ? [] : body.limitations;
   if (!Array.isArray(limitations) || !parserAccepts([], limitations)) return false;
-  for (let start = 0; start < findings.length; start += PARSER_FINDING_BATCH) {
-    if (!parserAccepts(findings.slice(start, start + PARSER_FINDING_BATCH), [])) return false;
+  for (let start = 0; start < findings.length; start += MAX_PARSED_FINDINGS) {
+    if (!parserAccepts(findings.slice(start, start + MAX_PARSED_FINDINGS), [])) return false;
   }
   return true;
 }
@@ -1544,6 +1572,39 @@ export class ReviewAdjudicationLedger {
     if (outcomes.size !== 1) return undefined;
     const [outcome] = outcomes;
     return outcome === "refuted" || outcome === "confirmed" ? outcome : undefined;
+  }
+
+  /**
+   * Read-only preview of draft findings against admitted candidates. It reuses
+   * the same match resolution but never adjudicates, registers or mutates state.
+   */
+  previewFindings(findingsJson: string): string {
+    if (this.overflow) return REVIEW_PREVIEW_FAILURE;
+    const analysis = previewAnalysis(findingsJson);
+    if (analysis === undefined) return REVIEW_PREVIEW_FAILURE;
+    const { findings, matches } = this.resolveMatches(analysis);
+    const lines: string[] = [REVIEW_PREVIEW_HEADER];
+    for (const [candidateIndex, candidate] of this.candidates.entries()) {
+      if (!/^A[1-6]:[1-9][0-9]*$/.test(candidate.candidate)) return REVIEW_PREVIEW_FAILURE;
+      const match = matches[candidateIndex];
+      if (match === undefined) return REVIEW_PREVIEW_FAILURE;
+      if (match.kind === "retained") {
+        const finding = findings[match.findingIndex];
+        if (finding === undefined) return REVIEW_PREVIEW_FAILURE;
+        lines.push(
+          dispositionDowngraded(candidate, finding)
+            ? `${candidate.candidate} downgraded findingIndex=${match.findingIndex}`
+            : `${candidate.candidate} retained findingIndex=${match.findingIndex}`,
+        );
+      } else if (match.kind === "conflicted") {
+        const reason = match.reason === "multiKey" ? match.collision : match.reason;
+        lines.push(`${candidate.candidate} conflict=${reason}`);
+      } else {
+        lines.push(`${candidate.candidate} omitted`);
+      }
+    }
+    const preview = lines.join("\n");
+    return Buffer.byteLength(preview, "utf8") <= CANDIDATE_LEDGER_POLICY.maxBytes ? preview : REVIEW_PREVIEW_FAILURE;
   }
 
   /** Render the entire merged ledger or nothing. Group numbers are local to this view. */
