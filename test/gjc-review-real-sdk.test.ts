@@ -4873,7 +4873,12 @@ function previewCritic(hold: ReturnType<typeof safetyHold>): Critic {
   };
 }
 
-async function runPreviewReview(finalText: string, protocol: Protocol, preview: Turn = previewCall) {
+async function runPreviewReview(
+  finalText: string,
+  protocol: Protocol,
+  preview: Turn = previewCall,
+  options: Pick<RunOptions, "fixtureFiles"> = {},
+) {
   const hold = safetyHold();
   try {
     return await runRealReview(
@@ -4884,12 +4889,20 @@ async function runPreviewReview(finalText: string, protocol: Protocol, preview: 
         return false;
       },
       undefined,
-      { protocol },
+      { protocol, ...options },
     );
   } finally {
     hold.release();
   }
 }
+
+// The checkout's `.cursor/settings.json` is merged into the project settings
+// layer, where repeatToolDescriptions makes the SDK render each tool as a
+// `<tool>` block in the coordinator system prompt.
+const REPEATED_TOOL_DESCRIPTIONS_SETTINGS = '{"repeatToolDescriptions": true}\n';
+const REPEATED_TOOL_DESCRIPTIONS_FIXTURE: NonNullable<RunOptions["fixtureFiles"]> = {
+  base: { ".cursor/settings.json": REPEATED_TOOL_DESCRIPTIONS_SETTINGS },
+};
 
 /** Only the post-cohort coordinator advertises the read-only preview tool. */
 function expectPreviewAvailability(result: RealReview) {
@@ -4907,12 +4920,13 @@ function expectPreviewAvailability(result: RealReview) {
   return coordinator;
 }
 
-function expectPreviewAdvertising(result: RealReview): void {
+function expectPreviewAdvertising(result: RealReview) {
   const coordinator = expectPreviewAvailability(result);
   const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
   expect(previewResponse).toContain("Review preview only; final validation required.");
   expect(previewResponse).toContain("A2:1 conflict=citationOnly");
   expect(previewResponse).not.toContain("return a - b");
+  return coordinator;
 }
 
 for (const protocol of ["completions", "codex"] as const) {
@@ -5031,6 +5045,32 @@ for (const protocol of ["completions", "codex"] as const) {
         expect(toolResults[5] === "Review preview unavailable.").toBe(true);
       } finally {
         hold.release();
+      }
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): checkout repeatToolDescriptions hides preview instructions from the initial coordinator and renders them after the cohort`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const result = await runPreviewReview(canonical, protocol, previewCall, {
+        fixtureFiles: REPEATED_TOOL_DESCRIPTIONS_FIXTURE,
+      });
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = expectPreviewAdvertising(result);
+      for (const early of coordinator.slice(0, 2)) {
+        // The setting reached the SDK: other tools keep their repeated descriptions.
+        expect(early.system).toContain("<tool name=");
+        expect(early.system).not.toContain("review_preview");
+        expect(early.system).not.toContain("Read-only diagnostic for the coordinator");
+      }
+      for (const late of coordinator.slice(2)) {
+        expect(late.system).toContain(
+          '<tool name="review_preview" internal-name="review_preview" label="Review Preview">',
+        );
+        expect(late.system).toContain("Read-only diagnostic for the coordinator after the initial critic cohort.");
       }
     },
     RUN_TIMEOUT,

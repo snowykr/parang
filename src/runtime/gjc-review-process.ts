@@ -301,6 +301,7 @@ function advertiseIndependentCritics(tool: Tool): Tool {
 const REVIEW_PREVIEW_UNAVAILABLE = "Review preview unavailable.";
 const REVIEW_PREVIEW_LABEL = "Review Preview";
 const REVIEW_PREVIEW_INVENTORY_ROW = `- ${REVIEW_PREVIEW_LABEL}: \`${REVIEW_PREVIEW_POLICY.name}\``;
+const REVIEW_PREVIEW_TOOL_BLOCK_OPEN = `<tool name="${REVIEW_PREVIEW_POLICY.name}" internal-name="${REVIEW_PREVIEW_POLICY.name}" label="${REVIEW_PREVIEW_LABEL}">`;
 const REVIEW_PREVIEW_INTENT_FIELD = "_i";
 
 const REVIEW_PREVIEW_PARAMETERS = {
@@ -337,12 +338,14 @@ function reviewPreviewRawArgumentsValid(rawArgs: unknown, hasIntent: boolean): b
   );
 }
 
-// The SDK generates one inventory row from the registered custom tool; remove
-// only that row while the tool is gated off, leaving every other system block
-// and user prompt untouched.
+// The SDK generates one inventory row, or one detailed tool block when
+// repeatToolDescriptions is enabled, from the registered custom tool; remove
+// only that row or block while the tool is gated off, leaving every other
+// system block and user prompt untouched.
 function withoutReviewPreviewInventory(systemPrompt: readonly string[]): string[] {
   return systemPrompt.map((block) => {
     let inInventory = false;
+    let inReviewPreviewToolBlock = false;
     return block
       .split("\n")
       .filter((line) => {
@@ -352,9 +355,20 @@ function withoutReviewPreviewInventory(systemPrompt: readonly string[]): string[
         }
         if (line === "</inventory>") {
           inInventory = false;
+          inReviewPreviewToolBlock = false;
           return true;
         }
-        return !inInventory || line !== REVIEW_PREVIEW_INVENTORY_ROW;
+        if (!inInventory) return true;
+        if (inReviewPreviewToolBlock) {
+          if (line === "</tool>") inReviewPreviewToolBlock = false;
+          return false;
+        }
+        if (line === REVIEW_PREVIEW_INVENTORY_ROW) return false;
+        if (line === REVIEW_PREVIEW_TOOL_BLOCK_OPEN) {
+          inReviewPreviewToolBlock = true;
+          return false;
+        }
+        return true;
       })
       .join("\n");
   });
