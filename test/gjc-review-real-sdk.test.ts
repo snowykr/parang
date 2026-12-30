@@ -657,10 +657,17 @@ async function runRealReviewInSlot(
         import.meta.url,
       ),
     );
+    const childEnv = { ...process.env };
+    if (options.strictToolSchemas) {
+      delete childEnv.PI_NO_INTENT;
+      delete childEnv.GJC_NO_INTENT;
+      delete childEnv.GJC_NO_STRICT;
+      delete childEnv.PI_NO_STRICT;
+    }
     const child = Bun.spawn([process.execPath, processModule, preset, checkout, attributionMetadata], {
       cwd: checkout,
       env: {
-        ...process.env,
+        ...childEnv,
         HOME: root,
         GJC_CODING_AGENT_DIR: agentDir,
         GIT_CONFIG_NOSYSTEM: "1",
