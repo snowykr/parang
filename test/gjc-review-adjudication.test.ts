@@ -1,7 +1,11 @@
 import { expect, test } from "bun:test";
 import { inspect } from "node:util";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
-import type { NativeReviewAnalysis } from "../src/review/analysis.js";
+import {
+  checkNativeReviewAnalysis,
+  type NativeReviewAnalysis,
+  parseNativeReviewAnalysis,
+} from "../src/review/analysis.js";
 import type { AttributionIndependentEvidence } from "../src/review/attribution.js";
 import { checkAdjudicationRestoration } from "../src/review/attribution-gate.js";
 import {
@@ -827,6 +831,44 @@ test("#442 preview: invalid findings are rejected without leaking text, path, se
   for (const draft of invalidDrafts) {
     expectPreviewUnavailable(ledger, JSON.stringify(draft), [leakedPath, "src/", "../escape.ts", "P4"]);
   }
+  expect(ledger.candidateLedger()).toBe(beforeLedger);
+  expect(ledger.status(analysis([finding()]))).toEqual(beforeStatus);
+});
+
+test("#442 preview: a host-valid hostConfirmation draft is rejected by the model-only parser and previews as unavailable", () => {
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([finding()])));
+  const leakedPath = `src/${secret}/host-confirmation.ts`;
+  const hostConfirmation: readonly AttributionIndependentEvidence[] = [
+    { revision: "head", path: leakedPath, startLine: 2, endLine: 2, quote: `quote ${secret}` },
+  ];
+  const draft = { ...finding(), hostConfirmation };
+  const synthetic = {
+    schemaVersion: 2,
+    headSha: "0".repeat(40),
+    baseSha: "1".repeat(40),
+    summary: "Critic submission validation.",
+    findings: [draft],
+    verification: [],
+    limitations: [],
+    axes: {
+      A1: { coverage: "Checked." },
+      A2: { coverage: "Checked." },
+      A3: { coverage: "Checked." },
+      A4: { coverage: "Checked." },
+      A5: { coverage: "Checked." },
+      A6: { coverage: "Checked." },
+    },
+  };
+  const serialized = JSON.stringify(synthetic);
+  expect(parseNativeReviewAnalysis(serialized, "0".repeat(40), "1".repeat(40)).findings[0]?.hostConfirmation).toEqual(
+    hostConfirmation,
+  );
+  expect("error" in checkNativeReviewAnalysis(serialized, "0".repeat(40), "1".repeat(40))).toBe(true);
+
+  const beforeLedger = ledger.candidateLedger();
+  const beforeStatus = ledger.status(analysis([finding()]));
+  expectPreviewUnavailable(ledger, JSON.stringify([draft]), [leakedPath, "src/", secret, "hostConfirmation"]);
   expect(ledger.candidateLedger()).toBe(beforeLedger);
   expect(ledger.status(analysis([finding()]))).toEqual(beforeStatus);
 });

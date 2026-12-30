@@ -9,7 +9,16 @@ import type { ParangConfig } from "../src/config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import {
+  CANDIDATE_LEDGER_POLICY,
+  GJC_REVIEW_EXECUTION_POLICY,
+  INITIAL_CRITIC_TASK_POLICY,
+  REVIEW_PREVIEW_POLICY,
+} from "../src/runtime/gjc-review-policy.js";
+import {
+  GJC_REVIEW_CRITIC,
+  GJC_REVIEW_PROMPT,
   GJC_REVIEW_PROMPT_DIGEST,
+  GJC_REVIEW_PROTOCOL,
   gjcReviewPolicyBinding,
   gjcReviewPolicyDigest,
 } from "../src/runtime/gjc-review-session.js";
@@ -67,6 +76,61 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
   const retiredPolicy = JSON.parse(canonicalPolicy);
   retiredPolicy.repository.commentOnSelfReview = true;
   expect(policyReviewConfigId(repository, "github.com")).not.toBe(sha256Hex(canonicalizeJson(retiredPolicy)));
+
+  const independentPromptDigest = sha256Hex(
+    canonicalizeJson({
+      critic: GJC_REVIEW_CRITIC,
+      analysis: GJC_REVIEW_PROMPT,
+      protocol: GJC_REVIEW_PROTOCOL,
+    }),
+  );
+  expect(GJC_REVIEW_PROMPT_DIGEST).toBe(independentPromptDigest);
+  const independentBinding = {
+    protocol: GJC_REVIEW_PROTOCOL,
+    promptDigest: independentPromptDigest,
+    executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
+    initialCriticTaskPolicy: INITIAL_CRITIC_TASK_POLICY,
+    candidateLedgerPolicy: CANDIDATE_LEDGER_POLICY,
+    reviewPreviewPolicy: REVIEW_PREVIEW_POLICY,
+  };
+  expect(binding).toEqual(independentBinding);
+  const independentDigest = sha256Hex(canonicalizeJson(independentBinding as unknown as JsonValue));
+  expect(gjcReviewPolicyDigest()).toBe(independentDigest);
+  const { reviewPreviewPolicy: _reviewPreviewPolicy, ...bindingWithoutPreview } = independentBinding;
+  const digestWithoutPreview = sha256Hex(canonicalizeJson(bindingWithoutPreview as unknown as JsonValue));
+  expect(independentDigest).not.toBe(digestWithoutPreview);
+  expect(gjcReviewPolicyDigest()).not.toBe(digestWithoutPreview);
+
+  const independentlyStructuredPolicy = canonicalizeJson({
+    repository: {
+      ...repository,
+      requirePassedCi: true,
+      requiredCiChecks: [],
+      ciSource: "rest_check_runs",
+      ciObservationContract: "pr-rollup-v3",
+    },
+    githubHost: "github.com",
+    reviewPolicy: {
+      policyBinding: independentBinding,
+      policyBindingDigest: independentDigest,
+    },
+  } as unknown as JsonValue);
+  expect(policyReviewConfigId(repository, "github.com")).toBe(sha256Hex(independentlyStructuredPolicy));
+  const policyWithoutPreview = canonicalizeJson({
+    repository: {
+      ...repository,
+      requirePassedCi: true,
+      requiredCiChecks: [],
+      ciSource: "rest_check_runs",
+      ciObservationContract: "pr-rollup-v3",
+    },
+    githubHost: "github.com",
+    reviewPolicy: {
+      policyBinding: bindingWithoutPreview,
+      policyBindingDigest: digestWithoutPreview,
+    },
+  } as unknown as JsonValue);
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(sha256Hex(policyWithoutPreview));
 });
 
 test("a deploy that only changes host source keeps queued and running reviews; a prompt change queues them again", () => {

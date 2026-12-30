@@ -4873,11 +4873,11 @@ function previewCritic(hold: ReturnType<typeof safetyHold>): Critic {
   };
 }
 
-async function runPreviewReview(finalText: string, protocol: Protocol) {
+async function runPreviewReview(finalText: string, protocol: Protocol, preview: Turn = previewCall) {
   const hold = safetyHold();
   try {
     return await runRealReview(
-      [initialTask, awaitCritics, previewCall, { text: finalText }],
+      [initialTask, awaitCritics, preview, { text: finalText }],
       previewCritic(hold),
       (requests) => {
         if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
@@ -4892,15 +4892,23 @@ async function runPreviewReview(finalText: string, protocol: Protocol) {
 }
 
 /** Only the post-cohort coordinator advertises the read-only preview tool. */
-function expectPreviewAdvertising(result: RealReview): void {
+function expectPreviewAvailability(result: RealReview) {
   const coordinator = result.requests.filter((request) => !request.critic);
   expect(coordinator).toHaveLength(4);
   expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3]);
   for (const request of result.requests) {
     const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 2;
     if (lateCoordinator) expect(request.tools).toContain("review_preview");
-    else expect(request.tools).not.toContain("review_preview");
+    else {
+      expect(request.tools).not.toContain("review_preview");
+      expect(request.system).not.toContain("review_preview");
+    }
   }
+  return coordinator;
+}
+
+function expectPreviewAdvertising(result: RealReview): void {
+  const coordinator = expectPreviewAvailability(result);
   const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
   expect(previewResponse).toContain("Review preview only; final validation required.");
   expect(previewResponse).toContain("A2:1 conflict=citationOnly");
@@ -4942,6 +4950,33 @@ for (const protocol of ["completions", "codex"] as const) {
   );
 
   test.concurrent(
+    `#442 preview (${protocol}): a late call with an unknown extra argument is refused without leaking argument or source text`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const unexpected = `unexpected preview argument ${ledgerCandidate.evidence.quote}`;
+      const result = await runPreviewReview(canonical, protocol, {
+        tools: [
+          {
+            name: "review_preview",
+            arguments: {
+              findingsJson: JSON.stringify([ledgerCandidate]),
+              unexpected,
+            },
+          },
+        ],
+      });
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = expectPreviewAvailability(result);
+      const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+      expect(previewResponse).toBe("Review preview unavailable.");
+      expect(previewResponse).not.toContain(ledgerCandidate.evidence.quote);
+      expect(previewResponse).not.toContain(unexpected);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
     `#442 preview (${protocol}): a guessed pre-cohort call and a third post-cohort call return fixed refusals without leaking ledger or draft text`,
     async () => {
       const canonical = analysis([ledgerCandidate]);
@@ -4974,7 +5009,10 @@ for (const protocol of ["completions", "codex"] as const) {
           expect(request.tools.includes("review_preview")).toBe(lateCoordinator);
           if (lateCoordinator)
             expectCandidateLedger(request.system, ["A2:1 axes=A2 severity=P1 blocking=true title=T1 citation=C1"]);
-          else expectCandidateLedger(request.system);
+          else {
+            expectCandidateLedger(request.system);
+            expect(request.system).not.toContain("review_preview");
+          }
         }
         const toolResults = coordinator.at(-1)?.toolResults ?? [];
         expect(toolResults.length === 6).toBe(true);

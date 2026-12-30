@@ -1,7 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
 import { isValidAllocatedTaskId } from "@gajae-code/coding-agent/task/id";
 import { sha256Hex } from "../contracts/canonical.js";
-import { type NativeReviewAnalysis, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
+import {
+  checkNativeReviewAnalysis,
+  type NativeReviewAnalysis,
+  parseNativeReviewAnalysis,
+  ReviewResultError,
+} from "../review/analysis.js";
 import type { AttributionIndependentEvidence } from "../review/attribution.js";
 import { CANDIDATE_LEDGER_POLICY } from "./gjc-review-policy.js";
 
@@ -760,11 +765,8 @@ function previewAnalysis(findingsJson: string): NativeReviewAnalysis | undefined
     return undefined;
   }
   if (!Array.isArray(parsed) || parsed.length > MAX_PARSED_FINDINGS) return undefined;
-  try {
-    return parseNativeReviewAnalysis(syntheticCriticJson(parsed, []), SYNTHETIC_HEAD, SYNTHETIC_BASE);
-  } catch {
-    return undefined;
-  }
+  const checked = checkNativeReviewAnalysis(syntheticCriticJson(parsed, []), SYNTHETIC_HEAD, SYNTHETIC_BASE);
+  return "error" in checked ? undefined : checked.analysis;
 }
 
 function validCoverage(value: unknown, ...keys: readonly string[]): boolean {

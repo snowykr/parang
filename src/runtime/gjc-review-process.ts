@@ -299,6 +299,9 @@ function advertiseIndependentCritics(tool: Tool): Tool {
 }
 
 const REVIEW_PREVIEW_UNAVAILABLE = "Review preview unavailable.";
+const REVIEW_PREVIEW_LABEL = "Review Preview";
+const REVIEW_PREVIEW_INVENTORY_ROW = `- ${REVIEW_PREVIEW_LABEL}: \`${REVIEW_PREVIEW_POLICY.name}\``;
+const REVIEW_PREVIEW_INTENT_FIELD = "_i";
 
 const REVIEW_PREVIEW_PARAMETERS = {
   type: "object",
@@ -320,6 +323,43 @@ function reviewPreviewFindingsJson(params: unknown): string | undefined {
   return typeof findingsJson === "string" ? findingsJson : undefined;
 }
 
+function reviewPreviewRawArgumentsValid(rawArgs: unknown, hasIntent: boolean): boolean {
+  if (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return false;
+  const args = rawArgs as Record<string, unknown>;
+  if (typeof args.findingsJson !== "string") return false;
+  const extraKeys = Object.keys(args).filter((key) => key !== "findingsJson");
+  if (extraKeys.length === 0) return true;
+  return (
+    hasIntent &&
+    extraKeys.length === 1 &&
+    extraKeys[0] === REVIEW_PREVIEW_INTENT_FIELD &&
+    typeof args[REVIEW_PREVIEW_INTENT_FIELD] === "string"
+  );
+}
+
+// The SDK generates one inventory row from the registered custom tool; remove
+// only that row while the tool is gated off, leaving every other system block
+// and user prompt untouched.
+function withoutReviewPreviewInventory(systemPrompt: readonly string[]): string[] {
+  return systemPrompt.map((block) => {
+    let inInventory = false;
+    return block
+      .split("\n")
+      .filter((line) => {
+        if (line === "<inventory>") {
+          inInventory = true;
+          return true;
+        }
+        if (line === "</inventory>") {
+          inInventory = false;
+          return true;
+        }
+        return !inInventory || line !== REVIEW_PREVIEW_INVENTORY_ROW;
+      })
+      .join("\n");
+  });
+}
+
 function createReviewPreviewTool(
   criticEvidence: () => ReviewCriticEvidence | undefined,
   calls: { count: number },
@@ -329,7 +369,7 @@ function createReviewPreviewTool(
   });
   return {
     name: REVIEW_PREVIEW_POLICY.name,
-    label: "Review Preview",
+    label: REVIEW_PREVIEW_LABEL,
     description: REVIEW_PREVIEW_POLICY.description,
     parameters: REVIEW_PREVIEW_PARAMETERS,
     async execute(_toolCallId, params) {
@@ -448,12 +488,17 @@ export async function runReviewProcess(
   const reviewStream: typeof priorStream = (model, context, options) => {
     const initialCohortPending = criticEvidence.initialCohortPending();
     if (initialCohortPending || criticEvidence.state().kind === "rejected") {
-      if (!context.tools) return priorStream(model, context, options);
       // SDK custom tools are always included; do not advertise preview without an accepted cohort.
-      const tools = context.tools.filter((tool) => tool.name !== REVIEW_PREVIEW_POLICY.name);
+      const tools = context.tools?.filter((tool) => tool.name !== REVIEW_PREVIEW_POLICY.name);
       return priorStream(
         model,
-        { ...context, tools: initialCohortPending ? tools.map(advertiseIndependentCritics) : tools },
+        {
+          ...context,
+          ...(tools === undefined
+            ? {}
+            : { tools: initialCohortPending ? tools.map(advertiseIndependentCritics) : tools }),
+          systemPrompt: withoutReviewPreviewInventory(context.systemPrompt ?? []),
+        },
         options,
       );
     }
@@ -482,7 +527,11 @@ export async function runReviewProcess(
           reason:
             "Review preview is available only to the post-cohort coordinator after the initial critic cohort completes successfully.",
         };
-      return guarded;
+      // The SDK validates a coerced copy and can strip unrecognized root keys
+      // before execute; reject the original raw arguments instead.
+      if (reviewPreviewRawArgumentsValid(context.toolCall.arguments, context.toolCall.intent !== undefined))
+        return guarded;
+      return { block: true, reason: REVIEW_PREVIEW_UNAVAILABLE };
     }
     if (context.toolCall.name === "task") {
       stripTaskDuplicatePolicy(context.args);
