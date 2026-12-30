@@ -633,13 +633,13 @@ test("host /proc and host temporary paths expose no credential channel in the sa
   const login = join(root, "home", ".config", "gh", "hosts.yml");
   await mkdir(dirname(login), { recursive: true });
   await writeFile(login, sentinel, { mode: 0o600 });
-  const command = Bun.spawn(["/bin/sh", "-c", 'exec 3< "$1"; echo ready; exec sleep 60', "sh", login], {
+  const command = Bun.spawn(["/bin/sh", "-c", 'exec 3< "$1"; echo ready; read line', "sh", login], {
     env: { PATH: "/usr/bin:/bin", [key]: sentinel },
+    stdin: "pipe",
     stdout: "pipe",
   });
   try {
     await command.stdout.getReader().read();
-    while ((await readFile(`/proc/${command.pid}/comm`, "utf8")) !== "sleep\n") await Bun.sleep(5);
     // Without the sandbox, the same account can read all of it.
     expect(await readFile(`/proc/${command.pid}/environ`, "utf8")).toContain(sentinel);
     expect(await readFile(`/proc/${command.pid}/fd/3`, "utf8")).toBe(sentinel);
@@ -685,6 +685,7 @@ test("host /proc and host temporary paths expose no credential channel in the sa
       await sandbox.provider.cleanup();
     }
   } finally {
+    command.stdin.end();
     command.kill();
     await command.exited;
     fs.closeSync(hostFd);
