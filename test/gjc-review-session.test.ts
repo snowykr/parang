@@ -875,6 +875,9 @@ test("requires complete critic analysis and structured final JSON without extern
     "For an unmatched candidate, two or more distinct findings sharing its normalized title or its normalized path and exact quote block submission, even after refutation.",
   );
   expect(prompt).toContain(
+    "Exception: citation-only overlaps all uniquely owned by separate exact matches without downgrade require an independent countercheck for the omitted candidate instead.",
+  );
+  expect(prompt).toContain(
     "Only candidates and findings without an exact match are eligible for one-to-one logical matching.",
   );
 });

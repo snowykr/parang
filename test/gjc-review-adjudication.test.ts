@@ -1124,6 +1124,253 @@ test("#442 collision ordering", () => {
   expect(steerableCounterchecks(remaining)).toEqual([]);
 });
 
+interface OwnedCollisionOptions {
+  readonly titleA?: string;
+  readonly titleB?: string;
+  readonly titleC?: string;
+  readonly explanationC?: string;
+}
+
+function ownedCollisionFixture(options: OwnedCollisionOptions = {}) {
+  const sharedEvidence = { ...baseFinding.evidence, path: "src/owned-collision.ts", quote: "  return a - b;" };
+  const candidateA = finding({
+    title: options.titleA ?? "owned collision candidate A",
+    explanation: "The first candidate reports a subtraction in add.",
+    action: "Return the sum.",
+    evidence: sharedEvidence,
+  });
+  const candidateB = finding({
+    title: options.titleB ?? "owned collision candidate B",
+    explanation: "The second candidate reports a different subtraction in add.",
+    action: "Restore the original operand.",
+    evidence: sharedEvidence,
+  });
+  const candidateC = finding({
+    title: options.titleC ?? "owned collision candidate C",
+    explanation: options.explanationC ?? "The third candidate reports a third subtraction in add.",
+    action: "Reject the subtraction path.",
+    evidence: sharedEvidence,
+  });
+  const f = fixture({ A2: [candidateA, candidateB, candidateC] });
+  f.complete();
+  return { f, sharedEvidence, candidateA, candidateB, candidateC };
+}
+
+test("#442 owned collision: exact retained owners keep an omitted citation-collision candidate required and steerable until verified refuted", () => {
+  const { f, candidateA, candidateB } = ownedCollisionFixture();
+  const final = analysis([candidateA, candidateB]);
+  expect(f.gate.candidateMatches(final)).toEqual([
+    { candidate: "A2:1", findingIndex: 0 },
+    { candidate: "A2:2", findingIndex: 1 },
+  ]);
+  const initial = f.gate.adjudicationStatus(final);
+  expect(initial).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:3"],
+  });
+  expect(steerableCounterchecks(initial)).toEqual(["A2:3"]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  countercheck(f, {
+    id: "C3-incomplete",
+    assignment: "countercheck A2:3 strongest unresolved hypothesis.",
+    progressStatus: "failed",
+    data: countercheckSubmission("A2:3", "refuted"),
+  });
+  const incomplete = f.gate.adjudicationStatus(final);
+  expect(incomplete).toEqual(initial);
+  expect(steerableCounterchecks(incomplete)).toEqual(["A2:3"]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  countercheck(f, {
+    id: "C3",
+    assignment: "countercheck A2:3 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:3", "refuted"),
+  });
+  expect(f.gate.completedCounterchecks(final)).toEqual([{ candidate: "A2:3", outcome: "refuted" }]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#442 owned collision: a confirmed omitted candidate that is not restored is rejected", () => {
+  const { f, candidateA, candidateB, candidateC } = ownedCollisionFixture();
+  const omitted = analysis([candidateA, candidateB]);
+  expect(f.gate.adjudicationStatus(omitted)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:3"],
+  });
+
+  countercheck(f, {
+    id: "C3-confirm",
+    assignment: "countercheck A2:3 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:3", "confirmed"),
+  });
+  expect(f.gate.completedCounterchecks(omitted)).toEqual([{ candidate: "A2:3", outcome: "confirmed" }]);
+  expect(f.gate.confirmedRestorations(omitted)).toEqual([]);
+  expect(f.gate.adjudicationStatus(omitted)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:3"],
+  });
+  expect(() => f.gate.assertAdjudicated(omitted)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  const restored = analysis([candidateA, candidateB, candidateC]);
+  expect(f.gate.confirmedRestorations(restored)).toEqual([{ candidate: "A2:3", findingIndex: 2 }]);
+  expect(() => f.gate.assertAdjudicated(restored)).not.toThrow();
+});
+
+test("#442 owned collision: an unattributed finding sharing the citation keeps the collision conflicted", () => {
+  const { f, sharedEvidence, candidateA, candidateB } = ownedCollisionFixture();
+  const unattributed = finding({
+    title: "unattributed collision X",
+    explanation: "An unattributed finding cites the same changed subtraction site.",
+    action: "Inspect the unrelated collision.",
+    evidence: sharedEvidence,
+  });
+  const final = analysis([candidateA, candidateB, unattributed]);
+  const status = f.gate.adjudicationStatus(final);
+  expect(status).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(steerableCounterchecks(status)).toEqual([]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+
+  countercheck(f, {
+    id: "C3",
+    assignment: "countercheck A2:3 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:3", "refuted"),
+  });
+  const remaining = f.gate.adjudicationStatus(final);
+  expect(remaining).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(steerableCounterchecks(remaining)).toEqual([]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442 owned collision: a logical-only retained owner keeps the citation collision conflicted", () => {
+  const { f, sharedEvidence, candidateA, candidateB } = ownedCollisionFixture();
+  const logicalOwner = finding({ ...candidateA, evidence: { ...sharedEvidence, startLine: 3, endLine: 3 } });
+  const final = analysis([logicalOwner, candidateB]);
+  expect(f.gate.candidateMatches(final)).toEqual([
+    { candidate: "A2:1", findingIndex: 0 },
+    { candidate: "A2:2", findingIndex: 1 },
+  ]);
+  const status = f.gate.adjudicationStatus(final);
+  expect(status).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(steerableCounterchecks(status)).toEqual([]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442 owned collision: a title-sharing mixed collision remains conflicted", () => {
+  const { f, candidateA, candidateB } = ownedCollisionFixture({
+    titleA: "shared collision title",
+    titleB: "distinct collision title B",
+    titleC: "shared collision title",
+    explanationC: "The third candidate shares the first title but reports another subtraction.",
+  });
+  const final = analysis([candidateA, candidateB]);
+  const status = f.gate.adjudicationStatus(final);
+  expect(status).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(steerableCounterchecks(status)).toEqual([]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test.each([
+  "A",
+  "B",
+] as const)("#442 owned collision: downgrading retained owner %s keeps the omitted citation collision conflicted", (demoted) => {
+  const { f, candidateA, candidateB } = ownedCollisionFixture();
+  const final = analysis([
+    demoted === "A" ? finding({ ...candidateA, severity: "P2", blocking: false }) : candidateA,
+    demoted === "B" ? finding({ ...candidateB, severity: "P2", blocking: false }) : candidateB,
+  ]);
+  expect(f.gate.candidateMatches(final)).toEqual([
+    { candidate: "A2:1", findingIndex: 0 },
+    { candidate: "A2:2", findingIndex: 1 },
+  ]);
+  const status = f.gate.adjudicationStatus(final);
+  expect(status).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [demoted === "A" ? "A2:1" : "A2:2"],
+  });
+  expect(steerableCounterchecks(status)).toEqual([]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442 owned collision: conflicting refuted and confirmed C outcomes never satisfy the omitted candidate", () => {
+  const { f, candidateA, candidateB } = ownedCollisionFixture();
+  const omitted = analysis([candidateA, candidateB]);
+  countercheck(f, {
+    id: "C3-refuted",
+    assignment: "countercheck A2:3 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:3", "refuted"),
+  });
+  expect(f.gate.adjudicationStatus(omitted)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+
+  countercheck(f, {
+    id: "C3-confirmed",
+    assignment: "countercheck A2:3 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:3", "confirmed"),
+  });
+  const status = f.gate.adjudicationStatus(omitted);
+  expect(status).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:3"],
+  });
+  expect(() => f.gate.assertAdjudicated(omitted)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#442 owned collision: an exact duplicate retained finding is rejected instead of owning the collision", () => {
+  const { f, candidateA, candidateB } = ownedCollisionFixture();
+  const final = analysis([candidateA, candidateA, candidateB]);
+  expect(f.gate.candidateMatches(final)).toEqual([{ candidate: "A2:2", findingIndex: 2 }]);
+  const status = f.gate.adjudicationStatus(final);
+  expect(status).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: [],
+  });
+  expect(steerableCounterchecks(status)).toEqual([]);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
 test("#442-adjudication: a countercheck repair keeps candidate identity and disposition meaning", () => {
   const candidate = finding({
     title: "stable candidate",
