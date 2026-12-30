@@ -788,6 +788,74 @@ test("#442 preview: more than 30 draft findings are rejected without leaking tex
   expect(ledger.status(analysis([finding()]))).toEqual(beforeStatus);
 });
 
+test("#442 preview: a 65,536-byte draft array previews while 65,537 and the full result exceed byte_budget", () => {
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([finding()])));
+  const baseDrafts = Array.from({ length: 30 }, (_, index) =>
+    finding({
+      title: `Byte boundary ${secret} ${index}`,
+      explanation: `Byte boundary explanation ${index}.`,
+      action: `Resolve byte boundary finding ${index}.`,
+      evidence: {
+        ...baseFinding.evidence,
+        path: `src/byte-boundary-${index}.ts`,
+        quote: `byte boundary quote ${index}`,
+      },
+    }),
+  );
+  const deficit = 65_536 - Buffer.byteLength(JSON.stringify(baseDrafts), "utf8");
+  const perFinding = Math.floor(deficit / baseDrafts.length);
+  const remainder = deficit % baseDrafts.length;
+  expect(perFinding > 0).toBe(true);
+  const drafts = baseDrafts.map((item, index) => ({
+    ...item,
+    explanation: `${item.explanation}${"x".repeat(perFinding + (index < remainder ? 1 : 0))}`,
+  }));
+  const draftsJson = JSON.stringify(drafts);
+  expect(drafts.length).toBe(30);
+  expect(Buffer.byteLength(draftsJson, "utf8")).toBe(65_536);
+  expect(drafts.every((item) => item.explanation.length < 2_000 && item.explanation.endsWith("x"))).toBe(true);
+  expect(draftsJson.trim() === draftsJson).toBe(true);
+  expect(draftsJson.includes(" ".repeat(perFinding))).toBe(false);
+
+  const expectedPreview = ["Review preview only; final validation required.", "A2:1 omitted"].join("\n");
+  const preview = ledger.previewFindings(draftsJson);
+  expect(preview === expectedPreview).toBe(true);
+  expect(preview.includes(secret)).toBe(false);
+
+  const overDrafts = drafts.map((item, index) =>
+    index === drafts.length - 1 ? { ...item, explanation: `${item.explanation}x` } : item,
+  );
+  const overJson = JSON.stringify(overDrafts);
+  expect(overDrafts.length).toBe(30);
+  expect(Buffer.byteLength(overJson, "utf8")).toBe(65_537);
+  expectPreviewUnavailable(ledger, overJson, [secret, "byte boundary"]);
+
+  const syntheticHead = "0".repeat(40);
+  const syntheticBase = "1".repeat(40);
+  const fullResultJson = JSON.stringify({
+    schemaVersion: 2,
+    headSha: syntheticHead,
+    baseSha: syntheticBase,
+    summary: "Critic submission validation.",
+    findings: drafts,
+    verification: [],
+    limitations: [],
+    axes: Object.fromEntries(AXES.map((axis) => [axis, { coverage: "Checked." }])),
+  });
+  expect(Buffer.byteLength(fullResultJson, "utf8") > 65_536).toBe(true);
+  const checked = checkNativeReviewAnalysis(fullResultJson, syntheticHead, syntheticBase);
+  expect("error" in checked && checked.error.code === "byte_budget").toBe(true);
+  let nativeCode: string | undefined;
+  try {
+    parseNativeReviewAnalysis(fullResultJson, syntheticHead, syntheticBase);
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? (error as { readonly code?: unknown }).code : undefined;
+    nativeCode = typeof code === "string" ? code : undefined;
+  }
+  expect(nativeCode === "byte_budget").toBe(true);
+});
+
 test("#442 preview: malformed JSON and non-array payloads are unavailable without echoing raw input", () => {
   const ledger = new ReviewAdjudicationLedger();
   ledger.recordCandidates("A2", ledger.captureSubmission(submission([finding()])));

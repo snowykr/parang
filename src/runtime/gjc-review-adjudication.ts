@@ -2,9 +2,9 @@ import { isDeepStrictEqual } from "node:util";
 import { isValidAllocatedTaskId } from "@gajae-code/coding-agent/task/id";
 import { sha256Hex } from "../contracts/canonical.js";
 import {
-  checkNativeReviewAnalysis,
   type NativeReviewAnalysis,
-  parseNativeReviewAnalysis,
+  parseNativeReviewFindings,
+  parseNativeReviewLimitations,
   ReviewResultError,
 } from "../review/analysis.js";
 import type { AttributionIndependentEvidence } from "../review/attribution.js";
@@ -711,42 +711,16 @@ export function captureCriticSubmission(data: unknown): readonly ReviewCandidate
   return captureCriticSubmissionResult(data).reports;
 }
 
-const SYNTHETIC_HEAD = "0".repeat(40);
-const SYNTHETIC_BASE = "1".repeat(40);
-const SYNTHETIC_AXES = {
-  A1: { coverage: "Checked." },
-  A2: { coverage: "Checked." },
-  A3: { coverage: "Checked." },
-  A4: { coverage: "Checked." },
-  A5: { coverage: "Checked." },
-  A6: { coverage: "Checked." },
-};
 const MAX_PARSED_FINDINGS = 30;
 const MAX_PREVIEW_INPUT_BYTES = 65_536;
 const REVIEW_PREVIEW_HEADER = "Review preview only; final validation required.";
 const REVIEW_PREVIEW_FAILURE = "Review preview unavailable.";
 
-function syntheticCriticPayload(findings: readonly unknown[], limitations: readonly unknown[]) {
-  return {
-    schemaVersion: 2,
-    headSha: SYNTHETIC_HEAD,
-    baseSha: SYNTHETIC_BASE,
-    summary: "Critic submission validation.",
-    findings,
-    verification: [],
-    limitations,
-    axes: SYNTHETIC_AXES,
-  };
-}
-
-function syntheticCriticJson(findings: readonly unknown[], limitations: readonly unknown[]): string {
-  return JSON.stringify(syntheticCriticPayload(findings, limitations));
-}
-
-/** Reuses the final analysis parser's v2 structure and finding validation. */
+/** Reuses the final analysis parser's finding and limitation validation. */
 function parserAccepts(findings: readonly unknown[], limitations: readonly unknown[]): boolean {
   try {
-    parseNativeReviewAnalysis(syntheticCriticJson(findings, limitations), SYNTHETIC_HEAD, SYNTHETIC_BASE);
+    parseNativeReviewFindings(findings, true);
+    parseNativeReviewLimitations(limitations);
     return true;
   } catch (error) {
     if (error instanceof ReviewResultError) return false;
@@ -754,7 +728,7 @@ function parserAccepts(findings: readonly unknown[], limitations: readonly unkno
   }
 }
 
-function previewAnalysis(findingsJson: string): NativeReviewAnalysis | undefined {
+function parsePreviewFindings(findingsJson: string): NativeReviewAnalysis["findings"] | undefined {
   if (typeof findingsJson !== "string") return undefined;
   const bytes = Buffer.byteLength(findingsJson, "utf8");
   if (bytes < 1 || bytes > MAX_PREVIEW_INPUT_BYTES) return undefined;
@@ -764,9 +738,12 @@ function previewAnalysis(findingsJson: string): NativeReviewAnalysis | undefined
   } catch {
     return undefined;
   }
-  if (!Array.isArray(parsed) || parsed.length > MAX_PARSED_FINDINGS) return undefined;
-  const checked = checkNativeReviewAnalysis(syntheticCriticJson(parsed, []), SYNTHETIC_HEAD, SYNTHETIC_BASE);
-  return "error" in checked ? undefined : checked.analysis;
+  try {
+    return parseNativeReviewFindings(parsed, false);
+  } catch (error) {
+    if (error instanceof ReviewResultError) return undefined;
+    throw error;
+  }
 }
 
 function validCoverage(value: unknown, ...keys: readonly string[]): boolean {
@@ -1441,7 +1418,7 @@ export class ReviewAdjudicationLedger {
     request.completed = outcome === "refuted";
   }
 
-  private finalFindings(analysis: NativeReviewAnalysis): readonly MutableFinding[] {
+  private finalFindings(analysis: Pick<NativeReviewAnalysis, "findings">): readonly MutableFinding[] {
     return analysis.findings.map((value) => {
       const item = record(value);
       const identities = findingIdentities(item);
@@ -1468,7 +1445,7 @@ export class ReviewAdjudicationLedger {
     return confirmed;
   }
 
-  private resolveMatches(analysis: NativeReviewAnalysis): {
+  private resolveMatches(analysis: Pick<NativeReviewAnalysis, "findings">): {
     readonly findings: readonly MutableFinding[];
     readonly matches: readonly CandidateMatch[];
   } {
@@ -1582,9 +1559,9 @@ export class ReviewAdjudicationLedger {
    */
   previewFindings(findingsJson: string): string {
     if (this.overflow) return REVIEW_PREVIEW_FAILURE;
-    const analysis = previewAnalysis(findingsJson);
-    if (analysis === undefined) return REVIEW_PREVIEW_FAILURE;
-    const { findings, matches } = this.resolveMatches(analysis);
+    const draftFindings = parsePreviewFindings(findingsJson);
+    if (draftFindings === undefined) return REVIEW_PREVIEW_FAILURE;
+    const { findings, matches } = this.resolveMatches({ findings: draftFindings });
     const lines: string[] = [REVIEW_PREVIEW_HEADER];
     for (const [candidateIndex, candidate] of this.candidates.entries()) {
       if (!/^A[1-6]:[1-9][0-9]*$/.test(candidate.candidate)) return REVIEW_PREVIEW_FAILURE;
