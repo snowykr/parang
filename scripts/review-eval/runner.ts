@@ -1018,7 +1018,11 @@ function policyResultOf(policy: PreparedPolicy): EvaluationPolicyResult {
   };
 }
 
-function preflightRequestFor(prepared: PreparedEvaluation, policy: PreparedPolicy): EvaluationPreflightRequest {
+function preflightRequestFor(
+  prepared: PreparedEvaluation,
+  policy: PreparedPolicy,
+  deadlineAt: number,
+): EvaluationPreflightRequest {
   return {
     protocol: REVIEW_EVAL_WORKER_PROTOCOL,
     action: "preflight",
@@ -1029,7 +1033,7 @@ function preflightRequestFor(prepared: PreparedEvaluation, policy: PreparedPolic
     temporaryRoot: prepared.temporaryRoot,
     environment: prepared.environment,
     requiresCredential: prepared.requiresCredential,
-    ...(prepared.deadlineAt === undefined ? {} : { deadlineAt: prepared.deadlineAt }),
+    deadlineAt,
   };
 }
 
@@ -1037,6 +1041,7 @@ function reviewRequestFor(
   prepared: PreparedEvaluation,
   policy: PreparedPolicy,
   modelInput: EvaluationModelInput,
+  deadlineAt: number,
 ): EvaluationReviewRequest {
   return {
     protocol: REVIEW_EVAL_WORKER_PROTOCOL,
@@ -1050,7 +1055,7 @@ function reviewRequestFor(
     requiresCredential: prepared.requiresCredential,
     credentialChecked: true,
     modelInput,
-    ...(prepared.deadlineAt === undefined ? {} : { deadlineAt: prepared.deadlineAt }),
+    deadlineAt,
   };
 }
 
@@ -1063,9 +1068,18 @@ function effectiveTimeout(
   return Math.max(1, Math.min(prepared.runTimeoutMs, Math.floor(remaining)));
 }
 
+/** Per-execution deadline: the earlier of the global deadline and this run's timeout. */
+function effectiveDeadlineAt(prepared: PreparedEvaluation, nowValue: number): number {
+  const perRunDeadline = nowValue + prepared.runTimeoutMs;
+  return prepared.deadlineAt === undefined
+    ? perRunDeadline
+    : Math.min(prepared.deadlineAt, perRunDeadline);
+}
+
 function transportContext(
   prepared: PreparedEvaluation,
   timeoutMs: number,
+  deadlineAt: number,
   signal: AbortSignal | undefined,
 ): EvaluationWorkerTransportContext {
   return {
@@ -1073,7 +1087,7 @@ function transportContext(
     temporaryRoot: prepared.temporaryRoot,
     environment: prepared.environment,
     timeoutMs,
-    ...(prepared.deadlineAt === undefined ? {} : { deadlineAt: prepared.deadlineAt }),
+    deadlineAt,
     ...(signal === undefined ? {} : { signal }),
   };
 }
@@ -1155,11 +1169,12 @@ async function runPreflight(
     const nowValue = now();
     const timeoutMs = effectiveTimeout(prepared, nowValue);
     if (timeoutMs === "deadline") throw new EvaluationStoppedError("deadline");
+    const deadlineAt = effectiveDeadlineAt(prepared, nowValue);
     let response: EvaluationWorkerResponse;
     try {
       response = await transport(
-        preflightRequestFor(prepared, policy),
-        transportContext(prepared, timeoutMs, signal),
+        preflightRequestFor(prepared, policy, deadlineAt),
+        transportContext(prepared, timeoutMs, deadlineAt, signal),
       );
     } catch (error) {
       if (
@@ -1210,11 +1225,37 @@ interface PlannedRun {
   readonly policy: PreparedPolicy;
   readonly fixture: PreparedFixtureTarget;
   readonly repeat: number;
+  readonly preset: string;
 }
+
+interface ObservedRunBinding {
+  readonly policyHeadSha?: string;
+  readonly policyDigest?: string;
+  readonly runtimeDigest?: string;
+  readonly policyMode?: EvaluationPolicyMode;
+  readonly preset: string;
+}
+
+/** Local additive extension; scoring owns the RunRecord contract and ignores these fields. */
+type EvaluationRunRecord = RunRecord & ObservedRunBinding;
 
 interface PlannedResult {
   readonly record: RunRecord;
   readonly run: EvaluationRunResult;
+}
+
+function observedRunBinding(job: PlannedRun): ObservedRunBinding {
+  return {
+    ...(job.policy.headSha === undefined ? {} : { policyHeadSha: job.policy.headSha }),
+    ...(job.policy.policyDigest === undefined ? {} : { policyDigest: job.policy.policyDigest }),
+    ...(job.policy.identity.runtimeDigest === undefined
+      ? {}
+      : { runtimeDigest: job.policy.identity.runtimeDigest }),
+    ...(job.policy.identity.policyMode === undefined
+      ? {}
+      : { policyMode: job.policy.identity.policyMode }),
+    preset: job.preset,
+  };
 }
 
 function terminalResult(job: PlannedRun, status: RunStatus, errorCode: string, durationMs = 0): PlannedResult {
@@ -1224,8 +1265,16 @@ function terminalResult(job: PlannedRun, status: RunStatus, errorCode: string, d
     repeat: job.repeat,
   };
   const diagnostics = unknownEvaluationDiagnostics();
+  const record: EvaluationRunRecord = {
+    ...base,
+    ...observedRunBinding(job),
+    status,
+    result: null,
+    errorCode,
+    diagnostics,
+  };
   return {
-    record: { ...base, status, result: null, errorCode, diagnostics },
+    record,
     run: {
       ...base,
       ...(job.policy.headSha === undefined ? {} : { policyHeadSha: job.policy.headSha }),
@@ -1270,15 +1319,17 @@ function mapReviewResponse(job: PlannedRun, response: EvaluationReviewWorkerResp
   const analysis = response.status === "completed" ? response.analysis : null;
   const renderedReview = response.status === "completed" ? response.renderedReview : null;
   const diagnostics = response.diagnostics ?? unknownEvaluationDiagnostics();
+  const record: EvaluationRunRecord = {
+    ...base,
+    ...observedRunBinding(job),
+    status: response.status,
+    result: analysis,
+    ...(errorCode === undefined ? {} : { errorCode }),
+    ...(failureKind === undefined ? {} : { failureKind }),
+    diagnostics,
+  };
   return {
-    record: {
-      ...base,
-      status: response.status,
-      result: analysis,
-      ...(errorCode === undefined ? {} : { errorCode }),
-      ...(failureKind === undefined ? {} : { failureKind }),
-      diagnostics,
-    },
+    record,
     run: {
       ...base,
       ...(job.policy.headSha === undefined ? {} : { policyHeadSha: job.policy.headSha }),
@@ -1353,6 +1404,7 @@ async function executePlan(
       results[index] = stoppedResult(job, "deadline");
       return;
     }
+    const deadlineAt = effectiveDeadlineAt(prepared, startedAt);
     let isolated: ReturnType<typeof createRunFixture> | undefined;
     let preserveOwned = false;
     let responseConfirmed = false;
@@ -1364,8 +1416,8 @@ async function executePlan(
         prepared.policies,
       );
       const response = await transport(
-        reviewRequestFor(prepared, job.policy, isolated.modelInput),
-        transportContext(prepared, timeoutMs, signal),
+        reviewRequestFor(prepared, job.policy, isolated.modelInput, deadlineAt),
+        transportContext(prepared, timeoutMs, deadlineAt, signal),
       );
       const finishedAt = now();
       let parsed: EvaluationWorkerResponse;
@@ -1468,7 +1520,8 @@ function buildPlan(
   const plan: PlannedRun[] = [];
   for (let repeat = 1; repeat <= repeats; repeat += 1)
     for (const fixture of prepared.fixtures)
-      for (const policy of policies) plan.push({ policy, fixture, repeat });
+      for (const policy of policies)
+        plan.push({ policy, fixture, repeat, preset: prepared.preset });
   return plan;
 }
 
@@ -1574,7 +1627,7 @@ export async function runReviewEvaluationPilot(
     const transport = resolveTransport(options);
     const policy = prepared.policies[0]!;
     const fixture = prepared.fixtures[0]!;
-    const job: PlannedRun = { policy, fixture, repeat: 1 };
+    const job: PlannedRun = { policy, fixture, repeat: 1, preset: prepared.preset };
     let result: PlannedResult;
     let aborted = false;
     if (options.signal?.aborted) {

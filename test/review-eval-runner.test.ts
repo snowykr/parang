@@ -3918,3 +3918,181 @@ test("#442-red: worker reports checkout runtime policy identity and preserves le
     }
   }
 });
+
+test("#76-red: evaluation session deadlineAt is the earlier of per-run and global deadlines and finite without global", async () => {
+  const nowValue = 1_700_000_000_000;
+  const runTimeoutMs = 5_000;
+  const scenarios: readonly {
+    readonly name: string;
+    readonly limits: EvaluationLimits;
+    readonly expectedDeadlineAt: number;
+  }[] = [
+    {
+      name: "global earlier",
+      limits: { runTimeoutMs, deadlineAt: nowValue + 2_000 },
+      expectedDeadlineAt: nowValue + 2_000,
+    },
+    {
+      name: "per-run earlier",
+      limits: { runTimeoutMs, deadlineAt: nowValue + 60_000 },
+      expectedDeadlineAt: nowValue + runTimeoutMs,
+    },
+    {
+      name: "no global",
+      limits: { runTimeoutMs },
+      expectedDeadlineAt: nowValue + runTimeoutMs,
+    },
+  ];
+  for (const scenario of scenarios) {
+    const captured: Record<string, unknown>[] = [];
+    const modules = policyModules({
+      runGjcReviewSession: async (input) => {
+        captured.push(input as unknown as Record<string, unknown>);
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const dependencies = workerDependencies(modules, { now: () => nowValue });
+    const reviewRequests: EvaluationReviewRequest[] = [];
+    const transport: EvaluationWorkerTransport = async (request) => {
+      if (request.action === "review") reviewRequests.push(request);
+      return executeEvaluationWorkerRequest(request, dependencies);
+    };
+    const result = await runReviewEvaluationPilot({
+      ...diagnosticPilotOptions(transport, scenario.limits),
+      now: () => nowValue,
+    });
+
+    expect(result.record.status, scenario.name).toBe("completed");
+    expect(result.run.status, scenario.name).toBe("completed");
+    expect(reviewRequests.length, scenario.name).toBe(1);
+    expect(captured.length, scenario.name).toBe(1);
+    const request = reviewRequests[0]!;
+    const sessionInput = captured[0]!;
+    expect(request.deadlineAt, scenario.name).toBe(scenario.expectedDeadlineAt);
+    expect(Object.hasOwn(sessionInput, "deadlineAt"), scenario.name).toBe(true);
+    expect(typeof sessionInput.deadlineAt, scenario.name).toBe("number");
+    expect(Number.isFinite(sessionInput.deadlineAt as number), scenario.name).toBe(true);
+    expect(sessionInput.deadlineAt, scenario.name).toBe(scenario.expectedDeadlineAt);
+  }
+});
+
+test("#76-red: old worker projections missing only byReason.equivalence still complete normally", async () => {
+  const pristine = JSON.parse(
+    JSON.stringify(projectReviewExecutionDiagnostics(diagnosticCompletedSnapshot())),
+  ) as Record<string, unknown>;
+  const legacyProjection = JSON.parse(JSON.stringify(pristine)) as Record<string, unknown>;
+  const legacyByReason = (legacyProjection.steering as { readonly byReason: Record<string, unknown> }).byReason;
+  delete legacyByReason.equivalence;
+  expect(Object.hasOwn(legacyByReason, "equivalence")).toBe(false);
+
+  const transport: EvaluationWorkerTransport = async (request) => {
+    if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+    return { ...completedReview(request), diagnostics: legacyProjection } as unknown as EvaluationReviewWorkerResponse;
+  };
+  const result = await runReviewEvaluationPilot(diagnosticPilotOptions(transport));
+
+  expect(result.record.status).toBe("completed");
+  expect(Object.hasOwn(result.record, "errorCode")).toBe(false);
+  expect(result.run.status).toBe("completed");
+  const diagnostics = projectionRecord(diagnosticsOf(result.record));
+  const steering = projectionRecord(diagnostics.steering);
+  expect(steering.turns).toBe(1);
+  expect(steering.unresolved).toBeNull();
+  const byReason = projectionRecord(steering.byReason);
+  expect(byReason.result_check).toBe(1);
+  expect(byReason.equivalence).toBe(0);
+
+  const forgedProjection = JSON.parse(JSON.stringify(pristine)) as Record<string, unknown>;
+  delete (forgedProjection.steering as { readonly byReason: Record<string, unknown> }).byReason.evidence;
+  const forgedTransport: EvaluationWorkerTransport = async (request) => {
+    if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+    return { ...completedReview(request), diagnostics: forgedProjection } as unknown as EvaluationReviewWorkerResponse;
+  };
+  const rejected = await runReviewEvaluationPilot(diagnosticPilotOptions(forgedTransport));
+  expect(rejected.record.status).toBe("failed");
+  expect(rejected.record.errorCode).toBe("worker_output_invalid");
+  expect(rejected.run.status).toBe("failed");
+  expect(rejected.run.errorCode).toBe("worker_output_invalid");
+});
+
+test("#76-red: RunRecord records policyHeadSha, policyDigest tree, runtimeDigest, policyMode and preset per run", async () => {
+  const root = privateDirectory(join(scratch, "run-record-policy-identity"));
+  const baseline = createFixtureRepository(regressionSpec, { root });
+  const candidate = createFixtureRepository(regressionSpec, { root });
+  writeFileSync(join(candidate.repoPath, "run-record-candidate.txt"), "candidate policy tree\n");
+  const staged = spawnSync("git", ["-C", candidate.repoPath, "add", "run-record-candidate.txt"], { encoding: "utf8" });
+  if (staged.status !== 0) throw new Error(`Unable to stage candidate policy tree: ${staged.stderr}`);
+  const committed = spawnSync("git", ["-C", candidate.repoPath, "commit", "-q", "-m", "candidate policy tree"], {
+    encoding: "utf8",
+  });
+  if (committed.status !== 0) throw new Error(`Unable to commit candidate policy tree: ${committed.stderr}`);
+  const resolvedHead = spawnSync("git", ["-C", candidate.repoPath, "rev-parse", "HEAD"], { encoding: "utf8" });
+  if (resolvedHead.status !== 0) throw new Error(`Unable to resolve candidate HEAD: ${resolvedHead.stderr}`);
+  const candidateHead = String(resolvedHead.stdout).trim();
+  const treeOf = (repoPath: string): string => {
+    const resolved = spawnSync("git", ["-C", repoPath, "rev-parse", "HEAD^{tree}"], { encoding: "utf8" });
+    if (resolved.status !== 0) throw new Error(`Unable to resolve tree for ${repoPath}: ${resolved.stderr}`);
+    return String(resolved.stdout).trim().toLowerCase();
+  };
+  const baselineTree = treeOf(baseline.repoPath);
+  const candidateTree = treeOf(candidate.repoPath);
+  expect(candidateTree).not.toBe(baselineTree);
+
+  const baselineRuntimeDigest = "1".repeat(64);
+  const candidateRuntimeDigest = "2".repeat(64);
+  type PolicyIdentity = {
+    readonly runtimeDigest: string;
+    readonly policyMode: "v4/off" | "v4/equivalence-v1";
+  };
+  const identityFor = (policySha: string): PolicyIdentity =>
+    policySha === "policy-baseline"
+      ? { runtimeDigest: baselineRuntimeDigest, policyMode: "v4/off" }
+      : { runtimeDigest: candidateRuntimeDigest, policyMode: "v4/equivalence-v1" };
+  const transport: EvaluationWorkerTransport = async (request) => {
+    const identity = identityFor(request.policy.policySha);
+    if (request.action === "preflight")
+      return { ...readyPreflight(request.policy.policySha), ...identity } as EvaluationPreflightResponse;
+    return { ...completedReview(request), ...identity } as EvaluationReviewWorkerResponse;
+  };
+  const result = await runReviewEvaluationComparison({
+    evaluationRoot,
+    agentDir,
+    preset: "review-low",
+    baseline: { policySha: "policy-baseline", checkout: baseline.repoPath, expectedHeadSha: baseline.headSha },
+    candidate: { policySha: "policy-candidate", checkout: candidate.repoPath, expectedHeadSha: candidateHead },
+    fixtures: [{ fixture: fixtureRegression, repositoryId: regressionRepositoryId }],
+    repeats: 1,
+    limits: { runTimeoutMs: 10_000 },
+    environment: { PATH: "/usr/bin" },
+    requiresCredential: false,
+    transport,
+  });
+
+  expect(result.records).toHaveLength(2);
+  const expectedRecords = [
+    {
+      policySha: "policy-baseline",
+      policyHeadSha: baseline.headSha,
+      policyDigest: baselineTree,
+      runtimeDigest: baselineRuntimeDigest,
+      policyMode: "v4/off",
+      preset: "review-low",
+    },
+    {
+      policySha: "policy-candidate",
+      policyHeadSha: candidateHead,
+      policyDigest: candidateTree,
+      runtimeDigest: candidateRuntimeDigest,
+      policyMode: "v4/equivalence-v1",
+      preset: "review-low",
+    },
+  ] as const;
+  for (const [index, expected] of expectedRecords.entries()) {
+    const record = result.records[index] as unknown as Record<string, unknown>;
+    expect(record.status).toBe("completed");
+    for (const [field, value] of Object.entries(expected)) {
+      expect(Object.hasOwn(record, field), field).toBe(true);
+      expect(record[field], field).toBe(value);
+    }
+  }
+});

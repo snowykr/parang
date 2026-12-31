@@ -882,3 +882,51 @@ test("an equivalence batch cannot be registered before the original mandatory co
   const environment = setupSnapshot([submission("A1", a1), submission("A2", a2)]);
   expect(() => requireEquivalenceBatch(f.gate, environment.snapshot)).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
 });
+
+test("#76-red: a normal A2/A6 union preserves both origins so differently expressed A3 equivalence work is reachable through the gate", () => {
+  const a2 = claim("A2", "alpha");
+  const a6 = claim("A6", "alpha");
+  const a3 = claim("A3", "gamma");
+  const union: Finding = { ...a2, axes: ["A2", "A6"] };
+  const surviving = [union, a3];
+  const f = gateFixture();
+  f.completeCohort({ A2: [a2], A6: [a6], A3: [a3] });
+
+  const origins = equivalenceOrigins(f.gate, surviving);
+  expect(origins.map((origin) => origin.key).sort()).toEqual(["A2:0", "A3:0", "A6:0"]);
+
+  const match = matchEquivalenceOrigins(origins, surviving);
+  const grouping = buildEquivalenceGroups(match.candidates);
+  const plan = selectEquivalencePlan(grouping.groups, { remainingSteeringTurns: 1 });
+  expect(grouping.groups).toHaveLength(1);
+  expect(plan.pairs).toHaveLength(1);
+  const snapshot = freezeEquivalenceSnapshot({
+    headSha: HEAD,
+    baseSha: BASE,
+    hostFindings: surviving,
+    origins,
+    groups: grouping.groups,
+    plan,
+    modelText: MODEL_TEXT,
+  });
+  requireEquivalenceBatch(f.gate, snapshot);
+  expect(snapshot.pairs).toHaveLength(1);
+
+  const pair = snapshot.pairs[0]!;
+  const args: Record<string, unknown> = {
+    agent: "critic",
+    tasks: [{ id: "eq1", inheritContext: "none", assignment: pair.assignment }],
+  };
+  expect(canonicalizeTaskArgs(f.gate, "equivalence-batch", args)).toBeUndefined();
+  const hostAssignment = (args.tasks as Array<Record<string, unknown>>)[0]!.assignment as string;
+  const childId = childFor("eq1");
+  observeChildLifecycle(f.gate, childId, "started");
+  observeChildProgress(f.gate, childId, hostAssignment, successYield(equivalenceData(proofFor(snapshot))));
+  observeChildLifecycle(f.gate, childId, "completed");
+
+  const confirmation = confirmEquivalenceProofs(snapshot, equivalenceProofs(f.gate), () => true);
+  expect(confirmation.confirmed).toBe(true);
+  const replacement = applyEquivalenceConfirmation(snapshot, grouping.groups, confirmation);
+  expect(replacement.replaced).toBe(true);
+  expect(replacement.findings).toHaveLength(1);
+});

@@ -3962,3 +3962,56 @@ test("#AC1: exact raw text, complete witness and disposition across axes form on
   });
   expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
 });
+
+test("#76-red: ./src/app.ts reports at two lines with the same wording keep exact ownership after parser path normalization", () => {
+  const reportAt = (startLine: number): Finding =>
+    finding({
+      evidence: { ...baseFinding.evidence, path: "./src/app.ts", startLine, endLine: startLine },
+      attribution: {
+        ...baseFinding.attribution,
+        anchors: [{ ...baseFinding.attribution.anchors[0]!, path: "./src/app.ts", startLine, endLine: startLine }],
+      },
+    });
+  const reports = [reportAt(2), reportAt(10)];
+  const f = fixture({ A2: reports });
+  f.complete();
+  const final = parseNativeReviewAnalysis(JSON.stringify(analysis(reports)), "a".repeat(40), "b".repeat(40));
+  expect(final.findings.map((item) => [item.evidence.path, item.evidence.startLine])).toEqual([
+    ["src/app.ts", 2],
+    ["src/app.ts", 10],
+  ]);
+  expect(final.findings[0]!.title).toBe(final.findings[1]!.title);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+const duplicateUnionCases: ReadonlyArray<readonly [string, "A2-first" | "A6-first", "union-first" | "A6-first"]> = [
+  ["one A2 then two identical A6 (union before A6)", "A2-first", "union-first"],
+  ["one A2 then two identical A6 (A6 before union)", "A2-first", "A6-first"],
+  ["two identical A6 then one A2 (union before A6)", "A6-first", "union-first"],
+  ["two identical A6 then one A2 (A6 before union)", "A6-first", "A6-first"],
+];
+
+test.each(
+  duplicateUnionCases,
+)("#76-red: %s rejects the ambiguous provisional union", (_name, submissionOrder, finalOrder) => {
+  const a2 = finding({ axes: ["A2"] });
+  const a6 = finding({ ...a2, axes: ["A6"] });
+  const merged = finding({ ...a2, axes: ["A2", "A6"] });
+  const ledger = new ReviewAdjudicationLedger();
+  if (submissionOrder === "A2-first") {
+    ledger.recordCandidates("A2", ledger.captureSubmission(submission([a2], "A2")));
+    ledger.recordCandidates("A6", ledger.captureSubmission(submission([a6, a6], "A6")));
+  } else {
+    ledger.recordCandidates("A6", ledger.captureSubmission(submission([a6, a6], "A6")));
+    ledger.recordCandidates("A2", ledger.captureSubmission(submission([a2], "A2")));
+  }
+  const final = analysis(finalOrder === "union-first" ? [merged, a6] : [a6, merged]);
+  expect(ledger.status(final).satisfied).toBe(false);
+  expect(() => ledger.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});

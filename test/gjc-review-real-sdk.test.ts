@@ -152,7 +152,7 @@ type CoordinatorContext = {
   readonly commits: { readonly head: string; readonly base: string };
 };
 /** A static coordinator turn, or one derived from the request it answers. */
-type CoordinatorTurn = Turn | ((context: CoordinatorContext) => Turn | Promise<Turn>);
+type CoordinatorTurn = Turn | Response | ((context: CoordinatorContext) => Turn | Response | Promise<Turn | Response>);
 const submit = (data: unknown): Turn => ({ tools: [{ name: "yield", arguments: { result: { data } } }] });
 const submitted: Turn = { text: "Submitted." };
 /** Every critic submits through `yield` on its first request. */
@@ -6346,6 +6346,10 @@ type EquivalenceGroupRunInput = {
   readonly deadlineGuardMs?: number;
   /** Holds a selected equivalence child or the coordinator follow-up response silent past the local cutoff. */
   readonly stall?: "child" | "coordinator-followup";
+  /** Answers the post-batch coordinator follow-up with an immediate provider error instead of a submission. */
+  readonly resubmissionError?: boolean;
+  /** Answers any coordinator turns after the post-batch follow-up, for steering that continues past it. */
+  readonly afterResubmission?: readonly CoordinatorTurn[];
   readonly proofFor: (identifiers: EquivalenceChildIdentifiers) => EquivalenceFreshProof | null;
 };
 
@@ -6353,6 +6357,13 @@ const EQUIVALENCE_RUN_DEADLINE_MS = 600_000;
 const EQUIVALENCE_CUTOFF_DEADLINE_MS = 30_000;
 const EQUIVALENCE_CUTOFF_GUARD_MS = 3_000;
 const EQUIVALENCE_LATE_RESPONSE_MS = 1_500;
+
+const providerErrorResponse = (): Response =>
+  new Response(JSON.stringify({ error: { message: "scripted provider failure", type: "server_error" } }), {
+    status: 500,
+    headers: { "content-type": "application/json", "retry-after-ms": "0" },
+  });
+const providerErrorTurn: CoordinatorTurn = () => providerErrorResponse();
 
 /** Holds a scripted answer silent through the local cutoff, then releases it late. */
 function holdPastLocalCutoff(deadlineAt: number) {
@@ -6402,8 +6413,10 @@ async function runEquivalenceGroup(input: EquivalenceGroupRunInput): Promise<Equ
     awaitCritics,
     async () => {
       if (input.stall === "coordinator-followup") await stallPastCutoff().wait();
+      if (input.resubmissionError) return providerErrorResponse();
       return { text: input.resubmission ?? input.original };
     },
+    ...(input.afterResubmission ?? []),
   ];
   const equivalenceCritic: EquivalenceCritic = (toolResults, _call, user) => {
     if (toolResults.length > 0) return submitted;
@@ -6835,6 +6848,76 @@ test.concurrent(
     const coordinator = run.result.requests.filter((request) => !request.critic);
     expect(coordinator).toHaveLength(6);
     expect(coordinator.at(-1)?.toolResults).toHaveLength(4);
+  },
+  RUN_TIMEOUT,
+);
+
+// #76-red regressions: an immediate provider error on the optional follow-up keeps
+// the frozen F_host without extra steering, while a resubmission that still fails an
+// existing gate keeps that gate's rejection path instead of succeeding as F_host.
+test.concurrent(
+  "#equiv-sdk #76-red: an immediate provider error on the optional follow-up keeps F_host with no extra steering",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+      resubmissionError: true,
+      afterResubmission: [providerErrorTurn, providerErrorTurn],
+    });
+    expectEquivalenceOriginalFallback(run, original);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk #76-red: a resubmission that omits a blocking P1 keeps the existing substance rejection",
+  async () => {
+    const { f2, f3, findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const omitted = analysis([f2, f3]);
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      resubmission: omitted,
+      afterResubmission: [{ text: omitted }],
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectFailed(
+      run.result,
+      "Review analysis repair changed its findings or verdict after 2 steering turns",
+      steered({ equivalence: 1, substance: 1 }, "substance"),
+    );
+    const messages = steeringSent(run.result);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toContain("Restore every earlier finding");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk #76-red: a resubmission with a tampered citation keeps the existing evidence rejection",
+  async () => {
+    const { f1, f2, f3, findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const tampered = analysis([{ ...f1, evidence: { ...f1.evidence, quote: "  return a + b;" } }, f2, f3]);
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      resubmission: tampered,
+      afterResubmission: [{ text: tampered }, { text: tampered }],
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectFailed(
+      run.result,
+      "Review analysis finding evidence does not match the admitted source after 3 steering turns",
+      steered({ equivalence: 1, evidence: 2 }, "evidence"),
+    );
+    const messages = steeringSent(run.result);
+    expect(messages).toHaveLength(3);
+    expect(messages.at(-1)).toContain("quotes text not present in src/app.ts at head");
   },
   RUN_TIMEOUT,
 );

@@ -2071,17 +2071,29 @@ controller, worker and every SSH or WSL-mode resident together to the same
    `requiresCoverageExplanation`, or `qualificationAudit`); every run and
    adjudication must carry the report commit as `policySha`; and the single
    `v2-candidate` policy must be non-evaluation-only with
-   `qualification.passed === true`. Preflight recomputes `scoreEvaluation()` with
+   `qualification.passed === true`. Each `runs` entry must also carry the actual
+   binding observed for that execution: `policyHeadSha` (checkout HEAD, matching
+   the report commit), `policyDigest` (the checkout Git tree digest, matching
+   the report tree and never the runtime digest), `runtimeDigest` (the worker's
+   runtime policy binding digest, matching the report digest), `policyMode` (the
+   observed fixed policy mode, matching the report mode) and `preset`
+   (`"review-low"`, the Luna operational preset, separate from the
+   `"review-luna"` model label). A run missing any of these observed fields, or
+   whose observed mode, tree, runtime digest, policy HEAD or preset differs from
+   the report envelope and target build, is refused; runs observed under one
+   mode cannot be reused for another by rewriting only the report, record and
+   approval envelopes. Preflight recomputes `scoreEvaluation()` with
    the standard minimum of 3 repeats (a report cannot lower it) and refuses a
    missing, empty, malformed, unadjudicated, duplicate, failed, incomplete,
-   missing-fixture/repeat, wrong-label, wrong-policy-SHA or below-qualification
+   missing-fixture/repeat, wrong-label, wrong-policy-SHA, missing/different
+   per-run binding or below-qualification
    evaluation; scoring configuration errors are refusals, not crashes. The
    approval file is a separate `approved` decision bound to the same report hash
    and build; an `activationApprovalId` string in the record alone is not
    approval. The command exits nonzero with no receipt when the report or
    approval is missing (even if the runtime digest matches), when the approval
    decision is not approved, when evidence is reused from another mode, commit,
-   tree or digest, or when any binding differs; it changes nothing and does not
+   tree, digest or preset, or when any binding differs; it changes nothing and does not
    echo raw rejection details. Exit 0 prints one JSON activation receipt bound
    to those exact values; retain it with the switch record. Do not start step 1,
    drain lanes, replace files, or schedule `parang update --to` without it. The
@@ -2102,11 +2114,14 @@ controller, worker and every SSH or WSL-mode resident together to the same
    world-readable. Starting from the exact candidate commit, run the
    non-publishing evaluation harness against the materialized built-in
    fixtures for every qualification-required fixture for repeats 1–3, then
-   collect the actual completed `RunRecord` results and explicit
+   collect the actual completed `RunRecord` results (including each run's
+   observed `policyHeadSha`, `policyDigest` tree, `runtimeDigest`, `policyMode`
+   and `preset: "review-low"`) and explicit
    `RunAdjudication` entries into the report's `evaluation` object with
    `policyVersions: [{ policySha: <commit>, version: "v2-candidate" }]`. Do not
-   invent labels, drop repeats, or copy results from another commit: the
-   fixtures and labels are checked against the built-in specs and the runs are
+   invent labels, drop repeats, or copy results from another commit or mode: the
+   fixtures and labels are checked against the built-in specs, every run binding
+   is checked against the report and target, and the runs are
    re-scored at 3 repeats. Set the report's `mode`, `commit`, `tree`,
    `runtimeDigest`, `model: "review-luna"`, `qualified: true` and the exact
    `evaluation` above, write it as `qualification-report.json`, then compute

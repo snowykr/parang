@@ -17,6 +17,13 @@
 //   mode, commit, tree, runtimeDigest, model: "review-luna", qualified: true,
 //   evaluation: { policyVersions: [{ policySha: <report commit>, version: "v2-candidate" }],
 //     fixtures: MaterializedFixture[], runs: RunRecord[], adjudications: RunAdjudication[] } }
+//   Each run in `runs` must also record the binding observed by the runner for that execution:
+//   policyHeadSha (checkout HEAD), policyDigest (Git tree digest of the checkout, never the runtime
+//   digest), runtimeDigest (worker-reported runtime policy binding digest), policyMode (observed
+//   fixed review policy mode), and preset (the Luna operational preset "review-low"; the model
+//   label "review-luna" is separate). Every run must match the report commit, tree, runtimeDigest
+//   and mode, and preset must be "review-low"; a missing or mismatched per-run binding, including
+//   reusing runs observed under v4/off after rewriting every envelope to v4/equivalence-v1, is refused.
 //   reportSha256 is the lowercase SHA-256 of the report file's raw UTF-8 bytes.
 //   `evaluation` is the exact scoring input passed to scoreEvaluation(). Its fixtures must match
 //   the built-in EVALUATION_FIXTURES specs and include every qualification-required fixture
@@ -68,6 +75,8 @@ const OTHER_COMMIT = "4".repeat(40);
 const OTHER_TREE = "5".repeat(40);
 const OTHER_DIGEST = "6".repeat(64);
 const MODEL = "review-luna";
+const REVIEW_PRESET = "review-low";
+const OTHER_PRESET = "review-high";
 const APPROVAL_ID = "activation-approval-2026-12-31-01";
 
 interface Target {
@@ -113,10 +122,25 @@ const SOLE_ROUTE_FIXTURE_ID = "fx_7c1a9e";
 const WRONG_TARGET_FIXTURE_ID = "fx_9e42d7";
 const COVERAGE_FIXTURE_ID = "fx_72fc8b";
 
+interface RunnerObservedBinding {
+  /** Actual checkout HEAD observed for the run. */
+  readonly policyHeadSha: string;
+  /** Git tree digest of the actual checkout; never the runtime binding digest. */
+  readonly policyDigest: string;
+  /** Runtime policy binding digest reported by the checkout worker response. */
+  readonly runtimeDigest: string;
+  /** Fixed review policy mode observed for the run. */
+  readonly policyMode: Mode;
+  /** Luna operational preset; separate from the report model label "review-luna". */
+  readonly preset: string;
+}
+
+type QualificationRunRecord = RunRecord & RunnerObservedBinding;
+
 type QualificationEvaluationInput = {
   policyVersions: PolicyVersionSpec[];
   fixtures: MaterializedFixture[];
-  runs: RunRecord[];
+  runs: QualificationRunRecord[];
   adjudications: RunAdjudication[];
 };
 
@@ -219,13 +243,21 @@ function passingResultFor(fixture: MaterializedFixture): Record<string, unknown>
   );
 }
 
-function buildQualificationEvaluation(fixtures: readonly MaterializedFixture[]): QualificationEvaluationInput {
-  const runs: RunRecord[] = [];
+function buildQualificationEvaluation(
+  fixtures: readonly MaterializedFixture[],
+  mode: Mode = MODES[0],
+): QualificationEvaluationInput {
+  const runs: QualificationRunRecord[] = [];
   const adjudications: RunAdjudication[] = [];
   for (const fixture of fixtures) {
     for (let repeat = 1; repeat <= MINIMUM_REPEATS; repeat += 1) {
       runs.push({
         policySha: COMMIT,
+        policyHeadSha: COMMIT,
+        policyDigest: TREE,
+        runtimeDigest: DIGEST,
+        policyMode: mode,
+        preset: REVIEW_PRESET,
         fixtureId: fixture.fixtureId,
         repeat,
         status: "completed",
@@ -266,9 +298,10 @@ function bindPolicySha(evaluation: QualificationEvaluationInput, policySha: stri
   };
 }
 
-function qualificationEvidence(policySha: string = COMMIT): QualificationEvaluationInput {
+function qualificationEvidence(policySha: string = COMMIT, mode: Mode = MODES[0]): QualificationEvaluationInput {
   if (baseQualificationEvaluation === undefined) throw new Error("qualification fixtures were not materialized");
-  return bindPolicySha(structuredClone(baseQualificationEvaluation), policySha);
+  const bound = bindPolicySha(structuredClone(baseQualificationEvaluation), policySha);
+  return { ...bound, runs: bound.runs.map((run) => ({ ...run, policyMode: mode })) };
 }
 
 function evaluationWith(patch: (evaluation: QualificationEvaluationInput) => void): QualificationEvaluationInput {
@@ -287,6 +320,12 @@ function runIndexOf(evaluation: QualificationEvaluationInput, fixtureId: string,
   const index = evaluation.runs.findIndex((run) => run.fixtureId === fixtureId && run.repeat === repeat);
   if (index < 0) throw new Error(`missing run ${fixtureId}:${repeat}`);
   return index;
+}
+
+function omitRunField(run: QualificationRunRecord, field: keyof RunnerObservedBinding): QualificationRunRecord {
+  const copy: Record<string, unknown> = { ...run };
+  delete copy[field];
+  return copy as unknown as QualificationRunRecord;
 }
 
 function adjudicationIndexOf(evaluation: QualificationEvaluationInput, fixtureId: string, repeat: number): number {
@@ -321,7 +360,7 @@ function docsFor(options: DocOptions = {}): Docs {
     runtimeDigest,
     model: options.model ?? MODEL,
     qualified: options.qualified ?? true,
-    evaluation: options.evaluation ?? qualificationEvidence(commit),
+    evaluation: options.evaluation ?? qualificationEvidence(commit, mode as Mode),
     ...options.reportPatch,
   };
   for (const field of options.omitReportFields ?? []) delete report[field];
@@ -550,6 +589,79 @@ test("a qualification report for one mode cannot be reused to activate another m
   const offHash = sha256(off.report);
   const equiv = docsFor({ mode: MODES[1], reportText: off.report, reportSha256: offHash });
   refused(runPreflight(materialize(equiv), targetFor(MODES[1])), "mode");
+});
+
+const RUN_BINDING_FIELDS: {
+  field: keyof RunnerObservedBinding;
+  alternate: string;
+  reasons: readonly string[];
+}[] = [
+  { field: "policyHeadSha", alternate: OTHER_COMMIT, reasons: ["head", "commit", "policy", "binding", "mismatch"] },
+  { field: "policyDigest", alternate: OTHER_TREE, reasons: ["digest", "tree", "policy", "binding", "mismatch"] },
+  { field: "runtimeDigest", alternate: OTHER_DIGEST, reasons: ["runtime", "digest", "binding", "mismatch"] },
+  { field: "policyMode", alternate: MODES[1], reasons: ["mode", "policy", "binding", "mismatch"] },
+  { field: "preset", alternate: OTHER_PRESET, reasons: ["preset", "review-low", "binding", "mismatch"] },
+];
+
+for (const [observed, claimed] of [
+  [MODES[0], MODES[1]],
+  [MODES[1], MODES[0]],
+] as const) {
+  test(`qualification runs observed under ${observed} cannot qualify ${claimed} even when every envelope is rewritten (#76-red)`, () => {
+    const observedEvaluation = qualificationEvidence(COMMIT, observed);
+    const rewritten = docsFor({ mode: claimed, evaluation: observedEvaluation });
+    refused(runPreflight(materialize(rewritten), targetFor(claimed)), ["mode", "run", "binding", "mismatch"]);
+  });
+}
+
+for (const { field, alternate, reasons } of RUN_BINDING_FIELDS) {
+  test(`preflight refuses one run whose observed ${field} differs from the qualified build (#76-red)`, () => {
+    const evaluation = evaluationWith((entry) => {
+      const index = runIndexOf(entry, SOLE_ROUTE_FIXTURE_ID, 1);
+      entry.runs[index] = { ...entry.runs[index]!, [field]: alternate } as QualificationRunRecord;
+    });
+    refused(verify(docsFor({ evaluation }), BASE_TARGET), reasons);
+  });
+
+  test(`preflight refuses when every run observes a different ${field} than the qualified build (#76-red)`, () => {
+    const evaluation = evaluationWith((entry) => {
+      entry.runs = entry.runs.map((run) => ({ ...run, [field]: alternate }) as QualificationRunRecord);
+    });
+    refused(verify(docsFor({ evaluation }), BASE_TARGET), reasons);
+  });
+
+  test(`preflight refuses a run missing its observed ${field} (#76-red)`, () => {
+    const evaluation = evaluationWith((entry) => {
+      const index = runIndexOf(entry, SOLE_ROUTE_FIXTURE_ID, MINIMUM_REPEATS);
+      entry.runs[index] = omitRunField(entry.runs[index]!, field);
+    });
+    refused(verify(docsFor({ evaluation }), BASE_TARGET), reasons);
+  });
+}
+
+test("preflight refuses a run whose policyDigest is the runtime digest rather than the checkout Git tree (#76-red)", () => {
+  const evaluation = evaluationWith((entry) => {
+    entry.runs = entry.runs.map((run) => ({ ...run, policyDigest: DIGEST }) as QualificationRunRecord);
+  });
+  refused(verify(docsFor({ evaluation }), BASE_TARGET), ["policy", "digest", "tree", "runtime", "mismatch"]);
+});
+
+test("preflight binds the Luna operational preset review-low separately from the review-luna model label (#76-red)", () => {
+  const docs = docsFor();
+  const report = JSON.parse(docs.report) as {
+    model: string;
+    evaluation: { runs: { preset?: string }[] };
+  };
+  expect(report.model).toBe(MODEL);
+  expect(report.evaluation.runs.every((run) => run.preset === REVIEW_PRESET)).toBe(true);
+
+  const modelAsPreset = evaluationWith((entry) => {
+    entry.runs = entry.runs.map((run) => ({ ...run, preset: MODEL }) as QualificationRunRecord);
+  });
+  refused(verify(docsFor({ evaluation: modelAsPreset }), BASE_TARGET), ["preset", "review-low", "model", "binding"]);
+
+  const presetAsModel = docsFor({ reportPatch: { model: REVIEW_PRESET } });
+  refused(verify(presetAsModel, BASE_TARGET), ["model", "luna"]);
 });
 
 test("a qualification report for one commit cannot be reused to activate another commit", () => {

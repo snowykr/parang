@@ -2,6 +2,7 @@ import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import {
   type NativeReviewAnalysis,
   parseNativeReviewAnalysis,
+  parseResultJson,
   validateNativeReviewEvidence,
 } from "../review/analysis.js";
 import type { AttributionIndependentEvidence } from "../review/attribution.js";
@@ -231,6 +232,44 @@ export async function buildEquivalenceProofCitationVerifier(
 
 function canonical(value: unknown): string {
   return canonicalizeJson(value as JsonValue);
+}
+
+function resubmissionComparable(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const root = value as Record<string, unknown>;
+  if (!Array.isArray(root.findings)) return undefined;
+  const findings: string[] = [];
+  for (const entry of root.findings) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+    const { explanation: _explanation, ...rest } = entry as Record<string, unknown>;
+    findings.push(canonical(rest));
+  }
+  findings.sort();
+  const { findings: _findings, ...rest } = root;
+  return canonical({ ...rest, findings });
+}
+
+/**
+ * True only when the optional follow-up resubmission preserves the frozen model
+ * response except for finding explanations and finding order. Any disposition,
+ * verdict, evidence, attribution or finding-set change must reach the existing
+ * validation gates instead of falling back here.
+ */
+export function equivalenceResubmissionDiffersOnlyByExplanationOrOrder(
+  snapshot: EquivalenceSnapshot,
+  resubmitted: string,
+): boolean {
+  let expected: unknown;
+  let actual: unknown;
+  try {
+    expected = parseResultJson(snapshot.modelText);
+    actual = parseResultJson(resubmitted);
+  } catch {
+    return false;
+  }
+  const left = resubmissionComparable(expected);
+  const right = resubmissionComparable(actual);
+  return left !== undefined && right !== undefined && left === right;
 }
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {

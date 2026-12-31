@@ -52,6 +52,7 @@ import {
 } from "./gjc-review-equivalence.js";
 import {
   buildEquivalenceProofCitationVerifier,
+  equivalenceResubmissionDiffersOnlyByExplanationOrOrder,
   parseEquivalenceDeadlineAt,
   prepareEquivalenceBatch,
   validateEquivalenceReplacement,
@@ -971,7 +972,9 @@ export async function runReviewProcess(
         await Bun.sleep(100);
       }
     };
-    type Step = { text: string } | { reason: ReviewSteeringReason; message: string; fail: () => never };
+    type Step =
+      | { text: string; frozenAccepted?: true }
+      | { reason: ReviewSteeringReason; message: string; fail: () => never };
     const failWith = (message: string) => (): never => {
       throw new Error(`${message} after ${steering.turns} steering turns`);
     };
@@ -994,7 +997,7 @@ export async function runReviewProcess(
     const observeCounter = (counter: ReviewEquivalenceCounter): void => {
       diagnostics?.observeEquivalence(counter);
     };
-    const fallbackTerminal = (pending: PendingEquivalence): Step => {
+    const fallbackTerminal = (pending: PendingEquivalence, frozenAccepted = false): Step => {
       disarmOptionalCutoff();
       observeCounter("fallback");
       pending.snapshot.groupIds.forEach(() => {
@@ -1002,7 +1005,7 @@ export async function runReviewProcess(
       });
       pending.batch.dispose();
       if (pendingEquivalence === pending) pendingEquivalence = undefined;
-      return { text: pending.hostText };
+      return frozenAccepted ? { text: pending.hostText, frozenAccepted: true } : { text: pending.hostText };
     };
     const raceOptionalCutoff = async <T>(work: Promise<T>): Promise<T | typeof CUTOFF_TOKEN> => {
       const signal = cutoffSignal;
@@ -1156,20 +1159,28 @@ export async function runReviewProcess(
               .map((part) => part.text)
               .join("")
           : "";
-      // A resubmission after the optional equivalence batch is compared directly
-      // with the frozen F_model. Any mismatch, including an empty response, keeps
-      // the frozen F_host without re-entering the result, adjudication or
-      // attribution gates; a matching resubmission goes straight to proof checks.
-      if (gate.kind === "accepted" && equivalenceRequested && pendingEquivalence !== undefined) {
+      // A failed or empty optional follow-up abandons only the optional batch:
+      // the already accepted F_host stands without consuming a steering turn.
+      if (equivalenceRequested && pendingEquivalence !== undefined) {
         const pending = pendingEquivalence;
         if (cutoffReached) return { text: pending.hostText };
-        if (!equivalenceModelResponseMatches(pending.snapshot, text)) {
+        if (!text.trim()) return fallbackTerminal(pending, true);
+      }
+      // A resubmission after the optional equivalence batch is compared directly
+      // with the frozen F_model. An exact match was already host-validated and
+      // goes straight to proof checks; a reworded or reordered resubmission
+      // discards the proofs and keeps F_host. Any other mismatch must pass the
+      // existing result, evidence, adjudication and attribution gates first.
+      if (gate.kind === "accepted" && equivalenceRequested && pendingEquivalence !== undefined) {
+        const pending = pendingEquivalence;
+        if (equivalenceModelResponseMatches(pending.snapshot, text))
+          return terminalAccepted(pending.hostText, pending.hostAnalysis, text);
+        if (equivalenceResubmissionDiffersOnlyByExplanationOrOrder(pending.snapshot, text)) {
           pending.snapshot.pairs.forEach(() => {
             observeCounter("rejected");
           });
           return fallbackTerminal(pending);
         }
-        return terminalAccepted(pending.hostText, pending.hostAnalysis, text);
       }
       if (!text.trim())
         return {
@@ -1525,14 +1536,14 @@ export async function runReviewProcess(
     lastAssistant = undefined;
     await session.prompt(prompt);
     let text: string;
-    let terminalFromCutoff = false;
+    let terminalFrozen = false;
     for (;;) {
       await abortTask;
       if (observationFailure) throw observationFailure;
       if (aborted) throw new Error("Review session was aborted");
       if (cutoffReached) {
         text = cutoffTerminal();
-        terminalFromCutoff = true;
+        terminalFrozen = true;
         break;
       }
       // Background completions can start their own coordinator turn after `prompt` returns.
@@ -1541,7 +1552,7 @@ export async function runReviewProcess(
       if (aborted) throw new Error("Review session was aborted");
       if (cutoffReached || typeof settled === "symbol") {
         text = cutoffTerminal();
-        terminalFromCutoff = true;
+        terminalFrozen = true;
         break;
       }
       const evaluated = await raceOptionalCutoff(evaluate());
@@ -1550,12 +1561,13 @@ export async function runReviewProcess(
       if (aborted) throw new Error("Review session was aborted");
       if (cutoffReached || typeof evaluated === "symbol") {
         text = cutoffTerminal();
-        terminalFromCutoff = true;
+        terminalFrozen = true;
         break;
       }
       const step = evaluated as Step;
       if ("text" in step) {
         text = step.text;
+        terminalFrozen = step.frozenAccepted === true;
         break;
       }
       if (steering.turns >= REVIEW_STEERING_TURN_LIMIT) {
@@ -1574,19 +1586,19 @@ export async function runReviewProcess(
       if (aborted) throw new Error("Review session was aborted");
       if (cutoffReached || typeof prompted === "symbol") {
         text = cutoffTerminal();
-        terminalFromCutoff = true;
+        terminalFrozen = true;
         break;
       }
     }
     if (observationFailure) throw observationFailure;
     if (abortRejected) throw new Error("Review abort cleanup failed");
     if (aborted) throw new Error("Review session was aborted");
-    if (!terminalFromCutoff) criticEvidence.assertAccepted();
+    if (!terminalFrozen) criticEvidence.assertAccepted();
     if (terminalSocket) await sendReviewTerminalAnalysis(terminalSocket, text);
     if (observationFailure) throw observationFailure;
     if (abortRejected) throw new Error("Review abort cleanup failed");
     if (aborted) throw new Error("Review session was aborted");
-    if (!terminalFromCutoff) criticEvidence.assertAccepted();
+    if (!terminalFrozen) criticEvidence.assertAccepted();
     completed = true;
     diagnostics?.finish("completed", true);
     await new Promise<void>((resolve) => process.stdout.write(text, () => resolve()));

@@ -22,12 +22,20 @@ export interface EquivalenceOrigin {
   readonly digest: string;
 }
 
-/** Compact accepted-submission record: key, order, axis and exact finding hash only. */
+/** Compact accepted-submission record: key, order, axis, normalized axes and exact finding hash only. */
 export interface EquivalenceOriginDescriptor {
   readonly key: string;
   readonly axis: ReviewAxis;
   readonly ordinal: number;
+  /** Original finding axes, deduplicated and sorted like the parser, used to verify recovered unions. */
+  readonly axes: readonly ReviewAxis[];
   readonly digest: string;
+}
+
+/** Verified origin-to-survivor mapping for one retained provisional union owner. */
+export interface EquivalenceUnionOrigins {
+  readonly findingIndex: number;
+  readonly originKeys: readonly string[];
 }
 
 export type EquivalenceExclusionReason = "unmatched" | "ambiguous_origin" | "ambiguous_match";
@@ -250,6 +258,28 @@ function copyFinding(finding: EquivalenceFinding): EquivalenceFinding {
     : { ...base, hostConfirmation: finding.hostConfirmation.map((entry) => ({ ...entry })) };
 }
 
+function normalizedPath(path: string): string {
+  let normalized = path;
+  while (normalized.startsWith("./")) normalized = normalized.slice(2);
+  return normalized;
+}
+
+function normalizedEvidenceForDigest(evidence: EquivalenceFinding["evidence"]) {
+  const path = normalizedPath(evidence.path);
+  return path === evidence.path ? evidence : { ...evidence, path };
+}
+
+function normalizedAttributionForDigest(attribution: EquivalenceFinding["attribution"]) {
+  let changed = false;
+  const anchors = attribution.anchors.map((anchor) => {
+    const path = normalizedPath(anchor.path);
+    if (path === anchor.path) return anchor;
+    changed = true;
+    return { ...anchor, path };
+  });
+  return changed ? { ...attribution, anchors } : attribution;
+}
+
 function normalizedFindingWithoutHost(finding: EquivalenceFinding) {
   return {
     severity: finding.severity,
@@ -258,8 +288,8 @@ function normalizedFindingWithoutHost(finding: EquivalenceFinding) {
     action: finding.action,
     blocking: finding.blocking,
     axes: sortedAxes(finding.axes),
-    evidence: finding.evidence,
-    attribution: finding.attribution,
+    evidence: normalizedEvidenceForDigest(finding.evidence),
+    attribution: normalizedAttributionForDigest(finding.attribution),
   };
 }
 
@@ -313,6 +343,7 @@ export function equivalenceOriginDescriptor(
     key: `${axis}:${ordinal}`,
     axis,
     ordinal,
+    axes: sortedAxes(finding.axes),
     digest: digestJson(normalizedFindingWithoutHost(finding)),
   };
 }
@@ -350,12 +381,15 @@ export function collectEquivalenceOrigins(
 
 /**
  * Reconstructs accepted origins only from the frozen host findings whose exact
- * normalized finding hash matches the stored descriptor. Unmatched origins are
- * dropped instead of resurrecting text the host did not retain.
+ * normalized finding hash matches the stored descriptor. A verified provisional
+ * union mapping may reconstruct each merged origin with its original axes, and
+ * only when that origin's normalized digest still matches exactly. Unmatched or
+ * unverified origins are dropped instead of resurrecting text the host did not retain.
  */
 export function reconstructEquivalenceOrigins(
   descriptors: readonly EquivalenceOriginDescriptor[],
   survivingFindings: readonly EquivalenceFinding[],
+  unionOrigins: readonly EquivalenceUnionOrigins[] = [],
 ): readonly EquivalenceOrigin[] {
   const survivorsByDigest = new Map<string, EquivalenceFinding[]>();
   for (const finding of survivingFindings) {
@@ -365,15 +399,55 @@ export function reconstructEquivalenceOrigins(
     if (existing) existing.push(base);
     else survivorsByDigest.set(digest, [base]);
   }
-  const origins: EquivalenceOrigin[] = [];
+  const descriptorsByKey = new Map(descriptors.map((descriptor) => [descriptor.key, descriptor] as const));
+  const reconstructed = new Map<string, EquivalenceFinding>();
   for (const descriptor of descriptors) {
     const match = survivorsByDigest.get(descriptor.digest)?.[0];
-    if (match === undefined) continue;
+    if (match !== undefined) reconstructed.set(descriptor.key, copyFindingBase(match));
+  }
+  for (const union of unionOrigins) {
+    const survivor = survivingFindings[union.findingIndex];
+    if (survivor === undefined || union.originKeys.length < 2) continue;
+    if (new Set(union.originKeys).size !== union.originKeys.length) continue;
+    const survivorAxes = new Set(survivor.axes);
+    const recovered: Array<{ readonly key: string; readonly finding: EquivalenceFinding }> = [];
+    const originAxes = new Set<string>();
+    let verified = true;
+    for (const key of union.originKeys) {
+      const descriptor = descriptorsByKey.get(key);
+      if (descriptor === undefined || originAxes.has(descriptor.axis)) {
+        verified = false;
+        break;
+      }
+      originAxes.add(descriptor.axis);
+      if (descriptor.axes.length === 0 || !descriptor.axes.every((axis) => survivorAxes.has(axis))) {
+        verified = false;
+        break;
+      }
+      const originFinding: EquivalenceFinding = {
+        ...copyFindingBase(survivor),
+        axes: [...descriptor.axes],
+      };
+      if (digestJson(normalizedFindingWithoutHost(originFinding)) !== descriptor.digest) {
+        verified = false;
+        break;
+      }
+      recovered.push({ key, finding: originFinding });
+    }
+    if (!verified) continue;
+    for (const origin of recovered) {
+      if (!reconstructed.has(origin.key)) reconstructed.set(origin.key, origin.finding);
+    }
+  }
+  const origins: EquivalenceOrigin[] = [];
+  for (const descriptor of descriptors) {
+    const finding = reconstructed.get(descriptor.key);
+    if (finding === undefined) continue;
     origins.push({
       key: descriptor.key,
       axis: descriptor.axis,
       ordinal: descriptor.ordinal,
-      finding: copyFindingBase(match),
+      finding: copyFindingBase(finding),
       digest: descriptor.digest,
     });
   }

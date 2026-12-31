@@ -175,7 +175,9 @@ export interface ReviewCandidateReport {
   readonly rootIdentity: string;
   /** Exact raw text, complete witness and disposition hash without axes, used for provisional union ownership. */
   readonly ownershipRoot?: string;
-  /** Exact raw text and complete witness hash without axes or disposition, used for pure downgrades. */
+  /** Parser-normalized ownership root used only to match a final frozen finding. */
+  readonly normalizedOwnershipRoot?: string;
+  /** Parser-normalized text and complete witness hash without axes or disposition, used for pure downgrades. */
   readonly ownershipWitness?: string;
   /** Hash of the root-cause text without citation or axes, used to resolve a unique citation correction. */
   readonly logicalRoot: string;
@@ -192,10 +194,15 @@ interface MutableCandidate {
   readonly candidate: string;
   readonly rootIdentity: string;
   readonly ownershipRoot: string | undefined;
+  readonly normalizedOwnershipRoot: string | undefined;
   readonly ownershipWitness: string | undefined;
   readonly logicalRoot: string;
   /** Submitting axes already mapped into this provisional owner. */
   readonly sources: Set<string>;
+  /** Accepted origin keys (`axis:0-based-ordinal`) merged into this provisional owner. */
+  readonly originKeys: Set<string>;
+  /** Same-axis duplicate or duplicate-claim root: never retained or reused as a union owner. */
+  ownershipAmbiguous: boolean;
   /** Single site from the canonical countercheck assignment; confirmation restores only this site. */
   confirmationSite: string | undefined;
   readonly keys: Set<string>;
@@ -481,7 +488,7 @@ function findingIdentities(value: unknown): FindingIdentities | undefined {
   };
 }
 
-function completeWitnessHash(value: Record<string, unknown>): string | undefined {
+function completeWitnessHash(value: Record<string, unknown>, normalizePaths: boolean): string | undefined {
   const evidence = record(value.evidence);
   if (
     !evidence ||
@@ -503,6 +510,7 @@ function completeWitnessHash(value: Record<string, unknown>): string | undefined
     attribution.anchors.length === 0
   )
     return undefined;
+  const witnessPath = (path: string): string => (normalizePaths ? stripLeadingDotSlashes(path) : path);
   const anchors: string[] = [];
   for (const anchorValue of attribution.anchors as readonly unknown[]) {
     const anchor = record(anchorValue);
@@ -518,7 +526,7 @@ function completeWitnessHash(value: Record<string, unknown>): string | undefined
     anchors.push(
       hashTuple("anchor", [
         anchor.revision as string,
-        anchor.path as string,
+        witnessPath(anchor.path as string),
         anchor.startLine as number,
         anchor.endLine as number,
         anchor.quote as string,
@@ -527,7 +535,7 @@ function completeWitnessHash(value: Record<string, unknown>): string | undefined
   }
   return hashTuple("complete-witness", [
     evidence.revision as string,
-    evidence.path as string,
+    witnessPath(evidence.path as string),
     evidence.startLine as number,
     evidence.endLine as number,
     evidence.quote as string,
@@ -542,7 +550,7 @@ function completeWitnessHash(value: Record<string, unknown>): string | undefined
 function exactOwnershipWitness(value: unknown): string | undefined {
   const item = record(value);
   if (!item || !validFindingIdentity(item)) return undefined;
-  const witness = completeWitnessHash(item);
+  const witness = completeWitnessHash(item, true);
   if (witness === undefined) return undefined;
   return hashTuple("ownership-witness", [
     item.title as string,
@@ -552,10 +560,10 @@ function exactOwnershipWitness(value: unknown): string | undefined {
   ]);
 }
 
-function exactOwnershipRoot(value: unknown): string | undefined {
+function exactOwnershipRoot(value: unknown, normalizePaths: boolean): string | undefined {
   const item = record(value);
   if (!item || !validFindingIdentity(item)) return undefined;
-  const witness = completeWitnessHash(item);
+  const witness = completeWitnessHash(item, normalizePaths);
   if (witness === undefined) return undefined;
   const severity = parseSeverity(item.severity);
   if (severity === undefined || typeof item.blocking !== "boolean") return undefined;
@@ -570,7 +578,7 @@ function exactOwnershipRoot(value: unknown): string | undefined {
 }
 
 function exactOwnershipIdentity(value: unknown): string | undefined {
-  const root = exactOwnershipRoot(value);
+  const root = exactOwnershipRoot(value, true);
   if (root === undefined) return undefined;
   const item = record(value)!;
   const axes = [...new Set(item.axes as readonly string[])].sort();
@@ -578,8 +586,8 @@ function exactOwnershipIdentity(value: unknown): string | undefined {
 }
 
 function candidateOwnershipIdentity(candidate: MutableCandidate): string | undefined {
-  if (candidate.ownershipRoot === undefined) return undefined;
-  return hashTuple("ownership-identity", [candidate.ownershipRoot, [...candidate.axes].sort().join(",")]);
+  if (candidate.normalizedOwnershipRoot === undefined) return undefined;
+  return hashTuple("ownership-identity", [candidate.normalizedOwnershipRoot, [...candidate.axes].sort().join(",")]);
 }
 
 function candidateIdentity(candidate: MutableCandidate): string {
@@ -671,6 +679,10 @@ function matchCandidates(
   const exactFindings = new Set<number>();
   const exactOwners = new Map<number, number[]>();
   for (const [candidateIndex, candidate] of candidates.entries()) {
+    if (candidate.ownershipAmbiguous) {
+      resolved[candidateIndex] = { kind: "conflicted", reason: "exact" };
+      continue;
+    }
     const identity = candidateIdentity(candidate);
     const ownership = candidateOwnershipIdentity(candidate);
     const confirmedCandidate = confirmed.has(candidateIndex);
@@ -797,13 +809,15 @@ function captureFinding(value: unknown, ordinal: number): ReviewCandidateReport 
   // candidates never require an independent countercheck to be omitted.
   if (!blocking && severity !== "P0" && severity !== "P1") return undefined;
   const axes = [...new Set(item.axes as readonly string[])].sort();
-  const ownershipRoot = exactOwnershipRoot(item);
+  const ownershipRoot = exactOwnershipRoot(item, false);
+  const normalizedOwnershipRoot = exactOwnershipRoot(item, true);
   const ownershipWitness = exactOwnershipWitness(item);
   return {
     ordinal,
     identity: identities.identity,
     rootIdentity: identities.root,
     ...(ownershipRoot === undefined ? {} : { ownershipRoot }),
+    ...(normalizedOwnershipRoot === undefined ? {} : { normalizedOwnershipRoot }),
     ...(ownershipWitness === undefined ? {} : { ownershipWitness }),
     logicalRoot: identities.logicalRoot,
     site: identities.site,
@@ -1053,6 +1067,8 @@ export class ReviewAdjudicationLedger {
   private readonly attributionDigests = new Set<string>();
   private readonly attributionRequestTasks: AttributionCheckRequestTask[] = [];
   private readonly children = new Map<string, RequestChild>();
+  private readonly ownershipClaims = new Map<string, Map<string, number>>();
+  private readonly ambiguousOwnershipRoots = new Set<string>();
   private overflow = false;
 
   /** Pre-registers exact witness digests, optionally with their host-canonical assignment body. */
@@ -1349,6 +1365,14 @@ export class ReviewAdjudicationLedger {
 
   recordCandidates(axis: string, reports: readonly ReviewCandidateReport[]): void {
     const state = privateState(this);
+    // Decide same-axis duplicate ownership across the whole submission before
+    // any report can tentatively merge with an earlier owner.
+    const batchRootCounts = new Map<string, number>();
+    for (const report of reports) {
+      if (report.ownershipRoot === undefined) continue;
+      batchRootCounts.set(report.ownershipRoot, (batchRootCounts.get(report.ownershipRoot) ?? 0) + 1);
+    }
+    for (const [root, count] of batchRootCounts) if (count > 1) this.markOwnershipAmbiguous(root);
     for (const report of reports) {
       const source = reportSource.get(report);
       const assignment = source === undefined ? undefined : countercheckAssignment(axis, report.ordinal, source);
@@ -1362,9 +1386,31 @@ export class ReviewAdjudicationLedger {
     }
   }
 
+  private markOwnershipAmbiguous(root: string): void {
+    this.ambiguousOwnershipRoots.add(root);
+    for (const candidate of this.candidates) {
+      if (candidate.ownershipRoot === root) candidate.ownershipAmbiguous = true;
+    }
+  }
+
+  private claimOwnership(axis: string, root: string | undefined): boolean {
+    if (root === undefined) return false;
+    let claims = this.ownershipClaims.get(root);
+    if (claims === undefined) {
+      claims = new Map<string, number>();
+      this.ownershipClaims.set(root, claims);
+    }
+    const count = (claims.get(axis) ?? 0) + 1;
+    claims.set(axis, count);
+    if (count > 1) this.markOwnershipAmbiguous(root);
+    return this.ambiguousOwnershipRoots.has(root);
+  }
+
   private addCandidate(axis: string, report: ReviewCandidateReport): MutableCandidate | undefined {
     const candidate = `${axis}:${report.ordinal}`;
+    const originKey = `${axis}:${report.ordinal - 1}`;
     const keys = new Set(report.keys);
+    const ambiguous = this.claimOwnership(axis, report.ownershipRoot);
     const merge = (existing: MutableCandidate): MutableCandidate => {
       for (const key of keys) existing.keys.add(key);
       if (
@@ -1375,6 +1421,8 @@ export class ReviewAdjudicationLedger {
       existing.blocking = existing.blocking || report.blocking;
       for (const item of report.axes) existing.axes.add(item);
       existing.sources.add(axis);
+      existing.originKeys.add(originKey);
+      if (ambiguous) existing.ownershipAmbiguous = true;
       return existing;
     };
     const sameId = this.candidates.find((item) => item.candidate === candidate);
@@ -1384,9 +1432,12 @@ export class ReviewAdjudicationLedger {
     // witness, a same-axis duplicate, or more than one candidate claimant
     // stays isolated and fails closed.
     const ownershipMatches =
-      report.ownershipRoot === undefined
+      report.ownershipRoot === undefined || ambiguous
         ? []
-        : this.candidates.filter((item) => item.ownershipRoot === report.ownershipRoot && !item.sources.has(axis));
+        : this.candidates.filter(
+            (item) =>
+              item.ownershipRoot === report.ownershipRoot && !item.sources.has(axis) && !item.ownershipAmbiguous,
+          );
     if (ownershipMatches.length === 1) return merge(ownershipMatches[0]!);
     if (this.candidates.length >= REVIEW_ADJUDICATION_RECEIPT_LIMIT) {
       this.overflow = true;
@@ -1396,10 +1447,13 @@ export class ReviewAdjudicationLedger {
       candidate,
       rootIdentity: report.rootIdentity,
       ownershipRoot: report.ownershipRoot,
+      normalizedOwnershipRoot: report.normalizedOwnershipRoot,
       ownershipWitness: report.ownershipWitness,
       logicalRoot: report.logicalRoot,
       confirmationSite: undefined,
       sources: new Set([axis]),
+      originKeys: new Set([originKey]),
+      ownershipAmbiguous: ambiguous,
       keys,
       ...(report.severity === undefined ? {} : { severity: report.severity }),
       blocking: report.blocking,
@@ -1835,6 +1889,31 @@ export class ReviewAdjudicationLedger {
   /** Resolved retained matches between ledger candidates and this analysis, excluding ambiguous candidates. */
   candidateMatches(analysis: NativeReviewAnalysis): readonly ReviewCandidateFindingMatch[] {
     return this.retainedMatches(this.resolveMatches(analysis).matches);
+  }
+
+  /**
+   * Verified provisional-union origin mapping for surviving host findings. Only
+   * an unambiguous retained provisional owner that still matches the final
+   * finding by parser-normalized exact ownership exposes the accepted origin
+   * keys it merged; everything else withholds the mapping and fails closed.
+   */
+  provisionalUnionOrigins(analysis: Pick<NativeReviewAnalysis, "findings">): readonly {
+    readonly findingIndex: number;
+    readonly originKeys: readonly string[];
+  }[] {
+    const { findings, matches } = this.resolveMatches(analysis);
+    const result: { readonly findingIndex: number; readonly originKeys: readonly string[] }[] = [];
+    for (const [candidateIndex, candidate] of this.candidates.entries()) {
+      if (candidate.ownershipAmbiguous || candidate.originKeys.size < 2 || candidate.sources.size < 2) continue;
+      const match = matches[candidateIndex]!;
+      if (match.kind !== "retained") continue;
+      const ownership = candidateOwnershipIdentity(candidate);
+      if (ownership === undefined) continue;
+      const finding = findings[match.findingIndex]!;
+      if (finding.ownershipIdentity === undefined || finding.ownershipIdentity !== ownership) continue;
+      result.push({ findingIndex: match.findingIndex, originKeys: [...candidate.originKeys].sort() });
+    }
+    return result;
   }
 
   /**

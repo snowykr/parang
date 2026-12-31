@@ -28,6 +28,7 @@ const REPORT_KIND = "review-qualification-report";
 const APPROVAL_KIND = "review-activation-approval";
 const RECEIPT_KIND = "review-activation-receipt";
 const QUALIFICATION_MODEL = "review-luna";
+const LUNA_PRESET = "review-low";
 const CANDIDATE_POLICY_VERSION = "v2-candidate";
 const STANDARD_MINIMUM_REPEATS = 3;
 const FIXTURE_SPEC_BY_ID = new Map(EVALUATION_FIXTURES.map((spec) => [spec.id, spec]));
@@ -47,6 +48,13 @@ Verify the activation record, its qualification report and the separate
 activation approval against the exact target build (mode, commit, tree and
 runtime digest). Exit 0 prints a JSON activation receipt for the switch record.
 Any missing or mismatched binding is refused with exit 1: nothing is switched.`;
+
+interface ReportEnvelope {
+  readonly mode: string;
+  readonly commit: string;
+  readonly tree: string;
+  readonly runtimeDigest: string;
+}
 
 interface Options {
   readonly mode: string;
@@ -241,8 +249,83 @@ function validateEvaluationFixture(raw: unknown, seen: Set<string>): void {
   }
 }
 
+function validateRunObservedBinding(run: Record<string, unknown>, envelope: ReportEnvelope): void {
+  const binding = "qualification report evaluation run";
+
+  const policyHeadSha = run.policyHeadSha;
+  if (typeof policyHeadSha !== "string" || policyHeadSha.trim() === "") {
+    throw new Refusal(
+      `${binding} policyHeadSha is missing (run policy binding mismatch against qualification report commit)`,
+    );
+  }
+  if (!SHA40.test(policyHeadSha)) {
+    throw new Refusal(`${binding} policyHeadSha must be a 40-character Git commit SHA (run policy binding mismatch)`);
+  }
+  if (policyHeadSha !== envelope.commit) {
+    throw new Refusal(
+      `${binding} policyHeadSha does not match qualification report commit (run policy binding mismatch)`,
+    );
+  }
+
+  const policyDigest = run.policyDigest;
+  if (typeof policyDigest !== "string" || policyDigest.trim() === "") {
+    throw new Refusal(`${binding} policyDigest is missing (run policy binding mismatch against checkout Git tree)`);
+  }
+  if (!SHA40.test(policyDigest)) {
+    throw new Refusal(
+      `${binding} policyDigest must be a 40-character checkout Git tree SHA, never the runtime digest (run policy binding mismatch)`,
+    );
+  }
+  if (policyDigest === envelope.runtimeDigest) {
+    throw new Refusal(
+      `${binding} policyDigest must be the checkout Git tree, not the runtime digest (run policy binding mismatch)`,
+    );
+  }
+  if (policyDigest !== envelope.tree) {
+    throw new Refusal(
+      `${binding} policyDigest does not match qualification report tree (run policy binding mismatch: checkout Git tree, never runtime digest)`,
+    );
+  }
+
+  const runtimeDigest = run.runtimeDigest;
+  if (typeof runtimeDigest !== "string" || runtimeDigest.trim() === "") {
+    throw new Refusal(`${binding} runtimeDigest is missing (run runtime binding mismatch)`);
+  }
+  if (!SHA256.test(runtimeDigest)) {
+    throw new Refusal(`${binding} runtimeDigest must be a 64-character SHA-256 (run runtime binding mismatch)`);
+  }
+  if (runtimeDigest !== envelope.runtimeDigest) {
+    throw new Refusal(
+      `${binding} runtimeDigest does not match qualification report runtime digest (run binding mismatch)`,
+    );
+  }
+
+  const policyMode = run.policyMode;
+  if (typeof policyMode !== "string" || policyMode.trim() === "") {
+    throw new Refusal(`${binding} policyMode is missing (run policy mode binding mismatch)`);
+  }
+  if (!MODES.has(policyMode)) {
+    throw new Refusal(`${binding} policyMode must be v4/off or v4/equivalence-v1 (run policy mode binding mismatch)`);
+  }
+  if (policyMode !== envelope.mode) {
+    throw new Refusal(`${binding} policyMode does not match qualification report mode (run policy binding mismatch)`);
+  }
+
+  const preset = run.preset;
+  if (typeof preset !== "string" || preset.trim() === "") {
+    throw new Refusal(
+      `${binding} preset is missing; required operational preset is ${LUNA_PRESET} (run binding mismatch)`,
+    );
+  }
+  if (preset !== LUNA_PRESET) {
+    throw new Refusal(
+      `${binding} preset must be ${LUNA_PRESET}, an operational preset separate from the ${QUALIFICATION_MODEL} model label (run binding mismatch)`,
+    );
+  }
+}
+
 function validateEvaluation(
-  reportCommit: string,
+  envelope: ReportEnvelope,
   evaluation: unknown,
 ): {
   policyVersions: PolicyVersionSpec[];
@@ -269,7 +352,7 @@ function validateEvaluation(
   if (!isRecord(policy) || policy.version !== CANDIDATE_POLICY_VERSION) {
     throw new Refusal("qualification report evaluation policy version must be v2-candidate");
   }
-  if (typeof policy.policySha !== "string" || policy.policySha !== reportCommit) {
+  if (typeof policy.policySha !== "string" || policy.policySha !== envelope.commit) {
     throw new Refusal("qualification report evaluation policy SHA does not match qualification report commit");
   }
 
@@ -286,9 +369,10 @@ function validateEvaluation(
     if (!isRecord(run)) {
       throw new Refusal("qualification report evaluation runs are invalid");
     }
-    if (run.policySha !== reportCommit) {
+    if (run.policySha !== envelope.commit) {
       throw new Refusal("qualification report evaluation run policy SHA does not match qualification report commit");
     }
+    validateRunObservedBinding(run, envelope);
     const key = `${String(run.policySha)}\u0000${String(run.fixtureId)}\u0000${String(run.repeat)}`;
     if (seenRuns.has(key)) {
       throw new Refusal("qualification report evaluation has duplicate run");
@@ -300,7 +384,7 @@ function validateEvaluation(
     if (!isRecord(adjudication)) {
       throw new Refusal("qualification report evaluation adjudications are invalid");
     }
-    if (adjudication.policySha !== reportCommit) {
+    if (adjudication.policySha !== envelope.commit) {
       throw new Refusal(
         "qualification report evaluation adjudication policy SHA does not match qualification report commit",
       );
@@ -320,8 +404,9 @@ function validateEvaluation(
   };
 }
 
-function verifyQualificationEvaluation(reportCommit: string, evaluation: unknown): void {
-  const inputs = validateEvaluation(reportCommit, evaluation);
+function verifyQualificationEvaluation(envelope: ReportEnvelope, evaluation: unknown): void {
+  const reportCommit = envelope.commit;
+  const inputs = validateEvaluation(envelope, evaluation);
   let scored: ReturnType<typeof scoreEvaluation>;
   try {
     scored = scoreEvaluation({ ...inputs, minimumRepeats: STANDARD_MINIMUM_REPEATS });
@@ -382,7 +467,10 @@ function verify(options: Options): void {
     throw new Refusal(`qualification report model must be ${QUALIFICATION_MODEL}`);
   }
   if (report.qualified !== true) throw new Refusal("qualification report is not qualified");
-  verifyQualificationEvaluation(reportCommit, report.evaluation);
+  verifyQualificationEvaluation(
+    { mode: reportMode, commit: reportCommit, tree: reportTree, runtimeDigest: reportRuntimeDigest },
+    report.evaluation,
+  );
 
   const approval = objectFrom(readText(options.approval, "activation approval"), "activation approval");
   checkEnvelope(approval, APPROVAL_KIND, "activation approval");

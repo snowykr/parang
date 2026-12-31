@@ -237,11 +237,26 @@ function parseSteering(input: unknown): EvaluationDiagnosticsSteering | Unknown 
   if (input === "unknown") return "unknown";
   const raw = exactObject(input, ["turns", "byReason", "unresolved"]);
   const turns = boundedNumber(raw.turns, REVIEW_STEERING_TURN_LIMIT);
-  const byReasonRaw = exactObject(raw.byReason, REVIEW_STEERING_REASONS);
+  if (!isRecord(raw.byReason)) invalid();
+  const byReasonRaw = raw.byReason;
+  // Older projections shipped before the equivalence reason omit only that
+  // key. Tolerate exactly that omission and reject every other missing or
+  // unexpected key.
+  const missingEquivalence = !Object.hasOwn(byReasonRaw, "equivalence");
+  const expected = missingEquivalence
+    ? REVIEW_STEERING_REASONS.filter((reason) => reason !== "equivalence")
+    : REVIEW_STEERING_REASONS;
+  const allowed: readonly string[] = REVIEW_STEERING_REASONS;
+  if (
+    Object.keys(byReasonRaw).length !== expected.length ||
+    expected.some((reason) => !Object.hasOwn(byReasonRaw, reason)) ||
+    Object.keys(byReasonRaw).some((key) => !allowed.includes(key))
+  )
+    invalid();
   const byReason = {} as Record<ReviewSteeringReason, number>;
   let sum = 0;
   for (const reason of REVIEW_STEERING_REASONS) {
-    const count = boundedNumber(byReasonRaw[reason]);
+    const count = Object.hasOwn(byReasonRaw, reason) ? boundedNumber(byReasonRaw[reason]) : 0;
     byReason[reason] = count;
     sum = Math.min(MAX_NUMBER, sum + count);
   }

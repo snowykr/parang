@@ -1374,8 +1374,9 @@ export class ReviewCriticEvidence {
   }
 
   /**
-   * Reconstructs accepted origins only from descriptor hashes and the surviving
-   * frozen host findings supplied by the caller. Unmatched descriptors drop.
+   * Reconstructs accepted origins only from descriptor hashes, verified
+   * provisional-union ownership and the surviving frozen host findings supplied
+   * by the caller. Unmatched or unverified descriptors drop.
    */
   equivalenceOrigins(survivingFindings: readonly EquivalenceFinding[]): readonly EquivalenceOrigin[] {
     if (!this.retainEquivalenceOrigins || !this.initialComplete || this.failed) return [];
@@ -1383,9 +1384,10 @@ export class ReviewCriticEvidence {
     for (const axis of AXES) {
       const stored = this.critics.get(axis)!.acceptedOrigins;
       if (stored === null) continue;
-      for (const descriptor of stored) descriptors.push({ ...descriptor });
+      for (const descriptor of stored) descriptors.push({ ...descriptor, axes: [...descriptor.axes] });
     }
-    return reconstructEquivalenceOrigins(descriptors, survivingFindings);
+    const unionOrigins = this.adjudication.provisionalUnionOrigins({ findings: survivingFindings });
+    return reconstructEquivalenceOrigins(descriptors, survivingFindings, unionOrigins);
   }
 
   /**
