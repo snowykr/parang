@@ -2337,6 +2337,62 @@ test("#461 receipt: rejects malformed adjudication receipts at projection and pa
   }
 });
 
+test("preserves optional review preview diagnostics across projection and parsing", () => {
+  const legacy = { ...projectionRecord(diagnosticFailureSnapshot()) };
+  delete legacy.preview;
+  const legacyProjected = projectReviewExecutionDiagnostics(legacy);
+  expect(Object.hasOwn(projectionRecord(legacyProjected), "preview")).toBe(false);
+  const parsedLegacy = parseEvaluationDiagnostics(legacyProjected);
+  expect(Object.hasOwn(projectionRecord(parsedLegacy), "preview")).toBe(false);
+  for (const preview of [
+    { attempted: false, rejected: false, conflictReturned: false },
+    { attempted: true, rejected: false, conflictReturned: false },
+    { attempted: true, rejected: true, conflictReturned: false },
+    { attempted: true, rejected: false, conflictReturned: true },
+  ]) {
+    const projected = projectReviewExecutionDiagnostics({ ...legacy, preview });
+    expect(projectionRecord(projected).preview).toEqual(preview);
+    const parsed = parseEvaluationDiagnostics(projected);
+    expect(projectionRecord(parsed).preview).toEqual(preview);
+    expect(Buffer.byteLength(JSON.stringify(parsed), "utf8")).toBeLessThanOrEqual(
+      REVIEW_EVALUATION_DIAGNOSTIC_MAX_BYTES,
+    );
+  }
+});
+
+test("rejects malformed review preview diagnostics at projection and parse boundaries", () => {
+  const legacy = { ...projectionRecord(diagnosticFailureSnapshot()) };
+  delete legacy.preview;
+  const valid = { attempted: true, rejected: false, conflictReturned: true } as const;
+  const projected = projectReviewExecutionDiagnostics({ ...legacy, preview: valid });
+  expect(projectionRecord(projected).preview).toEqual(valid);
+  const canary = "raw-preview-secret-492";
+  const mutations: readonly { readonly name: string; readonly preview: unknown }[] = [
+    { name: "undefined", preview: undefined },
+    { name: "null", preview: null },
+    { name: "array", preview: [] },
+    { name: "empty object", preview: {} },
+    { name: "free-form field", preview: canary },
+    { name: "extra key", preview: { ...valid, detail: canary } },
+    { name: "missing attempted", preview: { rejected: false, conflictReturned: false } },
+    { name: "missing rejected", preview: { attempted: true, conflictReturned: false } },
+    { name: "missing conflictReturned", preview: { attempted: true, rejected: false } },
+    { name: "non-boolean attempted", preview: { ...valid, attempted: 1 } },
+    { name: "non-boolean rejected", preview: { ...valid, rejected: "false" } },
+    { name: "non-boolean conflictReturned", preview: { ...valid, conflictReturned: null } },
+    { name: "rejected without attempt", preview: { attempted: false, rejected: true, conflictReturned: false } },
+    { name: "conflict without attempt", preview: { attempted: false, rejected: false, conflictReturned: true } },
+    { name: "both without attempt", preview: { attempted: false, rejected: true, conflictReturned: true } },
+  ];
+  for (const mutation of mutations) {
+    const rejected = projectReviewExecutionDiagnostics({ ...legacy, preview: mutation.preview });
+    expect(projectionRecord(rejected), mutation.name).toEqual({ ...unknownEvaluationDiagnostics() });
+    expect(JSON.stringify(rejected), mutation.name).not.toContain(canary);
+    const forged = { ...projectionRecord(projected), preview: mutation.preview };
+    expect(() => parseEvaluationDiagnostics(forged), mutation.name).toThrow();
+  }
+});
+
 test("#461: preserves bounded completed diagnostics and removes the temporary checkpoint", async () => {
   const executionPaths: string[] = [];
   let clock = 1_000_000;

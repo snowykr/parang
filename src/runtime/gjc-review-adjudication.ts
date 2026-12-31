@@ -726,6 +726,13 @@ const MAX_PREVIEW_INPUT_BYTES = 65_536;
 const REVIEW_PREVIEW_HEADER = "Review preview only; final validation required.";
 const REVIEW_PREVIEW_FAILURE = "Review preview unavailable.";
 
+/** Structured outcome of one read-only preview attempt; never derived from response text. */
+export interface ReviewPreviewResult {
+  readonly response: string;
+  readonly rejected: boolean;
+  readonly conflictReturned: boolean;
+}
+
 /** Reuses the final analysis parser's v2 structure and finding validation. */
 function parserAccepts(findings: readonly unknown[], limitations: readonly unknown[]): boolean {
   const payload = {
@@ -1577,32 +1584,44 @@ export class ReviewAdjudicationLedger {
    * the same match resolution but never adjudicates, registers or mutates state.
    */
   previewFindings(findingsJson: string): string {
-    if (this.overflow) return REVIEW_PREVIEW_FAILURE;
+    return this.previewFindingsResult(findingsJson).response;
+  }
+
+  previewFindingsResult(findingsJson: string): ReviewPreviewResult {
+    const rejected: ReviewPreviewResult = {
+      response: REVIEW_PREVIEW_FAILURE,
+      rejected: true,
+      conflictReturned: false,
+    };
+    if (this.overflow) return rejected;
     const draftFindings = parsePreviewFindings(findingsJson);
-    if (draftFindings === undefined) return REVIEW_PREVIEW_FAILURE;
+    if (draftFindings === undefined) return rejected;
     const { findings, matches } = this.resolveMatches({ findings: draftFindings });
     const lines: string[] = [REVIEW_PREVIEW_HEADER];
+    let conflictReturned = false;
     for (const [candidateIndex, candidate] of this.candidates.entries()) {
-      if (!/^A[1-6]:[1-9][0-9]*$/.test(candidate.candidate)) return REVIEW_PREVIEW_FAILURE;
+      if (!/^A[1-6]:[1-9][0-9]*$/.test(candidate.candidate)) return rejected;
       const match = matches[candidateIndex];
-      if (match === undefined) return REVIEW_PREVIEW_FAILURE;
+      if (match === undefined) return rejected;
       if (match.kind === "retained") {
         const finding = findings[match.findingIndex];
-        if (finding === undefined) return REVIEW_PREVIEW_FAILURE;
+        if (finding === undefined) return rejected;
         lines.push(
           dispositionDowngraded(candidate, finding)
             ? `${candidate.candidate} downgraded findingIndex=${match.findingIndex}`
             : `${candidate.candidate} retained findingIndex=${match.findingIndex}`,
         );
       } else if (match.kind === "conflicted") {
+        conflictReturned = true;
         const reason = match.reason === "multiKey" ? match.collision : match.reason;
         lines.push(`${candidate.candidate} conflict=${reason}`);
       } else {
         lines.push(`${candidate.candidate} omitted`);
       }
     }
-    const preview = lines.join("\n");
-    return Buffer.byteLength(preview, "utf8") <= CANDIDATE_LEDGER_POLICY.maxBytes ? preview : REVIEW_PREVIEW_FAILURE;
+    const response = lines.join("\n");
+    if (Buffer.byteLength(response, "utf8") > CANDIDATE_LEDGER_POLICY.maxBytes) return rejected;
+    return { response, rejected: false, conflictReturned };
   }
 
   /** Render the entire merged ledger or nothing. Group numbers are local to this view. */

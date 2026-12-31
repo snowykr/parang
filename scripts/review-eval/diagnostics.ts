@@ -28,8 +28,10 @@ import {
   parseReviewAdjudicationDetail,
   parseReviewAdjudicationReceipt,
   parseReviewExecutionDiagnostics,
+  parseReviewPreviewDiagnostics,
   REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT,
   type ReviewExecutionDiagnostics,
+  type ReviewPreviewDiagnostics,
 } from "../../src/runtime/gjc-review-diagnostics.js";
 import { REVIEW_CRITIC_REJECTIONS, type ReviewCriticRejection } from "../../src/runtime/gjc-review-evidence.js";
 import {
@@ -152,6 +154,8 @@ export interface EvaluationRunDiagnostics {
   /** Fixed adjudication receipt; absent when the gate emitted none or artifacts predate the field. */
   readonly adjudication?: ReviewAdjudicationReceipt;
   readonly adjudicationDetail?: ReviewAdjudicationDetail;
+  /** Coordinator-only preview outcomes; absent when unobserved. */
+  readonly preview?: ReviewPreviewDiagnostics;
   readonly criticWatchdog: { readonly stall: number; readonly runtime: number } | Unknown;
   readonly aggregates: readonly EvaluationDiagnosticsAggregate[] | Unknown;
   readonly childLifecycle: EvaluationDiagnosticsChildLifecycle | Unknown;
@@ -342,6 +346,7 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
   const hasRejection = isRecord(value) && Object.hasOwn(value, "criticRejection");
   const hasAdjudication = isRecord(value) && Object.hasOwn(value, "adjudication");
   const hasDetail = isRecord(value) && Object.hasOwn(value, "adjudicationDetail");
+  const hasPreview = isRecord(value) && Object.hasOwn(value, "preview");
   const raw = exactObject(value, [
     "schema",
     "stage",
@@ -354,6 +359,7 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
     ...(hasRejection ? ["criticRejection"] : []),
     ...(hasAdjudication ? ["adjudication"] : []),
     ...(hasDetail ? ["adjudicationDetail"] : []),
+    ...(hasPreview ? ["preview"] : []),
     "criticWatchdog",
     "aggregates",
     "childLifecycle",
@@ -368,9 +374,11 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
   const steering = parseSteering(raw.steering);
   let adjudication: ReviewAdjudicationReceipt | undefined;
   let adjudicationDetail: ReviewAdjudicationDetail | undefined;
+  let preview: ReviewPreviewDiagnostics | undefined;
   try {
     if (hasAdjudication) adjudication = parseReviewAdjudicationReceipt(raw.adjudication);
     if (hasDetail) adjudicationDetail = parseReviewAdjudicationDetail(raw.adjudicationDetail, adjudication);
+    if (hasPreview) preview = parseReviewPreviewDiagnostics(raw.preview);
   } catch {
     invalid();
   }
@@ -427,6 +435,7 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
       : {}),
     ...(adjudication ? { adjudication } : {}),
     ...(adjudicationDetail ? { adjudicationDetail } : {}),
+    ...(preview === undefined ? {} : { preview }),
     criticWatchdog,
     aggregates,
     childLifecycle,
@@ -645,6 +654,9 @@ export function projectReviewExecutionDiagnostics(value: unknown): EvaluationRun
       ? { adjudication: parseReviewAdjudicationReceipt(parsed.adjudication) }
       : {}),
     ...(parsed.adjudicationDetail ? { adjudicationDetail: parsed.adjudicationDetail } : {}),
+    ...(Object.hasOwn(parsed, "preview")
+      ? { preview: parseReviewPreviewDiagnostics(parsed.preview) }
+      : {}),
     criticWatchdog:
       parsed.criticWatchdog === undefined
         ? "unknown"

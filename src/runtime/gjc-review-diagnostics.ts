@@ -121,6 +121,15 @@ export interface ReviewDiagnosticChildRun {
 export const REVIEW_HARDENING_RESULTS = ["applied", "failed"] as const;
 type Hardening = (typeof REVIEW_HARDENING_RESULTS)[number];
 
+export type ReviewPreviewOutcome = "attempted" | "rejected" | "conflictReturned";
+
+/** Fixed counters for coordinator preview calls; absent until one is observed. */
+export interface ReviewPreviewDiagnostics {
+  attempted: boolean;
+  rejected: boolean;
+  conflictReturned: boolean;
+}
+
 export interface ReviewExecutionDiagnostics {
   schema: "parang.review-execution-diagnostics.v2";
   sessionId: string | null;
@@ -164,6 +173,11 @@ export interface ReviewExecutionDiagnostics {
    */
   adjudication?: ReviewAdjudicationReceipt;
   adjudicationDetail?: ReviewAdjudicationDetail;
+  /**
+   * Coordinator preview outcomes observed by the host. Absent until a preview
+   * outcome is observed, and in files written before the field existed.
+   */
+  preview?: ReviewPreviewDiagnostics;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -275,6 +289,22 @@ export function parseReviewAdjudicationDetail(
   if (!raw || !detail || Object.keys(raw).length !== Object.keys(detail).length)
     throw new TypeError("Invalid review adjudication detail");
   return detail;
+}
+
+/** Strict boundary for the fixed preview outcome booleans; unknown keys and unpaired flags fail. */
+export function parseReviewPreviewDiagnostics(value: unknown): ReviewPreviewDiagnostics {
+  const raw = record(value);
+  if (!raw) throw new TypeError("Invalid review preview diagnostics");
+  const keys = ["attempted", "rejected", "conflictReturned"] as const;
+  if (Object.keys(raw).length !== keys.length || keys.some((key) => !Object.hasOwn(raw, key)))
+    throw new TypeError("Invalid review preview diagnostics");
+  const attempted = raw.attempted;
+  const rejected = raw.rejected;
+  const conflictReturned = raw.conflictReturned;
+  if (typeof attempted !== "boolean" || typeof rejected !== "boolean" || typeof conflictReturned !== "boolean")
+    throw new TypeError("Invalid review preview diagnostics");
+  if (!attempted && (rejected || conflictReturned)) throw new TypeError("Invalid review preview diagnostics");
+  return { attempted, rejected, conflictReturned };
 }
 
 function aggregate(role: Role): ReviewDiagnosticAggregate {
@@ -413,6 +443,17 @@ export class ReviewDiagnosticsObserver {
     if (nextDetail) this.data.adjudicationDetail = nextDetail;
     else delete this.data.adjudicationDetail;
     this.dirty = true;
+  }
+
+  /** Records one coordinator preview outcome; rejected and conflict outcomes imply an attempt. */
+  observePreview(outcome: ReviewPreviewOutcome): void {
+    if (!this.data.preview) this.data.preview = { attempted: false, rejected: false, conflictReturned: false };
+    const preview = this.data.preview;
+    preview.attempted = true;
+    if (outcome === "rejected") preview.rejected = true;
+    else if (outcome === "conflictReturned") preview.conflictReturned = true;
+    this.dirty = true;
+    this.checkpoint();
   }
 
   private elapsed(): number {
@@ -742,7 +783,15 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "progress",
     "adjudication",
     "adjudicationDetail",
+    "preview",
   ]);
+  if (Object.hasOwn(root, "preview")) {
+    try {
+      parseReviewPreviewDiagnostics(root.preview);
+    } catch {
+      invalid();
+    }
+  }
   try {
     const receipt = Object.hasOwn(root, "adjudication") ? parseReviewAdjudicationReceipt(root.adjudication) : undefined;
     if (Object.hasOwn(root, "adjudicationDetail")) parseReviewAdjudicationDetail(root.adjudicationDetail, receipt);

@@ -373,19 +373,26 @@ function withoutReviewPreviewInventory(systemPrompt: readonly string[]): string[
   });
 }
 
+type ReviewPreviewObservation = "attempted" | "rejected" | "conflictReturned";
+
 function createReviewPreviewTool(
   criticEvidence: () => ReviewCriticEvidence | undefined,
   calls: { count: number },
+  observePreview?: (outcome: ReviewPreviewObservation) => void,
 ): CustomTool {
-  const unavailable = () => ({
-    content: [{ type: "text" as const, text: REVIEW_PREVIEW_UNAVAILABLE }],
-  });
+  const unavailable = () => {
+    observePreview?.("rejected");
+    return {
+      content: [{ type: "text" as const, text: REVIEW_PREVIEW_UNAVAILABLE }],
+    };
+  };
   return {
     name: REVIEW_PREVIEW_POLICY.name,
     label: REVIEW_PREVIEW_LABEL,
     description: REVIEW_PREVIEW_POLICY.description,
     parameters: REVIEW_PREVIEW_PARAMETERS,
     async execute(_toolCallId, params) {
+      observePreview?.("attempted");
       const evidence = criticEvidence();
       if (!evidence || evidence.initialCohortPending() || evidence.state().kind === "rejected") return unavailable();
       if (calls.count >= REVIEW_PREVIEW_POLICY.limit) return unavailable();
@@ -393,12 +400,23 @@ function createReviewPreviewTool(
       const findingsJson = reviewPreviewFindingsJson(params);
       if (findingsJson === undefined) return unavailable();
       let preview: string | undefined;
+      let previewRejected = false;
+      let previewConflictReturned = false;
       try {
-        preview = evidence.previewFindings(findingsJson);
+        preview = evidence.previewFindings(findingsJson, (result) => {
+          previewRejected = result.rejected;
+          previewConflictReturned = result.conflictReturned;
+        });
       } catch {
         return unavailable();
       }
-      return preview === undefined ? unavailable() : { content: [{ type: "text" as const, text: preview }] };
+      if (preview === undefined) return unavailable();
+      if (previewRejected) {
+        observePreview?.("rejected");
+        return { content: [{ type: "text" as const, text: preview }] };
+      }
+      if (previewConflictReturned) observePreview?.("conflictReturned");
+      return { content: [{ type: "text" as const, text: preview }] };
     },
   };
 }
@@ -447,6 +465,9 @@ export async function runReviewProcess(
   let credentialState: ReviewCredentialState | undefined;
   let criticEvidence!: ReviewCriticEvidence;
   const reviewPreviewCalls = { count: 0 };
+  const observePreview = (outcome: ReviewPreviewObservation): void => {
+    diagnostics?.observePreview(outcome);
+  };
   const { session, eventBus } = await (async () => {
     const agentDir = process.env.GJC_CODING_AGENT_DIR;
     if (!agentDir) throw new ReviewConfigurationError("Review SDK requires its dedicated provider state directory");
@@ -458,7 +479,7 @@ export async function runReviewProcess(
     return createAgentSession({
       ...GJC_REVIEW_EXECUTION_POLICY,
       // Coordinator-only: child critic sessions are created without these custom tools.
-      customTools: [createReviewPreviewTool(() => criticEvidence, reviewPreviewCalls)],
+      customTools: [createReviewPreviewTool(() => criticEvidence, reviewPreviewCalls, observePreview)],
       cwd: process.cwd(),
       agentDir,
       ...(credentialState === undefined
@@ -534,16 +555,20 @@ export async function runReviewProcess(
     const guarded = priorBeforeToolCall ? await priorBeforeToolCall(context, signal) : undefined;
     if (guarded?.block) return guarded;
     if (context.toolCall.name === REVIEW_PREVIEW_POLICY.name) {
-      if (criticEvidence.initialCohortPending() || criticEvidence.state().kind === "rejected")
+      observePreview("attempted");
+      if (criticEvidence.initialCohortPending() || criticEvidence.state().kind === "rejected") {
+        observePreview("rejected");
         return {
           block: true,
           reason:
             "Review preview is available only to the post-cohort coordinator after the initial critic cohort completes successfully.",
         };
+      }
       // The SDK validates a coerced copy and can strip unrecognized root keys
       // before execute; reject the original raw arguments instead.
       if (reviewPreviewRawArgumentsValid(context.toolCall.arguments, context.toolCall.intent !== undefined))
         return guarded;
+      observePreview("rejected");
       return { block: true, reason: REVIEW_PREVIEW_UNAVAILABLE };
     }
     if (context.toolCall.name === "task") {

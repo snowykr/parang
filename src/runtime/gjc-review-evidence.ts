@@ -17,6 +17,7 @@ import {
   type ReviewCandidateFindingMatch,
   type ReviewCandidateReport,
   type ReviewCompletedCountercheck,
+  type ReviewPreviewResult,
   type ReviewRestorationMismatch,
   type ReviewRestorationPlan,
   validReviewSubmission,
@@ -811,9 +812,11 @@ export class ReviewCriticEvidence {
   }
 
   /** Read-only draft preview; unavailable until the initial cohort completes and while rejected. */
-  previewFindings(findingsJson: string): string | undefined {
+  previewFindings(findingsJson: string, onResult?: (result: ReviewPreviewResult) => void): string | undefined {
     if (this.initialCohortPending() || this.failed) return undefined;
-    return this.adjudication.previewFindings(findingsJson);
+    const result = this.adjudication.previewFindingsResult(findingsJson);
+    onResult?.(result);
+    return result.response;
   }
 
   candidateDispositions(requested: readonly string[]): readonly ReviewCandidateDisposition[] {
