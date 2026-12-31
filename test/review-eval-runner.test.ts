@@ -3933,6 +3933,11 @@ test("#76-red: evaluation session deadlineAt is the earlier of per-run and globa
       expectedDeadlineAt: nowValue + 2_000,
     },
     {
+      name: "fractional global deadline",
+      limits: { runTimeoutMs, deadlineAt: nowValue + 2_000.5 },
+      expectedDeadlineAt: nowValue + 2_000,
+    },
+    {
       name: "per-run earlier",
       limits: { runTimeoutMs, deadlineAt: nowValue + 60_000 },
       expectedDeadlineAt: nowValue + runTimeoutMs,

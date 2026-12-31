@@ -1071,9 +1071,10 @@ function effectiveTimeout(
 /** Per-execution deadline: the earlier of the global deadline and this run's timeout. */
 function effectiveDeadlineAt(prepared: PreparedEvaluation, nowValue: number): number {
   const perRunDeadline = nowValue + prepared.runTimeoutMs;
-  return prepared.deadlineAt === undefined
+  const deadline = prepared.deadlineAt === undefined
     ? perRunDeadline
     : Math.min(prepared.deadlineAt, perRunDeadline);
+  return Math.floor(deadline);
 }
 
 function transportContext(

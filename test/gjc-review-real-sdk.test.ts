@@ -6921,3 +6921,82 @@ test.concurrent(
   },
   RUN_TIMEOUT,
 );
+
+// #69-red regressions: the optional equivalence path must close at the first
+// required gate, so a recovery provider error cannot hand back F_host and an
+// exact F_model resubmission cannot bypass constrained citation repair.
+test.concurrent(
+  "#equiv-sdk #69-red: a provider error after an omitted blocking P1 recovery does not return F_host",
+  async () => {
+    const { f2, f3, findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const omitted = analysis([f2, f3]);
+    let recoveryProviderErrors = 0;
+    let finalProviderErrors = 0;
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      resubmission: omitted,
+      afterResubmission: [
+        () => {
+          recoveryProviderErrors += 1;
+          return providerErrorResponse();
+        },
+        () => {
+          finalProviderErrors += 1;
+          return providerErrorResponse();
+        },
+      ],
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectFailed(
+      run.result,
+      "Review analysis did not produce a terminal assistant result after 3 steering turns",
+      steered({ equivalence: 1, substance: 1, final_message: 1 }, "final_message"),
+    );
+    const messages = steeringSent(run.result);
+    expect(messages).toHaveLength(3);
+    expect(messages[1]).toContain("Restore every earlier finding");
+    expect(messages[2]).toContain("Return exactly one JSON object");
+    expect(recoveryProviderErrors).toBeGreaterThan(0);
+    expect(finalProviderErrors).toBeGreaterThan(0);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk #69-red: an F_model resubmission cannot succeed through constrained citation recovery",
+  async () => {
+    const { f1, f2, f3, findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const changed = analysis([
+      { ...f1, evidence: { ...f1.evidence, quote: "  return a + b;" } },
+      { ...f2, explanation: `${f2.explanation} Reworded.` },
+      f3,
+    ]);
+    let fModelResubmissions = 0;
+    const fModelTurn: CoordinatorTurn = () => {
+      fModelResubmissions += 1;
+      return { text: original };
+    };
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      resubmission: changed,
+      afterResubmission: [fModelTurn, fModelTurn],
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectFailed(
+      run.result,
+      "Review analysis repair changed its findings or verdict after 3 steering turns",
+      steered({ equivalence: 1, evidence: 1, substance: 1 }, "substance"),
+    );
+    const messages = steeringSent(run.result);
+    expect(messages).toHaveLength(3);
+    expect(messages[1]).toContain("quotes text not present in src/app.ts at head");
+    expect(messages[1]).toContain("Change only the listed findings' evidence");
+    expect(messages[2]).toContain("Restore every earlier finding");
+    expect(fModelResubmissions).toBe(2);
+  },
+  RUN_TIMEOUT,
+);

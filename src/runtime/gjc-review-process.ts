@@ -1007,6 +1007,14 @@ export async function runReviewProcess(
       if (pendingEquivalence === pending) pendingEquivalence = undefined;
       return frozenAccepted ? { text: pending.hostText, frozenAccepted: true } : { text: pending.hostText };
     };
+    // The optional batch ends before a required gate steers the resubmission:
+    // its work, cutoff timer and proofs stop and are never resumed or re-armed.
+    const closeOptionalEquivalence = (): void => {
+      disarmOptionalCutoff();
+      cancelTrackedOptionalChildren();
+      pendingEquivalence?.batch.dispose();
+      pendingEquivalence = undefined;
+    };
     const raceOptionalCutoff = async <T>(work: Promise<T>): Promise<T | typeof CUTOFF_TOKEN> => {
       const signal = cutoffSignal;
       if (signal === undefined) return work;
@@ -1181,6 +1189,9 @@ export async function runReviewProcess(
           });
           return fallbackTerminal(pending);
         }
+        // This resubmission must reach the required gates; the optional batch
+        // cannot later rescue a provider error, stall or F_model resubmission.
+        closeOptionalEquivalence();
       }
       if (!text.trim())
         return {

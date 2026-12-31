@@ -4015,3 +4015,18 @@ test.each(
   expect(ledger.status(final).satisfied).toBe(false);
   expect(() => ledger.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
 });
+
+test("#69-red: preserving same-axis P1 and P2 originals retains each exact disposition", () => {
+  const p1 = finding({ severity: "P1", blocking: true, axes: ["A2"] });
+  const p2 = finding({ severity: "P2", blocking: true, axes: ["A2"] });
+  const f = fixture({ A2: [p1, p2] });
+  f.complete();
+  const final = analysis([p1, p2]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});

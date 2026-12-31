@@ -678,6 +678,13 @@ function matchCandidates(
   const resolved: Array<CandidateMatch | null> = candidates.map(() => null);
   const exactFindings = new Set<number>();
   const exactOwners = new Map<number, number[]>();
+  const siteBoundMatch = (candidateIndex: number, candidate: MutableCandidate, finding: MutableFinding): boolean =>
+    !confirmed.has(candidateIndex) ||
+    (candidate.confirmationSite !== undefined && finding.site === candidate.confirmationSite);
+
+  // Exact ownership and confirmed legacy matches are settled for every
+  // candidate before any pure disposition downgrade is considered, so an
+  // exact original never shadows a separately preserved downgraded original.
   for (const [candidateIndex, candidate] of candidates.entries()) {
     if (candidate.ownershipAmbiguous) {
       resolved[candidateIndex] = { kind: "conflicted", reason: "exact" };
@@ -688,14 +695,11 @@ function matchCandidates(
     const confirmedCandidate = confirmed.has(candidateIndex);
     const exact: number[] = [];
     for (const [findingIndex, finding] of findings.entries()) {
-      const siteBound =
-        !confirmedCandidate ||
-        (candidate.confirmationSite !== undefined && finding.site === candidate.confirmationSite);
-      const ownershipMatch = siteBound && ownership !== undefined && finding.ownershipIdentity === ownership;
-      const downgradeMatch = siteBound && pureDowngradeMatch(candidate, finding);
+      if (!siteBoundMatch(candidateIndex, candidate, finding)) continue;
+      const ownershipMatch = ownership !== undefined && finding.ownershipIdentity === ownership;
       const confirmedLegacyMatch =
-        confirmedCandidate && siteBound && finding.identity !== undefined && finding.identity === identity;
-      if (ownershipMatch || downgradeMatch || confirmedLegacyMatch) exact.push(findingIndex);
+        confirmedCandidate && finding.identity !== undefined && finding.identity === identity;
+      if (ownershipMatch || confirmedLegacyMatch) exact.push(findingIndex);
     }
     if (exact.length === 0) continue;
     for (const findingIndex of exact) exactFindings.add(findingIndex);
@@ -714,6 +718,38 @@ function matchCandidates(
       continue;
     }
     resolved[owners[0]!] = { kind: "retained", findingIndex };
+  }
+
+  // Only unmatched candidates may settle through a pure disposition downgrade
+  // against unclaimed findings; collisions with exact or earlier downgrade
+  // claims stay conflicted and fail closed.
+  const downgradeOwners = new Map<number, number>();
+  const conflictOwner = (findingIndex: number): void => {
+    const exact = exactOwners.get(findingIndex);
+    if (exact?.length === 1) resolved[exact[0]!] = { kind: "conflicted", reason: "exact" };
+    const downgradeOwner = downgradeOwners.get(findingIndex);
+    if (downgradeOwner !== undefined) resolved[downgradeOwner] = { kind: "conflicted", reason: "exact" };
+  };
+  for (const [candidateIndex, candidate] of candidates.entries()) {
+    if (resolved[candidateIndex] !== null) continue;
+    const downgrade: number[] = [];
+    for (const [findingIndex, finding] of findings.entries()) {
+      if (!siteBoundMatch(candidateIndex, candidate, finding)) continue;
+      if (pureDowngradeMatch(candidate, finding)) downgrade.push(findingIndex);
+    }
+    if (downgrade.length === 0) continue;
+    const collides = downgrade.some((findingIndex) => exactFindings.has(findingIndex));
+    for (const findingIndex of downgrade) exactFindings.add(findingIndex);
+    if (downgrade.length > 1 || collides) {
+      resolved[candidateIndex] = { kind: "conflicted", reason: "exact" };
+      for (const findingIndex of downgrade) conflictOwner(findingIndex);
+      continue;
+    }
+    downgradeOwners.set(downgrade[0]!, candidateIndex);
+  }
+  for (const [findingIndex, candidateIndex] of downgradeOwners) {
+    if (resolved[candidateIndex] !== null) continue;
+    resolved[candidateIndex] = { kind: "retained", findingIndex };
   }
 
   // Only candidates and findings without an exact match may resolve through a

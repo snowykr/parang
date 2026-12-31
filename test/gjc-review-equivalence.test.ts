@@ -372,6 +372,19 @@ test("identical claims and single-axis categories are rejected without a group",
   expect(singleAxis.grouping.rejected).toEqual([{ memberKeys: ["A1:0", "A1:1"], reason: "single_axis" }]);
 });
 
+test("#69-red: two findings from one submitting axis stay single-axis when one finding carries another axis label", () => {
+  const first = claim("A1", "alpha");
+  const relabeled = claim("A2", "beta");
+  const environment = setup([submission("A1", first, relabeled)]);
+  expect(environment.origins.map((origin) => [origin.key, origin.axis])).toEqual([
+    ["A1:0", "A1"],
+    ["A1:1", "A1"],
+  ]);
+  expect(environment.match.candidates.map((candidate) => candidate.originKeys)).toEqual([["A1:0"], ["A1:1"]]);
+  expect(environment.groups).toEqual([]);
+  expect(environment.grouping.rejected).toEqual([{ memberKeys: ["A1:0", "A1:1"], reason: "single_axis" }]);
+});
+
 test("synthesis rejects text that would exceed parser bounds or contain control characters", () => {
   for (const field of ["title", "explanation", "action"] as const) {
     const limit = EQUIVALENCE_TEXT_LIMITS[field];

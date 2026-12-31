@@ -930,3 +930,31 @@ test("#76-red: a normal A2/A6 union preserves both origins so differently expres
   expect(replacement.replaced).toBe(true);
   expect(replacement.findings).toHaveLength(1);
 });
+
+test("#69-red: a normalized ./ A1/A2 union and a canonical A3 original keep their per-finding origin mappings", () => {
+  const base = witness(DEFAULT_QUOTE);
+  const dotted = {
+    evidence: { ...base.evidence, path: "./src/app.ts" },
+    attribution: {
+      ...base.attribution,
+      anchors: base.attribution.anchors.map((anchor) => ({ ...anchor, path: "./src/app.ts" })),
+    },
+  };
+  const a1 = claim("A1", "shared", dotted);
+  const a2 = claim("A2", "shared", dotted);
+  const a3 = claim("A3", "shared");
+  const union: Finding = claim("A1", "shared", { axes: ["A1", "A2"] });
+  const surviving = [union, a3];
+  const f = gateFixture();
+  f.completeCohort({ A1: [a1], A2: [a2], A3: [a3] });
+
+  const origins = equivalenceOrigins(f.gate, surviving);
+  expect(origins.map((origin) => origin.key).sort()).toEqual(["A1:0", "A2:0", "A3:0"]);
+
+  const match = matchEquivalenceOrigins(origins, surviving);
+  expect(match.excluded).toEqual([]);
+  expect(match.candidates.map((candidate) => [candidate.findingIndex, candidate.originKeys])).toEqual([
+    [0, ["A1:0", "A2:0"]],
+    [1, ["A3:0"]],
+  ]);
+});
