@@ -4102,6 +4102,128 @@ test("#76-red: RunRecord records policyHeadSha, policyDigest tree, runtimeDigest
   }
 });
 
+test("#2257-red: a completed response missing runtimeDigest or policyMode keeps that omission without inheriting preflight or earlier run values", async () => {
+  const root = privateDirectory(join(scratch, "run-observation-omission"));
+  const baseline = createFixtureRepository(regressionSpec, { root });
+  const candidate = createFixtureRepository(regressionSpec, { root });
+  writeFileSync(join(candidate.repoPath, "run-observation-candidate.txt"), "candidate policy tree\n");
+  const staged = spawnSync("git", ["-C", candidate.repoPath, "add", "run-observation-candidate.txt"], {
+    encoding: "utf8",
+  });
+  if (staged.status !== 0) throw new Error(`Unable to stage candidate policy tree: ${staged.stderr}`);
+  const committed = spawnSync("git", ["-C", candidate.repoPath, "commit", "-q", "-m", "candidate policy tree"], {
+    encoding: "utf8",
+  });
+  if (committed.status !== 0) throw new Error(`Unable to commit candidate policy tree: ${committed.stderr}`);
+  const resolvedHead = spawnSync("git", ["-C", candidate.repoPath, "rev-parse", "HEAD"], { encoding: "utf8" });
+  if (resolvedHead.status !== 0) throw new Error(`Unable to resolve candidate HEAD: ${resolvedHead.stderr}`);
+  const candidateHead = String(resolvedHead.stdout).trim();
+
+  const baselineRuntimeDigest = "5".repeat(64);
+  const candidateRuntimeDigest = "6".repeat(64);
+  type PolicyIdentity = {
+    readonly runtimeDigest: string;
+    readonly policyMode: "v4/off" | "v4/equivalence-v1";
+  };
+  const identityFor = (policySha: string): PolicyIdentity =>
+    policySha === "policy-baseline"
+      ? { runtimeDigest: baselineRuntimeDigest, policyMode: "v4/off" }
+      : { runtimeDigest: candidateRuntimeDigest, policyMode: "v4/equivalence-v1" };
+
+  const omissionVariants: readonly {
+    readonly name: string;
+    readonly omitted: readonly ("runtimeDigest" | "policyMode")[];
+  }[] = [
+    { name: "runtimeDigest only", omitted: ["runtimeDigest"] },
+    { name: "policyMode only", omitted: ["policyMode"] },
+    { name: "both runtimeDigest and policyMode", omitted: ["runtimeDigest", "policyMode"] },
+  ];
+  const targetReviewIndex = 2;
+
+  for (const variant of omissionVariants) {
+    const preflightResponses: EvaluationPreflightResponse[] = [];
+    const reviewResponses: EvaluationReviewWorkerResponse[] = [];
+    let reviewIndex = 0;
+    const transport: EvaluationWorkerTransport = async (request) => {
+      const identity = identityFor(request.policy.policySha);
+      if (request.action === "preflight") {
+        const response = {
+          ...readyPreflight(request.policy.policySha),
+          ...identity,
+        } as EvaluationPreflightResponse;
+        preflightResponses.push(response);
+        return response;
+      }
+      const responseRecord: Record<string, unknown> = { ...completedReview(request), ...identity };
+      if (reviewIndex === targetReviewIndex) for (const field of variant.omitted) delete responseRecord[field];
+      const response = responseRecord as unknown as EvaluationReviewWorkerResponse;
+      reviewResponses.push(response);
+      reviewIndex += 1;
+      return response;
+    };
+    const result = await runReviewEvaluationComparison({
+      evaluationRoot,
+      agentDir,
+      preset: "review-low",
+      baseline: { policySha: "policy-baseline", checkout: baseline.repoPath, expectedHeadSha: baseline.headSha },
+      candidate: { policySha: "policy-candidate", checkout: candidate.repoPath, expectedHeadSha: candidateHead },
+      fixtures: [{ fixture: fixtureRegression, repositoryId: regressionRepositoryId }],
+      repeats: 2,
+      limits: { runTimeoutMs: 10_000, maxConcurrency: 1 },
+      environment: { PATH: "/usr/bin" },
+      requiresCredential: false,
+      transport,
+    });
+
+    expect(preflightResponses, variant.name).toHaveLength(2);
+    for (const preflight of preflightResponses) {
+      const record = preflight as unknown as Record<string, unknown>;
+      const expected = identityFor(preflight.policySha);
+      expect(Object.hasOwn(record, "runtimeDigest"), variant.name).toBe(true);
+      expect(record.runtimeDigest, variant.name).toBe(expected.runtimeDigest);
+      expect(Object.hasOwn(record, "policyMode"), variant.name).toBe(true);
+      expect(record.policyMode, variant.name).toBe(expected.policyMode);
+    }
+
+    expect(result.records, variant.name).toHaveLength(4);
+    expect(reviewResponses, variant.name).toHaveLength(4);
+    const targetResponse = reviewResponses[targetReviewIndex] as unknown as Record<string, unknown>;
+    expect(targetResponse.status, variant.name).toBe("completed");
+    for (const field of variant.omitted)
+      expect(Object.hasOwn(targetResponse, field), `${variant.name} ${field}`).toBe(false);
+
+    for (const priorIndex of [0, 1]) {
+      const prior = result.records[priorIndex] as unknown as Record<string, unknown>;
+      const expected = identityFor(String(prior.policySha));
+      expect(prior.status, variant.name).toBe("completed");
+      expect(Object.hasOwn(prior, "runtimeDigest"), variant.name).toBe(true);
+      expect(prior.runtimeDigest, variant.name).toBe(expected.runtimeDigest);
+      expect(Object.hasOwn(prior, "policyMode"), variant.name).toBe(true);
+      expect(prior.policyMode, variant.name).toBe(expected.policyMode);
+    }
+
+    const target = result.records[targetReviewIndex] as unknown as Record<string, unknown>;
+    const targetExpected = identityFor(String(target.policySha));
+    expect(target.policySha, variant.name).toBe("policy-baseline");
+    expect(target.repeat, variant.name).toBe(2);
+    expect(target.status, variant.name).toBe("completed");
+    expect(result.runs[targetReviewIndex]!.status, variant.name).toBe("completed");
+    for (const field of ["runtimeDigest", "policyMode"] as const) {
+      if (variant.omitted.includes(field)) {
+        expect(Object.hasOwn(target, field), `${variant.name} ${field}`).toBe(false);
+      } else {
+        expect(Object.hasOwn(target, field), `${variant.name} ${field}`).toBe(true);
+        expect(target[field], `${variant.name} ${field}`).toBe(targetExpected[field]);
+      }
+    }
+
+    const following = result.records[3] as unknown as Record<string, unknown>;
+    expect(following.status, variant.name).toBe("completed");
+    expect(Object.hasOwn(following, "runtimeDigest"), variant.name).toBe(true);
+    expect(Object.hasOwn(following, "policyMode"), variant.name).toBe(true);
+  }
+});
+
 test("#a9-red: per-run worker deadline_exceeded continues remaining runs while cancellation and global deadline still stop", async () => {
   const nowValue = 1_700_000_000_000;
   const runTimeoutMs = 5_000;

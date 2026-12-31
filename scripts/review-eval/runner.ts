@@ -1254,16 +1254,15 @@ interface PlannedResult {
   readonly run: EvaluationRunResult;
 }
 
-function observedRunBinding(job: PlannedRun): ObservedRunBinding {
+function observedRunBinding(
+  job: PlannedRun,
+  observed: Readonly<PolicyRuntimeIdentity> = {},
+): ObservedRunBinding {
   return {
     ...(job.policy.headSha === undefined ? {} : { policyHeadSha: job.policy.headSha }),
     ...(job.policy.policyDigest === undefined ? {} : { policyDigest: job.policy.policyDigest }),
-    ...(job.policy.identity.runtimeDigest === undefined
-      ? {}
-      : { runtimeDigest: job.policy.identity.runtimeDigest }),
-    ...(job.policy.identity.policyMode === undefined
-      ? {}
-      : { policyMode: job.policy.identity.policyMode }),
+    ...(observed.runtimeDigest === undefined ? {} : { runtimeDigest: observed.runtimeDigest }),
+    ...(observed.policyMode === undefined ? {} : { policyMode: observed.policyMode }),
     preset: job.preset,
   };
 }
@@ -1331,7 +1330,7 @@ function mapReviewResponse(job: PlannedRun, response: EvaluationReviewWorkerResp
   const diagnostics = response.diagnostics ?? unknownEvaluationDiagnostics();
   const record: EvaluationRunRecord = {
     ...base,
-    ...observedRunBinding(job),
+    ...observedRunBinding(job, response),
     status: response.status,
     result: analysis,
     ...(errorCode === undefined ? {} : { errorCode }),
