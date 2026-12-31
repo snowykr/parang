@@ -115,9 +115,14 @@ class Run {
     return this.deps.checkpoint?.(name) ?? Promise.resolve();
   }
 
-  async finish(outcome: UpdateOutcome, error?: string, writeLauncher = true): Promise<UpdateState> {
-    // The launcher runs whichever version the environment file names, so every ending (re)writes it
-    // except an activation refusal, which only records its state.
+  async finish(outcome: UpdateOutcome, error?: string): Promise<UpdateState> {
+    // The launcher runs whichever version the environment file names. An update to an
+    // approval-required (0.6.0+) target installs or refreshes it only on successful completion;
+    // refusals, failures, cancellations and rollbacks leave it untouched, including recovery.
+    const writeLauncher =
+      this.state.kind === "rollback" ||
+      outcome === "completed" ||
+      !targetIntroducesReviewPolicy(this.state.target.version);
     const launcher =
       !writeLauncher || this.settings.launcherPath === undefined
         ? undefined
@@ -319,7 +324,7 @@ async function startChecks(run: Run): Promise<UpdateState | undefined> {
   try {
     await checkScheduledActivation(run);
   } catch (error) {
-    return run.finish("failed", message(error), false);
+    return run.finish("failed", message(error));
   }
   return undefined;
 }
@@ -566,7 +571,7 @@ async function repairForward(run: Run, reason: string): Promise<UpdateState> {
 }
 
 /** Automatic rollback of an update whose backup, switch or start failed. */
-async function rollBack(run: Run, reason: string, writeLauncher = true): Promise<UpdateState> {
+async function rollBack(run: Run, reason: string): Promise<UpdateState> {
   try {
     const backup = await readBackup(run.settings.backupsDir, run.state.backupId!);
     assertSameCutoverSchema(withDatabase(run.settings.databasePath, schemaVersion), backup.previous.schemaVersion);
@@ -577,7 +582,6 @@ async function rollBack(run: Run, reason: string, writeLauncher = true): Promise
     return run.finish(
       "rollback_failed",
       `${reason}; ${message(error)}. Repair forward with the cutover-aware release; admission remains held`,
-      writeLauncher,
     );
   }
   if (run.state.phase !== "rolling_back") {
@@ -590,12 +594,12 @@ async function rollBack(run: Run, reason: string, writeLauncher = true): Promise
     await restoreConcurrency(run);
     // Whatever runs now came from this update's attempt: a plain --rollback returns to its backup.
     await writeHead(run.settings.backupsDir, run.state.backupId!);
-    return run.finish("rollback_failed", `${reason}; the rollback failed too: ${message(error)}`, writeLauncher);
+    return run.finish("rollback_failed", `${reason}; the rollback failed too: ${message(error)}`);
   }
   await restoreConcurrency(run);
   // The backup holds the version and database running again now; it is no rollback target.
   await removeBackup(run.settings.backupsDir, run.state.backupId!);
-  return run.finish("rolled_back", reason, writeLauncher);
+  return run.finish("rolled_back", reason);
 }
 
 /** Runs a scheduled update to its end. */
@@ -634,7 +638,7 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
     try {
       await verifyScheduledActivation(run);
     } catch (error) {
-      return rollBack(run, message(error), false);
+      return rollBack(run, message(error));
     }
     await run.enter("switching");
     await setSourceRoot(settings.envFile, run.state.target.sourceRoot);

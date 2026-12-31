@@ -8,8 +8,9 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symli
 import { join, resolve } from "node:path";
 import { runCli } from "../src/cli/commands.js";
 import { runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
+import { LAUNCHER_MARKER } from "../src/cli/update/launcher.js";
 import { schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
-import { readState, type UpdateState, writeState } from "../src/cli/update/state.js";
+import { readState, type UpdateState, updateLockPath, writeState } from "../src/cli/update/state.js";
 import { realExec } from "../src/cli/update/system.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import {
@@ -796,6 +797,130 @@ test(
       expect(final.error ?? "").toMatch(/activation|receipt/i);
       expect(final.history.map((entry) => entry.phase)).not.toContain("draining");
       expect(d.services.events).toEqual([]);
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#524-red: a target subprocess that dies at import preserves the existing launcher on scheduled recovery",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      useRealTargetCode(d);
+      const receipt = writeReceipt(d, "receipt-subprocess-import-failure.json", receiptFor(approved));
+      const launcher = join(d.home, ".local", "bin", "parang");
+      const previousLauncher = `${LAUNCHER_MARKER}\n# launcher of the deployed version before the update\n`;
+      writeFileSync(launcher, previousLauncher, { mode: 0o755 });
+      let id: string | undefined;
+      const result = await cli(["update", "--to", NEW_TAG, "--activation-receipt", receipt, "--yes", "--foreground"], {
+        ...d.deps(),
+        runAttached: async (argv, options) => {
+          id = argv.at(-1)!;
+          // The real target CLI imports src/runtime/gjc-review-policy.ts when it starts.
+          rmSync(join(d.newRoot, "src", "runtime", "gjc-review-policy.ts"));
+          const child = Bun.spawn([process.execPath, "run", ...argv.slice(2)], {
+            cwd: options.cwd,
+            env: { ...options.env },
+            stdout: "ignore",
+            stderr: "pipe",
+          });
+          const exitCode = await child.exited;
+          const stderr = await new Response(child.stderr).text();
+          expect(exitCode).not.toBe(0);
+          expect(stderr).toMatch(/gjc-review-policy|Cannot find|not found|resolve|module/i);
+          return exitCode;
+        },
+      });
+      expect(result.exit).toBe(1);
+      expect(result.stderr).toMatch(/runner exited|never started/i);
+      if (id === undefined) throw new Error("the scheduled update id was not captured");
+      const final = await readState(d.stateDir, id);
+      expect(final.phase).toBe("done");
+      expect(final.outcome).toBe("failed");
+      expect(final.error ?? "").toMatch(/never started/i);
+      expect(final.history.map((entry) => entry.phase)).not.toContain("draining");
+      expect(final.launcher).toBeUndefined();
+      expect(readFileSync(launcher, "utf8")).toBe(previousLauncher);
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#524-red: recovering an interrupted rollback after a pre-switch activation refusal preserves the existing launcher",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      useRealTargetCode(d);
+      const receipt = writeReceipt(d, "receipt-interrupted-refusal-rollback.json", receiptFor(approved));
+      const launcher = join(d.home, ".local", "bin", "parang");
+      const previousLauncher = `${LAUNCHER_MARKER}\n# launcher of the deployed version before the update\n`;
+      writeFileSync(launcher, previousLauncher, { mode: 0o755 });
+      let atBackup!: () => void;
+      const backupReached = new Promise<void>((resolve) => {
+        atBackup = resolve;
+      });
+      let resume!: () => void;
+      const resumeRunner = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let atRollback!: () => void;
+      const rollbackReached = new Promise<void>((resolve) => {
+        atRollback = resolve;
+      });
+      d.services.onDetached = (_unit, argv) => {
+        const id = argv.at(-1)!;
+        void runUpdateCommand(
+          { run: id },
+          d.deps({
+            checkpoint: async (step) => {
+              if (step === "backup") {
+                atBackup();
+                await resumeRunner;
+              }
+              if (step === "restore:heads") {
+                atRollback();
+                await new Promise<never>(() => {});
+              }
+            },
+          }),
+        ).catch(() => {});
+      };
+      const scheduled = await runUpdateCommand(
+        { to: NEW_TAG, activationReceipt: receipt, yes: true },
+        d.deps({ handOffTimeoutMs: 30_000 }),
+      );
+      if (scheduled.mode !== "scheduled" || scheduled.state === null) throw new Error("the update was not scheduled");
+      const id = scheduled.state.id;
+      await backupReached;
+      writeFileSync(join(d.newRoot, "unapproved-rollback.txt"), "changed after reservation\n");
+      resume();
+      await rollbackReached;
+      const interrupted = await readState(d.stateDir, id);
+      expect(interrupted.phase).toBe("rolling_back");
+      expect(interrupted.outcome).toBeUndefined();
+      expect(interrupted.error ?? "").toMatch(/not clean/i);
+      const release = d.locks.get(updateLockPath(d.stateDir));
+      if (release === undefined) throw new Error("the interrupted runner did not hold the update lock");
+      release();
+      const recovered = await runUpdateCommand({ status: true }, d.deps());
+      if (recovered.mode !== "status" || recovered.state === null)
+        throw new Error("the status recovery returned no state");
+      const final = recovered.state;
+      expect(final.phase).toBe("done");
+      expect(final.outcome).toBe("rolled_back");
+      expect(final.error ?? "").toMatch(/not clean/i);
+      expect(final.launcher).toBeUndefined();
+      expect(readFileSync(launcher, "utf8")).toBe(previousLauncher);
       expectSettled(d, "old");
     } finally {
       d.cleanup();

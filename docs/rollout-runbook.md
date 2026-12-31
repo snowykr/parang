@@ -1557,12 +1557,12 @@ runs the CLI of the deployment selected by that file and follows its updates
 and rollbacks without being rewritten. A file at that path without the `# parang-launcher-v1`
 line, or a link there (such as the one `install:local` makes), is not replaced:
 the update reports `left ~/.local/bin/parang alone` and completes; remove it and
-run `update` again to install the launcher. An activation refusal is the
-exception to launcher installation: a scheduled update refused at startup for a
-missing or invalid activation receipt, or for a target checkout missing the
-review policy module, records only its `failed` state, and a refusal immediately
-before the switch records only its rollback outcome; neither installs or
-refreshes the target launcher. The examples below write
+run `update` again to install the launcher. For an update to an approval-required
+(0.6.0 or later) target, only successful completion installs or refreshes the
+launcher: a refusal, failure, cancellation, rollback or rollback failure,
+including recovery of a runner that died (`--status` or `--cancel`), records
+its state without touching the launcher. Pre-0.6.0 targets and an explicit
+`--rollback` still install or refresh it on every ending. The examples below write
 `parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
 shell, and uses `gh` with that user's login.
@@ -2154,8 +2154,10 @@ controller, worker and every SSH or WSL-mode resident together to the same
    approved checkout and policy binding before draining as well as immediately
    before the switch, so a target changed after reservation or missing its
    review policy module fails before any stop or, when changed after the backup,
-   rolls back instead of switching. An activation refusal records state only and
-   does not install or refresh the target launcher.
+   rolls back instead of switching. An update to an approval-required (0.6.0 or
+   later) target that ends without completing records its state only and does
+   not install or refresh the launcher, including when a dead runner is
+   recovered.
    Clean status is stricter than an empty `git status --porcelain`: before
    reservation and before the switch the updater also runs
    `git ls-files -v -z` in the target checkout and refuses any tracked entry
