@@ -4889,6 +4889,9 @@ const previewCall: Turn = {
 const previewRetainedCall: Turn = {
   tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify([ledgerCandidate]) } }],
 };
+const previewMissingArgumentsCall: Turn = {
+  tools: [{ name: "review_preview", arguments: {} }],
+};
 const previewThirdCall: Turn = {
   tools: [
     {
@@ -5040,6 +5043,27 @@ for (const protocol of ["completions", "codex"] as const) {
       expect(previewResponse).toBe("Review preview unavailable.");
       expect(previewResponse).not.toContain(ledgerCandidate.evidence.quote);
       expect(previewResponse).not.toContain(unexpected);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: true, conflictReturned: false });
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): an empty call is rejected by SDK required-argument validation and counted once without changing the final judgment`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const result = await runPreviewReview(canonical, protocol, previewMissingArgumentsCall);
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = expectPreviewAvailability(result);
+      const toolResults = coordinator.at(-1)?.toolResults ?? [];
+      expect(toolResults).toHaveLength(3);
+      const validationResponse = toolResults[2] ?? "";
+      expect(validationResponse).toContain('Validation failed for tool "review_preview"');
+      expect(validationResponse).toContain("findingsJson");
+      expect(validationResponse).toContain("is required");
+      expect(validationResponse).not.toContain("Review preview only; final validation required.");
+      expect(validationResponse).not.toContain(ledgerCandidate.evidence.quote);
       expectPreviewDiagnostics(result, { attempted: true, rejected: true, conflictReturned: false });
     },
     RUN_TIMEOUT,

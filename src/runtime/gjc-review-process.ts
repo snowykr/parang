@@ -3,6 +3,7 @@
 import "./review-process-hardening.js";
 import { closeSync, ftruncateSync, openSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { isToolFailureEnvelope } from "@gajae-code/agent-core/types";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore, type Tool } from "@gajae-code/ai/core";
 import type { CustomTool } from "@gajae-code/coding-agent/sdk";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
@@ -315,6 +316,15 @@ const REVIEW_PREVIEW_PARAMETERS = {
   required: ["findingsJson"],
   additionalProperties: false,
 };
+
+// The SDK validates arguments before beforeToolCall and execute, so a rejected
+// preview call never reaches the hooks. Its fixed failure envelope is the only
+// structured signal that the coordinator attempted the tool.
+function reviewPreviewArgumentValidationFailure(result: unknown): boolean {
+  if (result === null || typeof result !== "object" || Array.isArray(result)) return false;
+  const details = (result as { details?: unknown }).details;
+  return isToolFailureEnvelope(details) && details.failureKind === "argument_validation";
+}
 
 function reviewPreviewFindingsJson(params: unknown): string | undefined {
   if (params === null || typeof params !== "object" || Array.isArray(params)) return undefined;
@@ -664,6 +674,15 @@ export async function runReviewProcess(
     unsubscribers.push(
       session.subscribe((event) => {
         if (event.type === "message_end" && event.message.role === "assistant") lastAssistant = event.message;
+        if (
+          event.type === "tool_execution_end" &&
+          event.toolName === REVIEW_PREVIEW_POLICY.name &&
+          event.isError === true &&
+          reviewPreviewArgumentValidationFailure(event.result)
+        ) {
+          observePreview("attempted");
+          observePreview("rejected");
+        }
         gate(() => criticEvidence.observeSession(event));
         observe(() => diagnostics?.observeSession(event));
       }),
