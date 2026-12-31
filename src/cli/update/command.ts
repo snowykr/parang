@@ -4,6 +4,12 @@ import { mkdir, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { acquireNativeFileLock } from "../../runtime/native-child-process.js";
 import { parangRevision } from "../../version.js";
+import {
+  type ActivationReceipt,
+  readActivationReceipt,
+  targetIntroducesReviewPolicy,
+  verifyActivationBinding,
+} from "./activation.js";
 import { BACKUP_DATABASE, type BackupMeta, readBackup, readHead, readPublishedHeads } from "./backups.js";
 import { readEnvFile } from "./env-file.js";
 import { launcherNote } from "./launcher.js";
@@ -59,6 +65,8 @@ export interface UpdateOptions {
   readonly backup?: string;
   readonly foreground?: boolean;
   readonly sourceRootDir?: string;
+  /** Approved review activation receipt for a target that introduces the v4 review policy. */
+  readonly activationReceipt?: string;
   /** Internal: run the runner of this scheduled update. */
   readonly run?: string;
   /** The update id of --status and --cancel. */
@@ -227,6 +235,7 @@ export interface Preflight {
   readonly migration?: MigrationDryRun;
   readonly warnings: readonly string[];
   readonly checks: readonly string[];
+  readonly activation?: ActivationReceipt;
 }
 
 async function currentSource(deployment: Deployment) {
@@ -331,6 +340,8 @@ async function preflight(
   if (targetVersion !== release.version)
     throw new UpdateError(`${targetRoot} has version ${targetVersion}, but the release is ${release.tag}`);
   checks.push(`source tree ${targetRoot}`);
+  const activation = await activationForTarget(deps, deployment, options, targetRoot, targetVersion);
+  if (activation !== undefined) checks.push("activation receipt verified");
   const bunVersion = (await runChecked(exec, [deployment.bun, "--version"], `${deployment.bun} --version`)).trim();
   const range = await sourceBunRange(targetRoot);
   if (range !== undefined && !Bun.semver.satisfies(bunVersion, range))
@@ -395,7 +406,25 @@ async function preflight(
     warnings: validation.data.warnings,
     checks,
     bunVersion,
+    ...(activation === undefined ? {} : { activation }),
   };
+}
+
+async function activationForTarget(
+  deps: UpdateDeps,
+  deployment: Deployment,
+  options: UpdateOptions,
+  targetRoot: string,
+  targetVersion: string,
+): Promise<ActivationReceipt | undefined> {
+  if (!targetIntroducesReviewPolicy(targetRoot, targetVersion)) return undefined;
+  if (options.activationReceipt === undefined)
+    throw new UpdateError(
+      `The target ${targetRoot} introduces the v4 review policy; pass --activation-receipt <path> with the receipt printed by scripts/release/activation.ts before reserving the update`,
+    );
+  const receipt = await readActivationReceipt(options.activationReceipt);
+  await verifyActivationBinding({ exec: deps.exec, targetRoot, bun: deployment.bun, receipt });
+  return receipt;
 }
 
 async function migrateCopy(
@@ -655,6 +684,15 @@ async function prepareUpdate(
     options,
     `Update ${checked.current.version} (${checked.current.revision.slice(0, 12)}, schema ${checked.current.schemaVersion}) to ${checked.target.tag} (schema ${checked.target.schemaVersion})${options.now ? " now, interrupting running reviews" : " once running reviews finish"}?`,
   );
+  if (checked.activation !== undefined)
+    await verifyActivationBinding({
+      exec: deps.exec,
+      targetRoot: checked.target.sourceRoot,
+      bun: deployment.bun,
+      receipt: checked.activation,
+    });
+  const target =
+    checked.activation === undefined ? checked.target : { ...checked.target, activation: checked.activation };
   const at = new Date();
   const id = newUpdateId(at);
   const state: UpdateState = {
@@ -666,7 +704,7 @@ async function prepareUpdate(
     settings: settingsOf(deps, deployment, options),
     runnerRoot: checked.target.sourceRoot,
     current: checked.current,
-    target: checked.target,
+    target,
     createdAt: at.toISOString(),
     updatedAt: at.toISOString(),
     history: [{ at: at.toISOString(), phase: "scheduled" }],

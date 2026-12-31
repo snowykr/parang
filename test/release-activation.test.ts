@@ -334,6 +334,37 @@ function adjudicationIndexOf(evaluation: QualificationEvaluationInput, fixtureId
   return index;
 }
 
+type ChangedRange = MaterializedFixture["changedRanges"][number];
+
+function changedRangeKey(range: ChangedRange): string {
+  return `${range.revision}\u0000${range.path}\u0000${range.startLine}\u0000${range.endLine}`;
+}
+
+function evaluationWithFixtureRanges(
+  fixtureId: string,
+  rewrite: (ranges: readonly ChangedRange[], fixture: MaterializedFixture) => readonly ChangedRange[],
+): QualificationEvaluationInput {
+  return evaluationWith((entry) => {
+    entry.fixtures = entry.fixtures.map((fixture) =>
+      fixture.fixtureId === fixtureId
+        ? { ...fixture, changedRanges: rewrite(fixture.changedRanges, fixture) }
+        : fixture,
+    );
+  });
+}
+
+function nonAnchorRangeIndex(
+  fixture: MaterializedFixture,
+  select: (fixture: MaterializedFixture, range: ChangedRange) => boolean = () => true,
+): number {
+  const anchorKey = changedRangeKey(fixtureHeadRange(fixture));
+  const index = fixture.changedRanges.findIndex(
+    (range) => changedRangeKey(range) !== anchorKey && select(fixture, range),
+  );
+  if (index < 0) throw new Error(`missing non-anchor changed range for ${fixture.fixtureId}`);
+  return index;
+}
+
 beforeAll(() => {
   const fixtureRoot = join(scratch, "fixtures");
   const qualificationFixtures = EVALUATION_FIXTURES.filter(
@@ -864,6 +895,101 @@ test("preflight refuses evaluation evidence that lowers the standard minimum rep
   const patched = { ...evaluation, minimumRepeats: 1 };
   refused(verify(docsFor({ evaluation: patched }), BASE_TARGET), ["repeat", "minimum", "missing", "qualif", "score"]);
 });
+
+const RANGE_REFUSALS = ["changedRanges", "changed range", "range", "diff"] as const;
+
+test("preflight refuses fixture changedRanges that omit a runner-computed changed range (#494-red)", () => {
+  const evaluation = evaluationWithFixtureRanges(WRONG_TARGET_FIXTURE_ID, (ranges, fixture) => {
+    const index = nonAnchorRangeIndex(fixture);
+    return ranges.filter((_, at) => at !== index);
+  });
+  refused(verify(docsFor({ evaluation }), BASE_TARGET), RANGE_REFUSALS);
+});
+
+test("preflight refuses fixture changedRanges that add a range which is not a runner diff hunk (#494-red)", () => {
+  const evaluation = evaluationWithFixtureRanges(WRONG_TARGET_FIXTURE_ID, (ranges) => [
+    ...ranges,
+    { revision: "head", path: "src/ui/active-role-editor.ts", startLine: 1, endLine: 1 },
+  ]);
+  refused(verify(docsFor({ evaluation }), BASE_TARGET), RANGE_REFUSALS);
+});
+
+const RANGE_MUTATIONS: {
+  label: string;
+  select: (fixture: MaterializedFixture, range: ChangedRange) => boolean;
+  mutate: (fixture: MaterializedFixture, range: ChangedRange) => ChangedRange;
+}[] = [
+  {
+    label: "revision",
+    select: (fixture, range) =>
+      fixtureSpecFor(fixture).files.base[range.path] !== undefined &&
+      fixtureSpecFor(fixture).files.head[range.path] !== undefined,
+    mutate: (_fixture, range) => ({
+      ...range,
+      revision: range.revision === "head" ? "mergeBase" : "head",
+    }),
+  },
+  {
+    label: "path",
+    select: () => true,
+    mutate: (fixture, range) => {
+      const files =
+        range.revision === "mergeBase" ? fixtureSpecFor(fixture).files.base : fixtureSpecFor(fixture).files.head;
+      const path = Object.keys(files).find((candidate) => candidate !== range.path);
+      if (path === undefined) throw new Error(`missing replacement path for ${fixture.fixtureId}`);
+      return { ...range, path };
+    },
+  },
+  {
+    label: "startLine",
+    select: (_fixture, range) => range.startLine > 1,
+    mutate: (_fixture, range) => ({ ...range, startLine: range.startLine - 1 }),
+  },
+  {
+    label: "endLine",
+    select: () => true,
+    mutate: (_fixture, range) => ({ ...range, endLine: range.endLine + 1 }),
+  },
+];
+
+for (const { label, select, mutate } of RANGE_MUTATIONS) {
+  test(`preflight refuses fixture changedRanges with a mutated ${label} (#494-red)`, () => {
+    const evaluation = evaluationWithFixtureRanges(WRONG_TARGET_FIXTURE_ID, (ranges, fixture) => {
+      const index = nonAnchorRangeIndex(fixture, select);
+      return ranges.map((range, at) => (at === index ? mutate(fixture, range) : range));
+    });
+    refused(verify(docsFor({ evaluation }), BASE_TARGET), RANGE_REFUSALS);
+  });
+}
+
+test("preflight refuses fixture changedRanges that duplicate a changed range (#494-red)", () => {
+  const evaluation = evaluationWithFixtureRanges(WRONG_TARGET_FIXTURE_ID, (ranges) => [...ranges, ranges[0]!]);
+  refused(verify(docsFor({ evaluation }), BASE_TARGET), RANGE_REFUSALS);
+});
+
+const UNCHANGED_RANGE_CASES: {
+  label: string;
+  fixtureId: string;
+  rewrite: (ranges: readonly ChangedRange[]) => readonly ChangedRange[];
+}[] = [
+  {
+    label: "unchanged line in a changed file",
+    fixtureId: COVERAGE_FIXTURE_ID,
+    rewrite: () => [{ revision: "head", path: "src/ui/theme.ts", startLine: 1, endLine: 1 }],
+  },
+  {
+    label: "unchanged file",
+    fixtureId: SOLE_ROUTE_FIXTURE_ID,
+    rewrite: (ranges) => [...ranges, { revision: "head", path: "src/ui/search.ts", startLine: 1, endLine: 1 }],
+  },
+];
+
+for (const { label, fixtureId, rewrite } of UNCHANGED_RANGE_CASES) {
+  test(`preflight refuses a fixture changedRanges registration for an ${label} (#494-red)`, () => {
+    const evaluation = evaluationWithFixtureRanges(fixtureId, rewrite);
+    refused(verify(docsFor({ evaluation }), BASE_TARGET), RANGE_REFUSALS);
+  });
+}
 
 test("promotion and backmerge do not perform, bypass, or carry the activation preflight", () => {
   for (const file of ["scripts/release/promotion.ts", "scripts/release/backmerge.ts"]) {

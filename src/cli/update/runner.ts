@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { chmod, copyFile, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parangRevision } from "../../version.js";
+import { verifyActivationBinding } from "./activation.js";
 import {
   BACKUP_DATABASE,
   BACKUP_STAGER,
@@ -60,6 +61,8 @@ export interface RunnerDeps {
   readonly exec: Exec;
   readonly services: ServiceManager;
   readonly stateDir: string;
+  /** Environment of the process that scheduled or runs this update; locates the target's Bun. */
+  readonly environment?: NodeJS.ProcessEnv;
   readonly log: (line: string) => void;
   readonly sleep: (milliseconds: number) => Promise<void>;
   /** Takes an exclusive flock without waiting and returns its release; throws when it is held. */
@@ -604,6 +607,7 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
     await run.step("backup:written");
     await run.save({ backupId: backup.id });
     await run.step("backup");
+    await verifyScheduledActivation(run);
     await run.enter("switching");
     await setSourceRoot(settings.envFile, run.state.target.sourceRoot);
     await run.step("switch:env");
@@ -624,6 +628,20 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
     return rollBack(run, message(error));
   }
   return complete(run);
+}
+
+async function verifyScheduledActivation(run: Run): Promise<void> {
+  const activation = run.state.target.activation;
+  if (activation === undefined) return;
+  const environment = run.deps.environment ?? process.env;
+  const { values } = await readEnvFile(run.settings.envFile);
+  const bun = values.get("PARANG_BUN_SOURCE") || join(environment.HOME ?? "", ".bun", "bin", "bun");
+  await verifyActivationBinding({
+    exec: run.deps.exec,
+    targetRoot: run.state.target.sourceRoot,
+    bun,
+    receipt: activation,
+  });
 }
 
 async function complete(run: Run): Promise<UpdateState> {

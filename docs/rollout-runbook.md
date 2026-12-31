@@ -1436,7 +1436,11 @@ The record of a release survives the release branch. The manifest
 `releases/X.Y.Z.json` is in the commit on `main`. The tag message names the
 promotion, the candidate, its `develop` source and the tree. The GitHub release
 carries the same values in a hidden `parang:release.v1` comment at the end of its
-text; keep that line when editing the notes.
+text; keep that line when editing the notes. Promotion squashes the candidate
+onto `main`, so the released tag commit SHA differs from the candidate commit
+even when the tree is identical. A `review-activation-receipt` binds both commit
+and tree; after a promotion squash, deploy only after re-evaluating the target
+identity for the released commit and tree and producing a new approved receipt.
 
 Start every recovery with `watch X.Y.Z`. It needs only a checkout of the
 repository, names the first unfinished step, and tells these apart:
@@ -1576,6 +1580,7 @@ parang update --check               # running version and revision, latest relea
 parang update --dry-run             # the whole preflight; changes nothing in the running deployment
 parang update                       # schedule the update to the latest release
 parang update --to <newer-release-tag> # target must support schema 106 or newer
+parang update --to <newer-release-tag> --activation-receipt <path> # required when the target introduces the v4 review policy
 parang update --now                 # refused across cutover; never bypasses remote drain
 parang update --status [<id>]       # where it stands (finishes an update whose runner died)
 parang update --cancel [<id>]       # before the stop begins: releases only the update hold
@@ -1584,6 +1589,18 @@ parang update --rollback [--backup <id>] [--now]
 
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
+
+An update to a release that introduces or changes the v4 review policy requires
+`--activation-receipt <path>`: the approved `review-activation-receipt` JSON from
+`scripts/release/activation.ts`. Before reserving the update, `parang update`
+checks the target checkout's commit SHA, Git tree, clean working tree, policy
+mode and runtime policy digest against that receipt; it revalidates the same
+binding from the target checkout immediately before the switch. A mismatch or
+dirty checkout fails without switching. The update consumes only the approved
+receipt; do not ask the deploying operator for the private qualification report,
+record or approval. Existing qualification requirements and the separate
+approval are preserved: both are still required to produce the receipt. Rollback
+and releases that do not introduce the v4 policy need no activation receipt.
 
 ### Moving remote workers to 0.5.5
 
@@ -2043,12 +2060,19 @@ controller, worker and every SSH or WSL-mode resident together to the same
 0.6.0 build.
 
 0. **Pre-switch activation check — required before steps 1–5 and any switch
-   action.** This is the single mandatory entry point for every production
-   switch: the manual SSH/WSL resident replacement (step 3), the controller and
-   worker switch (step 5), and scheduling `parang update --to v0.6.0 --yes` in
-   step 5 all require it first. Run it from the exact build being switched to,
-   before the backup in step 1 and before any lane drain, file replacement or
-   update scheduling:
+   action.** This preflight produces the single approved receipt consumed by
+   every production switch: the manual SSH/WSL resident replacement (step 3),
+   the controller and worker switch (step 5), and any later
+   `parang update --to` whose target introduces the v4 review policy all
+   require that receipt first. The release operator who holds the qualification
+   evidence runs it from the exact build being switched to, before the backup in
+   step 1 and before any lane drain, file replacement or update scheduling. The
+   approved receipt it prints is the only activation material the switch or
+   update consumes; the private qualification report, record and approval stay
+   with that operator and are not required from the deployment operator. Public
+   tag/commit/tree verification and the post-switch health checks below remain
+   the deployment boundary. Existing qualification requirements and the separate
+   approval are preserved, not replaced, by the receipt.
 
    ```sh
    bun scripts/release/activation.ts \
@@ -2097,6 +2121,19 @@ controller, worker and every SSH or WSL-mode resident together to the same
    echo raw rejection details. Exit 0 prints one JSON activation receipt bound
    to those exact values; retain it with the switch record. Do not start step 1,
    drain lanes, replace files, or schedule `parang update --to` without it. The
+   receipt binds the commit SHA, Git tree, policy mode and runtime digest. A
+   later update to a target that introduces the v4 review policy passes it with
+   `--activation-receipt <path>`; the updater binds it at reservation and
+   revalidates the target checkout's commit SHA, tree, clean status, policy mode
+   and runtime digest immediately before the switch. Because 0.5.9 has no
+   `--activation-receipt` option, do not use its `parang update --to v0.6.0` for
+   this first switch: use [Manual shared-database
+   upgrades](#manual-shared-database-upgrades) on the same approved v0.6.0
+   checkout. Before each controller or worker transition, verify in that
+   checkout that `git status --porcelain` is clean, `git rev-parse HEAD` equals
+   the receipt commit, `git rev-parse HEAD^{tree}` equals the receipt tree, and
+   the build's runtime policy digest and policy mode equal the receipt's
+   `runtimeDigest` and `mode`; switch only when all match. The
    default deployment is qualified `v4/off`; enabling `v4/equivalence-v1`
    requires its own qualification, separate approval and this preflight. Neither
    `scripts/release/promotion.ts` nor `scripts/release/backmerge.ts` performs or
@@ -2105,6 +2142,17 @@ controller, worker and every SSH or WSL-mode resident together to the same
    unapproved candidate with the same digest is blocked by this preflight;
    backmerge never propagates activation decisions or policy mode. The common
    release gate is not redesigned.
+
+   **Promotion squash changes the commit SHA.** Promotion squashes the
+   candidate onto `main`, so the released tag commit SHA differs from the
+   candidate commit the qualification evaluated, even when the Git tree is
+   identical. A receipt binds both commit and tree, so a candidate receipt
+   cannot be used for the squash commit and its `commit` or `tree` fields must
+   not be rewritten. Switching after a promotion squash requires re-evaluating
+   the target identity on the released commit and tree and producing a new
+   approved receipt through this preflight, preserving the existing
+   qualification and separate-approval requirements. Without that identity
+   re-evaluation the switch fails.
 
    **Generating the activation evidence.** These files are operator records
    produced from real runs, not something the preflight generates or proves by
@@ -2134,7 +2182,9 @@ controller, worker and every SSH or WSL-mode resident together to the same
    not a field in the record alone. This preflight checks file content and
    bindings; no new signature scheme is required or enforced here, and the
    private ownership/access control of the operator's evidence is the trust
-   boundary.
+   boundary. The switch and update consume only the approved receipt; do not
+   require these private raw files from the deployment operator. The existing
+   qualification requirements and separate approval remain unchanged.
 
 1. Before switching, retain a consistent backup of the database with its
    `-wal`/`-shm` files (and GJC state, configuration and environment on system
@@ -2148,8 +2198,13 @@ controller, worker and every SSH or WSL-mode resident together to the same
    termination evidence is unclear, confirm actual termination in the resident
    journal before switching.
 3. Switch every SSH/WSL resident manually; `parang update` never moves an SSH
-   resident. Install 0.6.0 next to 0.5.9 (for example `bun run install:local
-   --prefix <new prefix>` from a checkout of the `v0.6.0` tag), move away the
+   resident. Before each resident switch, verify in the approved v0.6.0 checkout
+   that `git status --porcelain` is clean, `git rev-parse HEAD` matches the
+   receipt commit, `git rev-parse HEAD^{tree}` matches the receipt tree, and its
+   runtime policy digest and policy mode match the receipt's `runtimeDigest`
+   and `mode`; do not install or start a resident from another commit or a dirty
+   checkout. Install 0.6.0 next to 0.5.9 (for example `bun run install:local
+   --prefix <new prefix>` from that same approved `v0.6.0` checkout), move away the
    file the SSH connection runs (its `entrypoint`, or in WSL mode every `parang`
    on the account's noninteractive PATH), end the old `review-agent serve`
    process with `SIGTERM`, wait until it is gone, and keep copies of the whole
@@ -2163,18 +2218,21 @@ controller, worker and every SSH or WSL-mode resident together to the same
    only while that account's `review-agent serve` process is running. Do not use
    `probe --readiness` before a same-build resident is running; it requires an
    already running resident and never starts or replaces one.
-5. Update the controller.
-   - **Local user units (coordinated):** `parang update --to v0.6.0 --yes` (not
-     `--now`) schedules the update; wait until `parang update --status` reports
-     `completed` and `parang update --check` shows 0.6.0. The runner drains the
-     installation, stops both Local roles, backs up the database, switches the
-     source/stager to 0.6.0 and starts the new controller and worker together.
-   - **System units and direct checkouts:** follow [Manual shared-database
-     upgrades](#manual-shared-database-upgrades). Stop the worker, then the
-     control plane; back up the database with its `-wal`/`-shm` files, GJC state,
-     configuration and environment; put both roles on the same 0.6.0 build; start
-     only the control plane and confirm stable startup and schema 124 (or the
-     published release's expected schema), then start the matching worker.
+5. Update the controller and worker through the manual shared-database path on
+   that same approved v0.6.0 checkout. Because 0.5.9 has no
+   `--activation-receipt` option, do not start this first switch with
+   `parang update --to v0.6.0`. Follow [Manual shared-database
+   upgrades](#manual-shared-database-upgrades) for both user and system units.
+   Before switching each role, re-verify in the approved checkout that
+   `HEAD`, `HEAD^{tree}`, clean status, runtime policy digest and policy mode
+   match the receipt. Stop the worker, then the control plane; back up the
+   database with its `-wal`/`-shm` files, GJC state, configuration and
+   environment; put both roles on the same approved 0.6.0 build; start only the
+   control plane and confirm stable startup and schema 124 (or the published
+   release's expected schema), then start the matching worker. The updater's
+   `--activation-receipt <path>` route with the same binding applies to later
+   updates whose target introduces or changes the v4 policy, not this first
+   switch from 0.5.9.
 6. Second verification, through the controller. For enabled Local, wait until
    `parang env show local` reports `ready` after worker startup. For each SSH
    environment, enabled or disabled, read the current revision with

@@ -995,12 +995,13 @@ const localCommands: readonly LocalCommand[] = [
     kind: "local",
     path: ["update"],
     usage:
-      "update [--check | --dry-run | --status [id] | --cancel [id] | --rollback [--backup <id>]] [--now] [--to <tag>] [--yes] [--foreground]",
+      "update [--check | --dry-run | --status [id] | --cancel [id] | --rollback [--backup <id>]] [--now] [--to <tag>] [--activation-receipt <path>] [--yes] [--foreground]",
     summary: "Update the user-unit deployment to the latest release, or roll it back.",
     details: [
       "Reads the deployment from the environment file (default ~/.config/parang/parang.env), not from this shell.",
       "Default: after preflight, hold new admissions, drain all outstanding attempts, stop the services, back up the database, switch releases, restart and release the update hold. Saved environment limits are not rewritten. A disconnected executor is not proof of drain.",
       "Upgrading v0.4.0 or v0.4.1 on schema 105 requires a fresh cutover-aware process: bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes. Do not start this cutover with the old launcher. --now is refused across cutover; on schema 106+ it cannot bypass outstanding attempts. After migration repair forward: neither automatic nor manual rollback may cross the cutover. --to selects a specific newer release.",
+      "Updating to a release that introduces the v4 review policy requires --activation-receipt <path>: the approved review-activation-receipt JSON from scripts/release/activation.ts bound to the target checkout's commit, tree, policy mode and runtime digest. The receipt is checked before the update is reserved and revalidated immediately before the switch; a changed commit, tree, dirty checkout, mode or runtime digest fails without switching. Only the approved receipt is consumed; the private qualification report, record and approval remain required to produce it. Rollback and releases that do not introduce the v4 policy need no activation receipt.",
       "--status and --cancel act on the newest unfinished update (or <id>); both finish an update whose runner died. --cancel is accepted while the update is scheduled, holding or draining and releases its admission hold; from the start of the stop it is refused.",
       "--rollback restores the backup that made the running deployment, one step back along its history (or --backup <id>), with its version and database. Queued, running and claim_cancelled reviews of heads published since the backup are cancelled as published_before_rollback, so no review is posted twice.",
       "Both update and --rollback install or refresh the parang launcher next to the stager (normally ~/.local/bin/parang; PARANG_UPDATE_LAUNCHER overrides the path). An existing file that is not Parang's launcher is left unchanged.",
@@ -1020,6 +1021,12 @@ const localCommands: readonly LocalCommand[] = [
         "Update to this release tag, newer than the running version, instead of the latest",
         tagValue,
         "tag",
+      ),
+      option(
+        "activation-receipt",
+        "Approved activation receipt JSON for a target that introduces the v4 review policy",
+        absolutePathValue,
+        "path",
       ),
       option(
         "env-file",
@@ -1069,6 +1076,9 @@ const localCommands: readonly LocalCommand[] = [
           ...(options.rollback ? { rollback: true } : {}),
           ...(options.foreground ? { foreground: true } : {}),
           ...(options.to === undefined ? {} : { to: options.to as string }),
+          ...(options["activation-receipt"] === undefined
+            ? {}
+            : { activationReceipt: options["activation-receipt"] as string }),
           ...(options["env-file"] === undefined ? {} : { envFile: options["env-file"] as string }),
           ...(options["wait-timeout"] === undefined ? {} : { waitTimeoutMs: options["wait-timeout"] as number }),
           ...(options.backup === undefined ? {} : { backup: options.backup as string }),

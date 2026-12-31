@@ -1,0 +1,511 @@
+// #494-update red tests: updating to a release that introduces the v4 review policy needs an
+// activation receipt bound to the exact checked-out commit, tree, mode and runtime digest. The
+// receipt is checked before reservation and revalidated immediately before the switch.
+import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { runCli } from "../src/cli/commands.js";
+import { runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
+import { schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
+import { readState, type UpdateState, writeState } from "../src/cli/update/state.js";
+import { realExec } from "../src/cli/update/system.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import {
+  type Deployment,
+  deploymentCapacity,
+  expectSettled,
+  FAKE_BUN,
+  makeDeployment,
+} from "./fixtures/update-deployment.js";
+
+const T = 60_000;
+const OLD_VERSION = "0.5.9";
+const NEW_VERSION = "0.6.0";
+const NEW_TAG = "v0.6.0";
+const OFF = "v4/off" as const;
+const EQUIVALENCE = "v4/equivalence-v1" as const;
+const MISSING_RECEIPT = /--activation-receipt|activation receipt/i;
+const BINDING_REFUSAL =
+  /commit|tree|revision|mode|runtime|digest|binding|mismatch|does not match|not match|no longer match|changed|approved|dirty|clean|working tree|source identity|activation target|policy activation/i;
+
+type Mode = typeof OFF | typeof EQUIVALENCE;
+interface ReceiptIdentity {
+  readonly commit: string;
+  readonly tree: string;
+}
+interface ActivationReceipt {
+  readonly kind: "review-activation-receipt";
+  readonly mode: Mode;
+  readonly commit: string;
+  readonly tree: string;
+  readonly runtimeDigest: string;
+  readonly reportSha256: string;
+  readonly activationApprovalId: string;
+}
+
+async function cli(argv: readonly string[], deps: Partial<UpdateDeps>) {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const exit = await runCli(argv, {
+    io: { writeStdout: (value) => stdout.push(value), writeStderr: (value) => stderr.push(value) },
+    update: deps,
+  });
+  return { exit, stdout: stdout.join(""), stderr: stderr.join("") };
+}
+
+/** Nothing about the running deployment changed. */
+function expectUntouched(d: Deployment): void {
+  expect(d.services.sourceRoot()).toBe(d.oldRoot);
+  expect(withDatabase(d.databasePath, schemaVersion)).toBe(d.initialSchema);
+  expect(withDatabase(d.databasePath, deploymentCapacity)).toBe(4);
+  expect(d.services.events).toEqual([]);
+  // No update was recorded (a refused update may leave only the empty lock file).
+  expect((existsSync(d.stateDir) ? readdirSync(d.stateDir) : []).filter((name) => name !== "update.lock")).toEqual([]);
+  expect(existsSync(d.backupsDir) ? readdirSync(d.backupsDir) : []).toEqual([]);
+}
+
+/** Only deployment I/O is faked: the target checkout's real code handles config and migration queries. */
+function useRealTargetCode(d: Deployment): void {
+  d.execOverride = async (argv, options) => {
+    if (argv[0] !== FAKE_BUN || argv[1] === "--version" || argv[1] === "install") return undefined;
+    return realExec([process.execPath, ...argv.slice(1)], options);
+  };
+}
+
+function gitAt(root: string, ...args: string[]): string {
+  return execFileSync("git", ["-c", "user.name=Parang Test", "-c", "user.email=test@example.com", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+/** A minimal v0.6.0 release checkout containing this checkout's real source code, tagged like the operator's clone. */
+function prepareRelease(d: Deployment): ReceiptIdentity {
+  const root = d.newRoot;
+  mkdirSync(root, { recursive: true });
+  for (const entry of ["src", "systemd", "package.json", "bun.lock", "tsconfig.json", "biome.json", ".gitignore"])
+    cpSync(resolve(entry), join(root, entry), { recursive: true });
+  symlinkSync(resolve("node_modules"), join(root, "node_modules"));
+  const manifest = join(root, "package.json");
+  const content = readFileSync(manifest, "utf8");
+  const versionField = /"version":\s*"[^"]*"/;
+  if (!versionField.test(content)) throw new Error(`test setup could not find a version field in ${manifest}`);
+  writeFileSync(manifest, content.replace(versionField, `"version": "${NEW_VERSION}"`));
+  const written = JSON.parse(readFileSync(manifest, "utf8")) as { readonly version?: unknown };
+  if (written.version !== NEW_VERSION) throw new Error(`test setup could not set the target version in ${manifest}`);
+  gitAt(root, "init", "--quiet");
+  gitAt(root, "add", ".");
+  gitAt(root, "commit", "--quiet", "-m", `Release ${NEW_VERSION}`);
+  gitAt(root, "tag", "-a", NEW_TAG, "-m", NEW_TAG);
+  return releaseIdentity(root);
+}
+
+function releaseIdentity(root: string): ReceiptIdentity {
+  return {
+    commit: gitAt(root, "rev-parse", "HEAD"),
+    tree: gitAt(root, "rev-parse", "HEAD^{tree}"),
+  };
+}
+
+function retag(root: string): void {
+  gitAt(root, "tag", "-f", "-a", NEW_TAG, "-m", NEW_TAG);
+}
+
+function receiptFor(
+  identity: ReceiptIdentity,
+  mode: Mode = OFF,
+  overrides: Partial<ActivationReceipt> = {},
+): ActivationReceipt {
+  return {
+    kind: "review-activation-receipt",
+    mode,
+    commit: identity.commit,
+    tree: identity.tree,
+    runtimeDigest: gjcReviewPolicyDigest(mode),
+    reportSha256: "e".repeat(64),
+    activationApprovalId: "activation-approval-494-update",
+    ...overrides,
+  };
+}
+
+function writeReceipt(d: Deployment, name: string, receipt: ActivationReceipt): string {
+  const path = join(d.root, name);
+  writeFileSync(path, `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
+  return path;
+}
+
+function editFile(file: string, from: string, to: string): void {
+  const content = readFileSync(file, "utf8");
+  const updated = content.replace(from, to);
+  if (updated === content) throw new Error(`test setup could not find ${JSON.stringify(from)} in ${file}`);
+  writeFileSync(file, updated);
+}
+
+function activationOf(state: UpdateState | undefined): Record<string, unknown> | undefined {
+  if (state === undefined) return undefined;
+  const target = state.target as UpdateState["target"] & {
+    readonly activation?: Record<string, unknown>;
+  };
+  return target.activation;
+}
+
+async function foregroundUpdate(d: Deployment, args: readonly string[]) {
+  return cli(["update", ...args, "--yes", "--foreground"], {
+    ...d.deps(),
+    runAttached: async (argv) => {
+      expect(argv.slice(0, 4)).toEqual([FAKE_BUN, "run", "src/cli/bin.ts", "update"]);
+      await runUpdateCommand({ run: argv.at(-1)! }, d.deps());
+      return 0;
+    },
+  });
+}
+
+/**
+ * Reserves an update, starts its real runner, and holds it after the backup is written. The test
+ * can then change the checked-out target before the switch begins.
+ */
+async function schedulePausedAtBackup(d: Deployment, receiptPath: string) {
+  let runnerPromise: Promise<UpdateState> | undefined;
+  let reachedBackup!: () => void;
+  let resumeRunner!: () => void;
+  const atBackup = new Promise<void>((resolve) => {
+    reachedBackup = resolve;
+  });
+  const resume = new Promise<void>((resolve) => {
+    resumeRunner = resolve;
+  });
+  d.services.onDetached = (_unit, argv) => {
+    const id = argv.at(-1)!;
+    runnerPromise = runUpdateCommand(
+      { run: id },
+      d.deps({
+        checkpoint: async (step) => {
+          if (step === "backup") {
+            reachedBackup();
+            await resume;
+          }
+        },
+      }),
+    ).then(
+      (result) => ("state" in result && result.state != null ? result.state : readState(d.stateDir, id)),
+      () => readState(d.stateDir, id),
+    );
+  };
+  const scheduled = await runUpdateCommand(
+    { to: NEW_TAG, activationReceipt: receiptPath, yes: true },
+    d.deps({ handOffTimeoutMs: 30_000 }),
+  );
+  expect(scheduled).toMatchObject({ mode: "scheduled" });
+  const running = runnerPromise;
+  if (running === undefined) throw new Error("the scheduled update did not start its runner");
+  const paused = await Promise.race([atBackup.then(() => true), running.then(() => false)]);
+  return { scheduled, running, paused, resume: resumeRunner };
+}
+
+function expectStoppedOnOld(d: Deployment, final: UpdateState): void {
+  expect(final.phase).toBe("done");
+  const { outcome } = final;
+  if (outcome === undefined) throw new Error("the stopped update recorded no outcome");
+  expect(outcome).not.toBe("completed");
+  expect(["failed", "rolled_back"]).toContain(outcome);
+  expect(final.error ?? "").toMatch(BINDING_REFUSAL);
+  expectSettled(d, "old");
+  expect(d.services.starts.filter((start) => start.sourceRoot === d.newRoot)).toEqual([]);
+}
+
+function realPolicyDeployment(): Promise<Deployment> {
+  return makeDeployment({ versions: [OLD_VERSION, NEW_VERSION], postCutover: true });
+}
+
+test(
+  "#494-update: a target introducing the v4 review policy requires --activation-receipt before reservation",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      prepareRelease(d);
+      useRealTargetCode(d);
+      for (const mode of ["--dry-run", "--yes"] as const) {
+        const refused = await cli(["update", "--to", NEW_TAG, mode], d.deps());
+        expect(refused.exit).toBe(1);
+        expect(refused.stderr).toMatch(MISSING_RECEIPT);
+        expectUntouched(d);
+      }
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#494-update: a non-target release still updates without an activation receipt",
+  async () => {
+    const d = await makeDeployment({ postCutover: true });
+    try {
+      const result = await foregroundUpdate(d, ["--to", "v0.5.0"]);
+      expect(result).toMatchObject({ exit: 0, stderr: "" });
+      expectSettled(d, "new");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#494-update: a receipt for the same version but another commit and tree is refused before reservation",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      const receipt = writeReceipt(d, "receipt-approved-a.json", receiptFor(approved));
+      writeFileSync(join(d.newRoot, "repacked.txt"), "another tree for the same version\n");
+      gitAt(d.newRoot, "add", "repacked.txt");
+      gitAt(d.newRoot, "commit", "--quiet", "-m", `Repack ${NEW_VERSION}`);
+      retag(d.newRoot);
+      useRealTargetCode(d);
+      const refused = await foregroundUpdate(d, ["--to", NEW_TAG, "--activation-receipt", receipt]);
+      expect(refused.exit).toBe(1);
+      expect(refused.stderr).not.toContain("Unknown option");
+      expect(refused.stderr).toMatch(BINDING_REFUSAL);
+      expectUntouched(d);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#494-update: a receipt for the same tree but another commit is also refused",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      const receipt = writeReceipt(d, "receipt-approved-commit.json", receiptFor(approved));
+      gitAt(d.newRoot, "commit", "--quiet", "--allow-empty", "-m", `Rebuild ${NEW_VERSION}`);
+      retag(d.newRoot);
+      useRealTargetCode(d);
+      const refused = await cli(["update", "--to", NEW_TAG, "--activation-receipt", receipt, "--dry-run"], d.deps());
+      expect(refused.exit).toBe(1);
+      expect(refused.stderr).not.toContain("Unknown option");
+      expect(refused.stderr).toMatch(BINDING_REFUSAL);
+      expectUntouched(d);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#494-update: a receipt whose mode or runtime digest differs from the target build is refused before reservation",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      useRealTargetCode(d);
+      const cases = [
+        ["mode", receiptFor(approved, EQUIVALENCE)],
+        ["runtime", receiptFor(approved, OFF, { runtimeDigest: gjcReviewPolicyDigest(EQUIVALENCE) })],
+      ] as const;
+      for (const [name, receipt] of cases) {
+        const path = writeReceipt(d, `receipt-${name}-mismatch.json`, receipt);
+        const refused = await cli(["update", "--to", NEW_TAG, "--activation-receipt", path, "--yes"], d.deps());
+        expect(refused.exit).toBe(1);
+        expect(refused.stderr).not.toContain("Unknown option");
+        expect(refused.stderr).toMatch(BINDING_REFUSAL);
+        expectUntouched(d);
+      }
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#494-update: the target's policy digest is not queried while the target is still unapproved",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      const receipt = writeReceipt(d, "receipt-approved-before-probe.json", receiptFor(approved));
+      const probe = join(d.root, "policy-digest-probe");
+      const sessionFile = join(d.newRoot, "src", "runtime", "gjc-review-session.ts");
+      const original = readFileSync(sessionFile, "utf8");
+      const marker = "export function gjcReviewPolicyDigest(mode?: GjcReviewPolicyMode): string {";
+      const at = original.indexOf(marker);
+      if (at === -1) throw new Error(`test setup could not find gjcReviewPolicyDigest in ${sessionFile}`);
+      const instrumented =
+        original.slice(0, at) +
+        `function __probePolicyDigest(): void {\n  __probeAppend(${JSON.stringify(probe)}, "digest called\\n");\n}\n` +
+        original.slice(at).replace(marker, `${marker}\n  __probePolicyDigest();`);
+      writeFileSync(sessionFile, `import { appendFileSync as __probeAppend } from "node:fs";\n${instrumented}`);
+      gitAt(d.newRoot, "add", "src/runtime/gjc-review-session.ts");
+      gitAt(d.newRoot, "commit", "--quiet", "-m", `Move ${NEW_VERSION} to an unapproved tree`);
+      retag(d.newRoot);
+      useRealTargetCode(d);
+      const refused = await cli(["update", "--to", NEW_TAG, "--activation-receipt", receipt, "--yes"], d.deps());
+      expect(refused.exit).toBe(1);
+      expect(refused.stderr).not.toContain("Unknown option");
+      expect(refused.stderr).toMatch(BINDING_REFUSAL);
+      expect(existsSync(probe)).toBe(false);
+      expectUntouched(d);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#494-update: a matching receipt reserves the exact activation binding and the switch completes",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      useRealTargetCode(d);
+      const receipt = writeReceipt(d, "receipt-matching.json", receiptFor(approved));
+      let reserved: UpdateState | undefined;
+      const result = await cli(["update", "--to", NEW_TAG, "--activation-receipt", receipt, "--yes", "--foreground"], {
+        ...d.deps(),
+        runAttached: async (argv) => {
+          const id = argv.at(-1)!;
+          reserved = await readState(d.stateDir, id);
+          await runUpdateCommand({ run: id }, d.deps());
+          return 0;
+        },
+      });
+      expect(result).toMatchObject({ exit: 0, stderr: "" });
+      expect(reserved?.phase).toBe("scheduled");
+      expect(activationOf(reserved)).toMatchObject({
+        mode: OFF,
+        commit: approved.commit,
+        tree: approved.tree,
+        runtimeDigest: gjcReviewPolicyDigest(OFF),
+      });
+      expectSettled(d, "new");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+for (const change of ["commit", "tree"] as const)
+  test(
+    `#494-update: a target checkout changed after reservation (${change}) fails before the switch`,
+    async () => {
+      const d = await realPolicyDeployment();
+      try {
+        const approved = prepareRelease(d);
+        useRealTargetCode(d);
+        const receipt = writeReceipt(d, "receipt-checkout.json", receiptFor(approved));
+        const { paused, resume, running } = await schedulePausedAtBackup(d, receipt);
+        expect(paused).toBe(true);
+        if (change === "commit") {
+          gitAt(d.newRoot, "commit", "--quiet", "--allow-empty", "-m", `Unapproved rebuild ${NEW_VERSION}`);
+        } else {
+          writeFileSync(join(d.newRoot, "unapproved.txt"), "changed after reservation\n");
+          gitAt(d.newRoot, "add", "unapproved.txt");
+          gitAt(d.newRoot, "commit", "--quiet", "-m", `Unapproved tree ${NEW_VERSION}`);
+        }
+        resume();
+        const final = await running;
+        expectStoppedOnOld(d, final);
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
+
+for (const change of ["mode", "runtime"] as const)
+  test(
+    `#494-update: a target policy ${change} change after reservation fails before the switch`,
+    async () => {
+      const d = await realPolicyDeployment();
+      try {
+        const approved = prepareRelease(d);
+        useRealTargetCode(d);
+        const receipt = writeReceipt(d, "receipt-policy.json", receiptFor(approved));
+        const { paused, resume, running } = await schedulePausedAtBackup(d, receipt);
+        expect(paused).toBe(true);
+        if (change === "mode") {
+          editFile(
+            join(d.newRoot, "src", "runtime", "gjc-review-policy.ts"),
+            'export const DEFAULT_GJC_REVIEW_POLICY_MODE: GjcReviewPolicyMode = "v4/off";',
+            'export const DEFAULT_GJC_REVIEW_POLICY_MODE: GjcReviewPolicyMode = "v4/equivalence-v1";',
+          );
+        } else {
+          editFile(
+            join(d.newRoot, "src", "runtime", "gjc-review-policy.ts"),
+            "  maxExtraTasks: 0,\n",
+            "  maxExtraTasks: 1,\n",
+          );
+        }
+        resume();
+        const final = await running;
+        expectStoppedOnOld(d, final);
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
+
+test(
+  "#494-update: rollback after a receipt-approved switch needs no activation receipt",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      useRealTargetCode(d);
+      const receipt = writeReceipt(d, "receipt-then-rollback.json", receiptFor(approved));
+      const updated = await foregroundUpdate(d, ["--to", NEW_TAG, "--activation-receipt", receipt]);
+      expect(updated).toMatchObject({ exit: 0, stderr: "" });
+      expectSettled(d, "new");
+      const rolledBack = await foregroundUpdate(d, ["--rollback"]);
+      expect(rolledBack).toMatchObject({ exit: 0, stderr: "" });
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#494-update: an existing reservation without the activation binding keeps running",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      useRealTargetCode(d);
+      const receipt = writeReceipt(d, "receipt-legacy.json", receiptFor(approved));
+      let legacy: UpdateState | undefined;
+      const result = await cli(["update", "--to", NEW_TAG, "--activation-receipt", receipt, "--yes", "--foreground"], {
+        ...d.deps(),
+        runAttached: async (argv) => {
+          const id = argv.at(-1)!;
+          const state = await readState(d.stateDir, id);
+          const legacyTarget = { ...state.target };
+          delete (legacyTarget as { activation?: unknown }).activation;
+          await writeState(d.stateDir, { ...state, target: legacyTarget });
+          legacy = await readState(d.stateDir, id);
+          await runUpdateCommand({ run: id }, d.deps());
+          return 0;
+        },
+      });
+      expect(result).toMatchObject({ exit: 0, stderr: "" });
+      expect(activationOf(legacy)).toBeUndefined();
+      expectSettled(d, "new");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);

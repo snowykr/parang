@@ -6515,6 +6515,76 @@ function expectFreshEquivalenceChildren(run: EquivalenceGroupRun): void {
   }
 }
 
+const EQUIVALENCE_PROMPT_PROOF_KEYS = [
+  "snapshotDigest",
+  "pairId",
+  "assignment",
+  "sameRootCause",
+  "sameImpact",
+  "sameFix",
+  "preservesClaims",
+  "evidence",
+] as const;
+const EQUIVALENCE_PROMPT_CITATION_KEYS = ["revision", "path", "startLine", "endLine", "quote"] as const;
+const EQUIVALENCE_PROMPT_TRUE_FIELDS = ["sameRootCause", "sameImpact", "sameFix", "preservesClaims"] as const;
+
+// #494-red: the host assignment is the fresh child's only task wording, so it must carry
+// the exact yield/proof schema and the validator's value and citation conditions. These
+// assertions mirror captureProof/validateEquivalenceFreshProof and the host citation
+// verifier; they do not require a particular prose layout.
+function expectEquivalenceAssignmentContract(user: string): void {
+  // yield.result.data has exactly findings: [], limitations: [], coverage.equivalence
+  // (non-empty string) and equivalence: proof.
+  expect(user).toMatch(/yield(?:\.result)?\.data/);
+  expect(user).toMatch(/\b(?:exactly|only)\b/i);
+  for (const key of ["findings", "coverage", "limitations", "equivalence"]) {
+    expect(user).toContain(key);
+  }
+  expect(user).toMatch(/\bfindings\b[^\n]{0,120}(?:\[\s*\]|\bempty\b)|\bempty\b[^\n]{0,60}\bfindings\b/i);
+  expect(user).toMatch(/\blimitations\b[^\n]{0,120}(?:\[\s*\]|\bempty\b)|\bempty\b[^\n]{0,60}\blimitations\b/i);
+  expect(user).toMatch(/\bcoverage\b[^\n]{0,180}\bequivalence\b|\bequivalence\b[^\n]{0,180}\bcoverage\b/i);
+  expect(user).toMatch(/non-?empty\s+string/i);
+
+  // The proof object has exactly these eight fields, with exact task identifiers and
+  // all four verdict booleans true.
+  for (const field of EQUIVALENCE_PROMPT_PROOF_KEYS) {
+    expect(user).toContain(field);
+  }
+  const allTruePhrase = /\b(?:all four|all|every|each)\b[^\n]{0,100}\btrue\b|\bmust (?:all )?be\s+true\b/i;
+  for (const field of EQUIVALENCE_PROMPT_TRUE_FIELDS) {
+    expect(
+      new RegExp(`\\b${field}\\b[^\\n]{0,100}\\btrue\\b|\\btrue\\b[^\\n]{0,80}\\b${field}\\b`, "i").test(user) ||
+        allTruePhrase.test(user),
+    ).toBe(true);
+  }
+  expect(user).toMatch(
+    /(?:snapshotDigest|pairId|assignment)[\s\S]{0,200}?(?:\bexact(?:ly)?\b|\bmust match\b|\bmust equal\b|\bcopy\b|\bsame as\b)|(?:\bexact(?:ly)?\b|\bmust match\b|\bmust equal\b|\bcopy\b|\buse\b)[\s\S]{0,120}?(?:snapshotDigest|pairId|assignment)/i,
+  );
+
+  // evidence is 1-4 citation objects, each with exactly revision, path, startLine,
+  // endLine and quote; the host verifies every quote against the cited revision range.
+  expect(user).toMatch(
+    /\b1\s*(?:-|–|to|and|\.\.|~)\s*4\b|\bone\s+to\s+four\b|\bat least\s+(?:1|one)\b[^\n]{0,60}\b(?:at most\s+)?(?:4|four)\b|\bbetween\s+(?:1|one)\s+and\s+(?:4|four)\b/i,
+  );
+  for (const field of EQUIVALENCE_PROMPT_CITATION_KEYS) {
+    expect(user).toContain(field);
+  }
+  for (const revision of ["head", "base", "mergeBase"]) {
+    expect(user).toMatch(new RegExp(`\\b${revision}\\b`));
+  }
+  expect(user).toMatch(/(?:repository|repo)[- ]relative|path[^\n]{0,80}relative/i);
+  expect(user).toMatch(/\b(?:traversal|backslash(?:es)?|colon)\b|control char/i);
+  expect(user).toMatch(/\b512\b/);
+  expect(user).toMatch(/\b(?:2048|2,048)\b/);
+  expect(user).toMatch(/\b100\b|\b101\s+lines?\b/i);
+  expect(user).toMatch(/\bstartLine\b[\s\S]{0,120}?\bendLine\b|\bendLine\b[\s\S]{0,120}?\bstartLine\b/i);
+  expect(user).toMatch(/(?:\bpositive\b|\bat least\b|>=|≥|\binclusive\b)/i);
+  expect(user).toMatch(
+    /(?:verif(?:y|ies|ied)|match(?:es|ed)?|present)[\s\S]{0,180}(?:revision|source|path|quote|range)|(?:revision|source|path|quote|range)[\s\S]{0,180}(?:verif(?:y|ies|ied)|match(?:es|ed)?|present)/i,
+  );
+  expect(user).toMatch(/\bplaceholder/i);
+}
+
 function synthesizedEquivalenceFinding(findings: readonly Finding[]): Finding {
   const first = findings[0]!;
   const unique = (values: readonly string[]) => [...new Set(values)];
@@ -6749,6 +6819,27 @@ test.concurrent(
       proofFor: (identifiers) => (identifiers.pairId.endsWith(":1") ? null : equivalenceProof(identifiers)),
     });
     expectEquivalenceOriginalFallback(run, original);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk #494-red: a fresh equivalence assignment states the exact submission format, proof fields and citation verification conditions",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    const children = run.result.requests.filter((request) => request.equivalence);
+    expect(children).toHaveLength(2);
+    for (const request of children) {
+      const user = request.users.join("\n");
+      expect(user).toContain("equivalence-v1");
+      expectEquivalenceAssignmentContract(user);
+    }
   },
   RUN_TIMEOUT,
 );
