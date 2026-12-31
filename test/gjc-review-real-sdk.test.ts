@@ -6585,6 +6585,59 @@ function expectEquivalenceAssignmentContract(user: string): void {
   expect(user).toMatch(/\bplaceholder/i);
 }
 
+// #8af-red: the assignment must not demand an affirmative proof unconditionally.
+// "true" is reserved for claims positively proven for the pair this child actually
+// received; negative or uncertain findings must not be synthesized into approval,
+// and the assignment must state the explicit no-proof return path.
+function expectEquivalenceAssignmentNoProofContract(user: string): void {
+  const boundary = user.indexOf("\nPair data");
+  expect(boundary).toBeGreaterThan(0);
+  const instructions = user.slice(0, boundary);
+
+  // The affirmative verdict is conditional on positive proof for the received pair.
+  const conditionalTrue =
+    /\b(?:true|sameRootCause|sameImpact|sameFix|preservesClaims)\b[^\n]{0,180}\b(?:only|iff)\b[^\n]{0,180}\b(?:when|if|where|after|for)\b/i.test(
+      instructions,
+    ) ||
+    /\b(?:only|iff)\b[^\n]{0,180}\b(?:when|if|where|after)\b[^\n]{0,180}\b(?:true|positively|affirmatively|conclusively|prov(?:e|en|ed)|verif(?:y|ied)|establish(?:ed)?|confirm(?:ed)?|support(?:ed)?)\b/i.test(
+      instructions,
+    ) ||
+    /\b(?:set|mark|record|report|return|submit|assign)\b[^\n]{0,140}\btrue\b[^\n]{0,140}\b(?:only|iff)\b/i.test(
+      instructions,
+    );
+  expect(conditionalTrue).toBe(true);
+  expect(instructions).toMatch(
+    /(?:positiv(?:e|ely)|affirmativ(?:e|ely)|conclusiv(?:e|ely))\s+(?:prov(?:e|en|ed|ing|f)|verif(?:y|ied|ying|ication)|establish(?:ed|ing|ment)?|confirm(?:ed|ing|ation)?|demonstrat(?:ed|ing)?|support(?:ed|ing)?|evidence|proof)/i,
+  );
+  expect(instructions).toMatch(
+    /\b(?:actual|received|assigned)\s+(?:received\s+)?(?:pair|assignment|task|findings?|group|payload)\b|\bthis\s+(?:pair|assignment|task|findings?|group|payload)\b|\b(?:pair|assignment|task|findings?|payload)\b[^\n]{0,60}\b(?:you\s+)?(?:actually\s+)?received\b/i,
+  );
+
+  // Negative or uncertain findings must not be turned into approval.
+  expect(instructions).toMatch(
+    /\b(?:false|negative|uncertain|unproven|unknown|indeterminate|insufficient)\b|\bnot\s+(?:positively\s+)?(?:prov(?:e|en|ed)|verif(?:y|ied)|establish(?:ed)?|confirm(?:ed)?|supported)\b|\bcannot\s+(?:be\s+)?(?:positively\s+)?(?:prov(?:e|en)|verif(?:y|ied)|establish|confirm|determine)\b|\bunable\s+to\s+(?:positively\s+)?(?:prov(?:e|en)|verif(?:y)|establish|confirm)\b/i,
+  );
+  const refusesSynthesizedApproval =
+    /(?:do\s+not|don't|never|must\s+not|must\s+never|may\s+not|should\s+not|cannot|can't)\b[^\n]{0,180}\b(?:synthesi[sz]e|fabricate|invent|assert|affirm|approve|declare|claim|report|set|mark|record|treat|infer|assume)\b[^\n]{0,180}\b(?:agreement|approval|equivalen(?:t|ce)|true|same|positive|proof)\b/i.test(
+      instructions,
+    ) ||
+    /\b(?:agreement|approval|equivalen(?:t|ce)|true)\b[^\n]{0,120}\b(?:must\s+not|may\s+not|cannot|is\s+forbidden|is\s+prohibited|is\s+not\s+allowed)\b/i.test(
+      instructions,
+    );
+  expect(refusesSynthesizedApproval).toBe(true);
+
+  // The assignment names the explicit no-proof return path for that case.
+  const explicitNoProofPath =
+    /\bno[- ]proof\b[^\n]{0,180}\b(?:return|submit|yield|emit|provide|report|respond|response|result|path|outcome|answer)\b/i.test(
+      instructions,
+    ) ||
+    /\b(?:return|submit|yield|emit|provide|report|respond\s+with)\b[^\n]{0,180}\b(?:no[- ]proof|without\s+(?:a\s+)?proof|non-?proof|no\s+equivalence)\b/i.test(
+      instructions,
+    ) ||
+    /\b(?:return|submit|yield|emit|provide|report|set|mark|record)\b[^\n]{0,180}\bfalse\b/i.test(instructions);
+  expect(explicitNoProofPath).toBe(true);
+}
+
 function synthesizedEquivalenceFinding(findings: readonly Finding[]): Finding {
   const first = findings[0]!;
   const unique = (values: readonly string[]) => [...new Set(values)];
@@ -6839,6 +6892,27 @@ test.concurrent(
       const user = request.users.join("\n");
       expect(user).toContain("equivalence-v1");
       expectEquivalenceAssignmentContract(user);
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk #8af-red: a fresh equivalence assignment reserves true for positively proven received pairs and explains the explicit no-proof return path",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    const children = run.result.requests.filter((request) => request.equivalence);
+    expect(children).toHaveLength(2);
+    for (const request of children) {
+      const user = request.users.join("\n");
+      expect(user).toContain("equivalence-v1");
+      expectEquivalenceAssignmentNoProofContract(user);
     }
   },
   RUN_TIMEOUT,

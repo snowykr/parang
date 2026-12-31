@@ -34,6 +34,8 @@
 //   Preflight refuses exit 1 when the evaluation is absent, empty, malformed, unadjudicated,
 //   failed, missing a required fixture/repeat, bound to another policy or labels, or recomputes
 //   below qualification; scoreEvaluation() configuration errors are refusals, not crashes.
+//   Fixture changedRanges must match the runner-computed Git diff as a range set regardless of
+//   array order; omitted, extra, duplicate, mutated, or unchanged-line/file ranges are refused.
 //   qualified: true alone is never sufficient.
 // approval: { kind: "review-activation-approval", schemaVersion: 1,
 //   approvalId, decision: "approved", mode, commit, tree, runtimeDigest,
@@ -894,6 +896,40 @@ test("preflight refuses evaluation evidence that lowers the standard minimum rep
   });
   const patched = { ...evaluation, minimumRepeats: 1 };
   refused(verify(docsFor({ evaluation: patched }), BASE_TARGET), ["repeat", "minimum", "missing", "qualif", "score"]);
+});
+
+function acceptedEvaluation(evaluation: QualificationEvaluationInput): void {
+  const docs = docsFor({ evaluation });
+  accepted(verify(docs, BASE_TARGET), {
+    kind: "review-activation-receipt",
+    mode: BASE_TARGET.mode,
+    commit: COMMIT,
+    tree: TREE,
+    runtimeDigest: DIGEST,
+    reportSha256: sha256(docs.report),
+    activationApprovalId: APPROVAL_ID,
+  });
+}
+
+test("preflight accepts fixture changedRanges carrying the same runner-computed range set (#8af-red)", () => {
+  const evaluation = evaluationWith((entry) => {
+    entry.fixtures = entry.fixtures.map((fixture) => ({
+      ...fixture,
+      changedRanges: fixture.changedRanges.map((range) => ({ ...range })),
+    }));
+  });
+  acceptedEvaluation(evaluation);
+});
+
+test("preflight accepts fixture changedRanges when only the array order differs from the runner diff (#8af-red)", () => {
+  const evaluation = evaluationWith((entry) => {
+    entry.fixtures = entry.fixtures.map((fixture) => ({
+      ...fixture,
+      changedRanges: [...fixture.changedRanges].reverse(),
+    }));
+  });
+  expect(requireFixture(evaluation, WRONG_TARGET_FIXTURE_ID).changedRanges.length).toBeGreaterThan(1);
+  acceptedEvaluation(evaluation);
 });
 
 const RANGE_REFUSALS = ["changedRanges", "changed range", "range", "diff"] as const;

@@ -1580,7 +1580,7 @@ parang update --check               # running version and revision, latest relea
 parang update --dry-run             # the whole preflight; changes nothing in the running deployment
 parang update                       # schedule the update to the latest release
 parang update --to <newer-release-tag> # target must support schema 106 or newer
-parang update --to <newer-release-tag> --activation-receipt <path> # required when the target introduces the v4 review policy
+parang update --to <newer-release-tag> --activation-receipt <path> # required for a 0.6.0+ target carrying the v4 policy
 parang update --now                 # refused across cutover; never bypasses remote drain
 parang update --status [<id>]       # where it stands (finishes an update whose runner died)
 parang update --cancel [<id>]       # before the stop begins: releases only the update hold
@@ -1590,17 +1590,21 @@ parang update --rollback [--backup <id>] [--now]
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
 
-An update to a release that introduces or changes the v4 review policy requires
-`--activation-receipt <path>`: the approved `review-activation-receipt` JSON from
-`scripts/release/activation.ts`. Before reserving the update, `parang update`
-checks the target checkout's commit SHA, Git tree, clean working tree, policy
-mode and runtime policy digest against that receipt; it revalidates the same
-binding from the target checkout immediately before the switch. A mismatch or
-dirty checkout fails without switching. The update consumes only the approved
-receipt; do not ask the deploying operator for the private qualification report,
-record or approval. Existing qualification requirements and the separate
-approval are preserved: both are still required to produce the receipt. Rollback
-and releases that do not introduce the v4 policy need no activation receipt.
+An update to a 0.6.0 or later release whose target checkout carries the
+v4 review policy requires `--activation-receipt <path>`: the approved
+`review-activation-receipt` JSON from `scripts/release/activation.ts`. This
+includes patch releases whose policy mode and runtime digest are unchanged from
+the running build; a matching digest does not replace approval of that build.
+Before reserving the update, `parang update` checks the target checkout's commit
+SHA, Git tree, clean working tree, policy mode and runtime policy digest against
+that receipt; it revalidates the same binding from the target checkout
+immediately before the switch. A mismatch or dirty checkout fails without
+switching. The update consumes only the approved receipt; do not ask the
+deploying operator for the private qualification report, record or approval.
+Existing qualification requirements and the separate approval are preserved:
+both are still required to produce the receipt. Rollback and releases that do
+not carry the v4 review policy (all pre-0.6.0 releases) need no activation
+receipt.
 
 ### Moving remote workers to 0.5.5
 
@@ -2063,16 +2067,19 @@ controller, worker and every SSH or WSL-mode resident together to the same
    action.** This preflight produces the single approved receipt consumed by
    every production switch: the manual SSH/WSL resident replacement (step 3),
    the controller and worker switch (step 5), and any later
-   `parang update --to` whose target introduces the v4 review policy all
-   require that receipt first. The release operator who holds the qualification
-   evidence runs it from the exact build being switched to, before the backup in
-   step 1 and before any lane drain, file replacement or update scheduling. The
-   approved receipt it prints is the only activation material the switch or
-   update consumes; the private qualification report, record and approval stay
-   with that operator and are not required from the deployment operator. Public
-   tag/commit/tree verification and the post-switch health checks below remain
-   the deployment boundary. Existing qualification requirements and the separate
-   approval are preserved, not replaced, by the receipt.
+   `parang update --to` to a 0.6.0 or later target carrying the v4 review
+   policy (including a patch release with the same mode and runtime digest) all
+   require that receipt first. A matching runtime digest is not build approval;
+   each build needs a receipt bound to its exact commit and tree. The release
+   operator who holds the qualification evidence runs it from the exact build
+   being switched to, before the backup in step 1 and before any lane drain,
+   file replacement or update scheduling. The approved receipt it prints is the
+   only activation material the switch or update consumes; the private
+   qualification report, record and approval stay with that operator and are not
+   required from the deployment operator. Public tag/commit/tree verification and
+   the post-switch health checks below remain the deployment boundary. Existing
+   qualification requirements and the separate approval are preserved, not
+   replaced, by the receipt.
 
    ```sh
    bun scripts/release/activation.ts \
@@ -2121,13 +2128,16 @@ controller, worker and every SSH or WSL-mode resident together to the same
    echo raw rejection details. Exit 0 prints one JSON activation receipt bound
    to those exact values; retain it with the switch record. Do not start step 1,
    drain lanes, replace files, or schedule `parang update --to` without it. The
-   receipt binds the commit SHA, Git tree, policy mode and runtime digest. A
-   later update to a target that introduces the v4 review policy passes it with
-   `--activation-receipt <path>`; the updater binds it at reservation and
-   revalidates the target checkout's commit SHA, tree, clean status, policy mode
-   and runtime digest immediately before the switch. Because 0.5.9 has no
-   `--activation-receipt` option, do not use its `parang update --to v0.6.0` for
-   this first switch: use [Manual shared-database
+   receipt binds the commit SHA, Git tree, policy mode and runtime digest. Any
+   later update to a 0.6.0 or later target carrying the v4 review policy
+   (including a patch release whose mode and runtime digest are unchanged) must
+   pass that build's approved receipt with `--activation-receipt <path>`; the
+   updater binds it at reservation and revalidates the target checkout's commit
+   SHA, tree, clean status, policy mode and runtime digest immediately before
+   the switch. A receipt for another build with the same runtime digest does not
+   authorize the switch because its commit and tree must also match.
+   Because 0.5.9 has no `--activation-receipt` option, do not use its
+   `parang update --to v0.6.0` for this first switch: use [Manual shared-database
    upgrades](#manual-shared-database-upgrades) on the same approved v0.6.0
    checkout. Before each controller or worker transition, verify in that
    checkout that `git status --porcelain` is clean, `git rev-parse HEAD` equals
@@ -2231,8 +2241,9 @@ controller, worker and every SSH or WSL-mode resident together to the same
    control plane and confirm stable startup and schema 124 (or the published
    release's expected schema), then start the matching worker. The updater's
    `--activation-receipt <path>` route with the same binding applies to later
-   updates whose target introduces or changes the v4 policy, not this first
-   switch from 0.5.9.
+   updates to any 0.6.0 or later target carrying the v4 policy (including patches
+   whose policy mode and digest are unchanged), not this first switch from
+   0.5.9.
 6. Second verification, through the controller. For enabled Local, wait until
    `parang env show local` reports `ready` after worker startup. For each SSH
    environment, enabled or disabled, read the current revision with

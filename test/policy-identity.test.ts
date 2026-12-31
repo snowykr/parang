@@ -63,9 +63,9 @@ coverage must be a JSON object with exactly one key, equivalence, whose value is
 equivalence must be a JSON object with exactly these eight keys: snapshotDigest, pairId, assignment, sameRootCause, sameImpact, sameFix, preservesClaims and evidence.
 
 Copy snapshotDigest, pairId and assignment exactly from the final JSON payload; each must equal the corresponding host-bound value.
-sameRootCause must be true; sameImpact must be true; sameFix must be true; preservesClaims must be true.
+sameRootCause must be true only when the received pair's findings share the same root cause; sameImpact must be true only when they share the same causal impact path; sameFix must be true only when they require the same correction; preservesClaims must be true only when the frozen synthesis preserves their claims. Positive proof requires each of the four conditions to be independently positively proven for the pair you actually received; only then must all four fields be true. If any condition is contradicted, negative, uncertain, unproven or lacks supporting evidence, set that field to false instead of true and return the explicit no-proof result in the same JSON shape; do not synthesize agreement, approval, equivalence or positive proof. The host preserves the original findings unchanged when any condition is false.
 
-evidence must be an array of 1-4 citation objects.
+For a positive proof, evidence must be an array of 1-4 citation objects; for a no-proof result, evidence may be an empty array [].
 Each citation object must have exactly these five keys: revision, path, startLine, endLine and quote.
 revision must be head, base or mergeBase.
 path must be a repository-relative path of at most 512 characters, with no traversal segments, backslashes, colon or control characters.
@@ -73,7 +73,7 @@ startLine and endLine must be positive inclusive line numbers in order (startLin
 quote must be an exact substring of those pinned source lines, non-empty, at most 2048 characters, and free of control characters.
 
 The host verifies every quote against the cited revision, path and inclusive line range before accepting the proof.
-Use only actual pinned source; never paste model-supplied diff text, and never use placeholder or empty values.`,
+Use only actual pinned source; never paste model-supplied diff text, and never use placeholder values; a positive proof must not contain empty values.`,
 } as const;
 const expectedEquivalenceOffPolicy = {
   mode: "off",

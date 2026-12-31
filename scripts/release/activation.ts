@@ -10,9 +10,12 @@
 // Exit codes: 0 verified (one JSON receipt on stdout), 1 refused, 2 usage.
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type ChangedRange,
+  createFixtureRepository,
   EVALUATION_FIXTURES,
   type EvalFixtureSpec,
   type MaterializedFixture,
@@ -177,104 +180,83 @@ function sameValue(left: unknown, right: unknown): boolean {
   return leftKeys.every((key) => Object.hasOwn(right, key) && sameValue(left[key], right[key]));
 }
 
-function splitTextLines(content: string): readonly string[] {
-  if (content === "") return [];
-  const lines = content.split("\n");
-  if (lines[lines.length - 1] === "") lines.pop();
-  return lines;
+function changedRangeKey(range: unknown): string | undefined {
+  if (!isRecord(range)) return undefined;
+  const keys = Object.keys(range);
+  if (
+    keys.length !== 4 ||
+    !Object.hasOwn(range, "revision") ||
+    !Object.hasOwn(range, "path") ||
+    !Object.hasOwn(range, "startLine") ||
+    !Object.hasOwn(range, "endLine")
+  ) {
+    return undefined;
+  }
+  const { revision, path, startLine, endLine } = range;
+  if (
+    (revision !== "mergeBase" && revision !== "head") ||
+    typeof path !== "string" ||
+    typeof startLine !== "number" ||
+    typeof endLine !== "number" ||
+    !Number.isSafeInteger(startLine) ||
+    !Number.isSafeInteger(endLine)
+  ) {
+    return undefined;
+  }
+  return JSON.stringify([revision, path, startLine, endLine]);
 }
 
-interface ChangedRun {
-  readonly oldStart: number;
-  readonly oldCount: number;
-  readonly newStart: number;
-  readonly newCount: number;
+const RUNNER_CHANGED_RANGES_BY_FIXTURE = new Map<string, readonly ChangedRange[]>();
+
+// Recompute the diff through the real evaluation runner materialization over the
+// fixture's synthetic authored trees, then remove the private scratch directory.
+function runnerChangedRanges(spec: EvalFixtureSpec): readonly ChangedRange[] {
+  const cached = RUNNER_CHANGED_RANGES_BY_FIXTURE.get(spec.id);
+  if (cached !== undefined) return cached;
+  const root = mkdtempSync(join(tmpdir(), "parang-activation-fixture-"));
+  try {
+    const fixture = createFixtureRepository(spec, { root });
+    RUNNER_CHANGED_RANGES_BY_FIXTURE.set(spec.id, fixture.changedRanges);
+    return fixture.changedRanges;
+  } catch {
+    throw new Refusal(
+      `qualification report evaluation fixture ${spec.id} changedRanges could not be recomputed from the runner fixture diff`,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
-// Mirrors computeChangedRanges() over the fixture's authored base/head trees
-// without materializing Git repositories or touching any input repository.
-function changedLineRuns(oldLines: readonly string[], newLines: readonly string[]): readonly ChangedRun[] {
-  const oldTotal = oldLines.length;
-  const newTotal = newLines.length;
-  const widths: number[][] = Array.from({ length: oldTotal + 1 }, () => new Array<number>(newTotal + 1).fill(0));
-  for (let oldIndex = oldTotal - 1; oldIndex >= 0; oldIndex -= 1) {
-    for (let newIndex = newTotal - 1; newIndex >= 0; newIndex -= 1) {
-      const row = widths[oldIndex]!;
-      const next = widths[oldIndex + 1]!;
-      row[newIndex] =
-        oldLines[oldIndex] === newLines[newIndex]
-          ? next[newIndex + 1]! + 1
-          : Math.max(next[newIndex]!, row[newIndex + 1]!);
-    }
+function validateFixtureChangedRanges(fixtureId: string, spec: EvalFixtureSpec, ranges: unknown): void {
+  if (!Array.isArray(ranges) || ranges.length === 0) {
+    throw new Refusal(`qualification report evaluation fixture ${fixtureId} changedRanges is invalid`);
   }
-  const runs: ChangedRun[] = [];
-  let oldIndex = 0;
-  let newIndex = 0;
-  let run: { oldStart: number; oldCount: number; newStart: number; newCount: number } | undefined;
-  const flush = (): void => {
-    if (run !== undefined && (run.oldCount > 0 || run.newCount > 0)) runs.push(run);
-    run = undefined;
-  };
-  while (oldIndex < oldTotal || newIndex < newTotal) {
-    if (oldIndex < oldTotal && newIndex < newTotal && oldLines[oldIndex] === newLines[newIndex]) {
-      flush();
-      oldIndex += 1;
-      newIndex += 1;
-      continue;
+  const expectedRanges = runnerChangedRanges(spec);
+  const remaining = new Map<string, number>();
+  for (const range of expectedRanges) {
+    const key = changedRangeKey(range);
+    if (key === undefined) {
+      throw new Refusal(
+        `qualification report evaluation fixture ${fixtureId} changedRanges could not be verified against the runner fixture diff`,
+      );
     }
-    if (run === undefined) run = { oldStart: oldIndex + 1, oldCount: 0, newStart: newIndex + 1, newCount: 0 };
-    if (
-      newIndex >= newTotal ||
-      (oldIndex < oldTotal && widths[oldIndex + 1]![newIndex]! >= widths[oldIndex]![newIndex + 1]!)
-    ) {
-      oldIndex += 1;
-      run.oldCount += 1;
-    } else {
-      newIndex += 1;
-      run.newCount += 1;
-    }
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
   }
-  flush();
-  return runs;
-}
-
-function builtInChangedRanges(spec: EvalFixtureSpec): readonly ChangedRange[] {
-  const paths = [...new Set([...Object.keys(spec.files.base), ...Object.keys(spec.files.head)])].sort();
-  const ranges: ChangedRange[] = [];
-  for (const path of paths) {
-    const base = Object.hasOwn(spec.files.base, path) ? spec.files.base[path]! : undefined;
-    const head = Object.hasOwn(spec.files.head, path) ? spec.files.head[path]! : undefined;
-    if (base === head) continue;
-    if (base === undefined) {
-      const lines = splitTextLines(head!);
-      if (lines.length > 0) ranges.push({ revision: "head", path, startLine: 1, endLine: lines.length });
-      continue;
-    }
-    if (head === undefined) {
-      const lines = splitTextLines(base);
-      if (lines.length > 0) ranges.push({ revision: "mergeBase", path, startLine: 1, endLine: lines.length });
-      continue;
-    }
-    for (const run of changedLineRuns(splitTextLines(base), splitTextLines(head))) {
-      if (run.oldCount > 0) {
-        ranges.push({
-          revision: "mergeBase",
-          path,
-          startLine: run.oldStart,
-          endLine: run.oldStart + run.oldCount - 1,
-        });
-      }
-      if (run.newCount > 0) {
-        ranges.push({
-          revision: "head",
-          path,
-          startLine: run.newStart,
-          endLine: run.newStart + run.newCount - 1,
-        });
-      }
-    }
+  if (ranges.length !== expectedRanges.length) {
+    throw new Refusal(
+      `qualification report evaluation fixture ${fixtureId} changedRanges does not match the runner fixture diff`,
+    );
   }
-  return ranges;
+  for (const range of ranges) {
+    const key = changedRangeKey(range);
+    const count = key === undefined ? 0 : (remaining.get(key) ?? 0);
+    if (key === undefined || count === 0) {
+      throw new Refusal(
+        `qualification report evaluation fixture ${fixtureId} changedRanges does not match the runner fixture diff`,
+      );
+    }
+    remaining.set(key, count - 1);
+  }
 }
 
 function validateEvaluationFixture(raw: unknown, seen: Set<string>): void {
@@ -325,23 +307,7 @@ function validateEvaluationFixture(raw: unknown, seen: Set<string>): void {
   ) {
     throw new Refusal(`qualification report evaluation fixture ${fixtureId} binding is invalid`);
   }
-  const ranges = raw.changedRanges;
-  if (!Array.isArray(ranges) || ranges.length === 0) {
-    throw new Refusal(`qualification report evaluation fixture ${fixtureId} changedRanges is invalid`);
-  }
-  const expectedRanges = builtInChangedRanges(spec);
-  if (ranges.length !== expectedRanges.length) {
-    throw new Refusal(
-      `qualification report evaluation fixture ${fixtureId} changedRanges does not match the built-in fixture diff`,
-    );
-  }
-  for (let index = 0; index < ranges.length; index += 1) {
-    if (!sameValue(ranges[index], expectedRanges[index])) {
-      throw new Refusal(
-        `qualification report evaluation fixture ${fixtureId} changedRanges does not match the built-in fixture diff`,
-      );
-    }
-  }
+  validateFixtureChangedRanges(fixtureId, spec, raw.changedRanges);
 }
 
 function validateRunObservedBinding(run: Record<string, unknown>, envelope: ReportEnvelope): void {
