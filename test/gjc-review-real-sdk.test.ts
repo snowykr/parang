@@ -6719,6 +6719,26 @@ test.concurrent(
 );
 
 test.concurrent(
+  "#equiv-sdk #a9-red: a resubmission that changes only verification keeps the frozen F_host",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const resubmission = JSON.stringify({
+      ...(JSON.parse(original) as Record<string, unknown>),
+      verification: ["Rechecked the three findings against the fixture."],
+    });
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      resubmission,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectEquivalenceOriginalFallback(run, original, resubmission);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
   "#equiv-sdk: a fresh pair child that yields no proof keeps the frozen 3-axis originals",
   async () => {
     const { findings, submissions, original } = threeAxisEquivalentGroup("P1");

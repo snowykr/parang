@@ -4101,3 +4101,88 @@ test("#76-red: RunRecord records policyHeadSha, policyDigest tree, runtimeDigest
     }
   }
 });
+
+test("#a9-red: per-run worker deadline_exceeded continues remaining runs while cancellation and global deadline still stop", async () => {
+  const nowValue = 1_700_000_000_000;
+  const runTimeoutMs = 5_000;
+  const timeoutResponse = (request: EvaluationReviewRequest): EvaluationReviewWorkerResponse => ({
+    protocol: REVIEW_EVAL_WORKER_PROTOCOL,
+    action: "review",
+    policySha: request.policy.policySha,
+    fixtureId: request.modelInput.fixtureId,
+    repositoryId: request.modelInput.repositoryId,
+    mergeBaseSha: request.modelInput.mergeBaseSha,
+    status: "timeout",
+    errorCode: "deadline_exceeded",
+    error: "Evaluation deadline exceeded",
+    analysis: null,
+    renderedReview: null,
+    stdoutBytes: 0,
+    stderrBytes: 0,
+    durationMs: 0,
+  });
+  const cancelledResponse = (request: EvaluationReviewRequest): EvaluationReviewWorkerResponse => ({
+    ...timeoutResponse(request),
+    status: "cancelled",
+    errorCode: "aborted",
+    error: "Evaluation review was cancelled",
+  });
+
+  const deadlineScenarios: readonly {
+    readonly name: string;
+    readonly deadlineAt?: number;
+    readonly continues: boolean;
+  }[] = [
+    { name: "no global deadline", continues: true },
+    { name: "per-run earlier than global deadline", deadlineAt: nowValue + 60_000, continues: true },
+    { name: "global earlier than per-run deadline", deadlineAt: nowValue + 2_000, continues: false },
+  ];
+  for (const scenario of deadlineScenarios) {
+    let clock = nowValue;
+    const reviewRequests: EvaluationReviewRequest[] = [];
+    const transport: EvaluationWorkerTransport = async (request) => {
+      if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+      reviewRequests.push(request);
+      if (reviewRequests.length === 1) {
+        clock = request.deadlineAt ?? clock;
+        return timeoutResponse(request);
+      }
+      return completedReview(request);
+    };
+    const limits: EvaluationLimits =
+      scenario.deadlineAt === undefined ? { runTimeoutMs } : { runTimeoutMs, deadlineAt: scenario.deadlineAt };
+    const result = await runReviewEvaluationComparison(baseRunOptions(transport, { limits, now: () => clock }));
+
+    const firstDeadline = Math.min(scenario.deadlineAt ?? nowValue + runTimeoutMs, nowValue + runTimeoutMs);
+    expect(reviewRequests.length > 0, scenario.name).toBe(true);
+    expect(reviewRequests[0]!.deadlineAt, scenario.name).toBe(firstDeadline);
+    expect(result.records[0]!.status, scenario.name).toBe("timeout");
+    expect(result.records[0]!.errorCode, scenario.name).toBe("deadline_exceeded");
+    expect(result.aborted, scenario.name).toBe(false);
+    if (scenario.continues) {
+      expect(reviewRequests, scenario.name).toHaveLength(2);
+      expect(reviewRequests[1]!.deadlineAt, scenario.name).toBe(firstDeadline + runTimeoutMs);
+      expect(result.records[1]!.status, scenario.name).toBe("completed");
+      expect(result.records[1]!.errorCode, scenario.name).toBeUndefined();
+      expect(result.runs[1]!.status, scenario.name).toBe("completed");
+    } else {
+      expect(reviewRequests, scenario.name).toHaveLength(1);
+      expect(result.records[1]!.status, scenario.name).toBe("timeout");
+      expect(result.records[1]!.errorCode, scenario.name).toBe("deadline_exceeded");
+    }
+  }
+
+  const cancelRequests: EvaluationReviewRequest[] = [];
+  const cancelTransport: EvaluationWorkerTransport = async (request) => {
+    if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+    cancelRequests.push(request);
+    return cancelledResponse(request);
+  };
+  const cancelled = await runReviewEvaluationComparison(
+    baseRunOptions(cancelTransport, { limits: { runTimeoutMs }, now: () => nowValue }),
+  );
+  expect(cancelRequests).toHaveLength(1);
+  expect(cancelled.aborted).toBe(true);
+  expect(cancelled.records.every((record) => record.status === "cancelled")).toBe(true);
+  expect(cancelled.records.every((record) => record.errorCode === "aborted")).toBe(true);
+});

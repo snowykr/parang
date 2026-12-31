@@ -1077,6 +1077,15 @@ function effectiveDeadlineAt(prepared: PreparedEvaluation, nowValue: number): nu
   return Math.floor(deadline);
 }
 
+/**
+ * Whether the global deadline (not the per-run timeout) bounds the request deadline.
+ * Decided from the request deadline computation rather than the local clock so clock skew
+ * cannot misattribute a per-run expiry to the global deadline or vice versa.
+ */
+function globalDeadlineBoundsRun(prepared: PreparedEvaluation, nowValue: number): boolean {
+  return prepared.deadlineAt !== undefined && prepared.deadlineAt <= nowValue + prepared.runTimeoutMs;
+}
+
 function transportContext(
   prepared: PreparedEvaluation,
   timeoutMs: number,
@@ -1406,6 +1415,7 @@ async function executePlan(
       return;
     }
     const deadlineAt = effectiveDeadlineAt(prepared, startedAt);
+    const globalDeadlineBound = globalDeadlineBoundsRun(prepared, startedAt);
     let isolated: ReturnType<typeof createRunFixture> | undefined;
     let preserveOwned = false;
     let responseConfirmed = false;
@@ -1449,7 +1459,9 @@ async function executePlan(
         stop = "undrained";
       }
       if (parsed.status === "cancelled") stop = stop ?? "aborted";
-      if (parsed.errorCode === "deadline_exceeded") stop = stop ?? "deadline";
+      // A drained per-run deadline expiry matches run_timeout: only the remaining plan continues.
+      if (parsed.errorCode === "deadline_exceeded" && (!responseMatches || globalDeadlineBound))
+        stop = stop ?? "deadline";
     } catch (error) {
       const failedAt = now();
       const failure = classifyTransportFailure(error, signal, failedAt, prepared.deadlineAt);

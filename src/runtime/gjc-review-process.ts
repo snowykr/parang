@@ -589,6 +589,9 @@ export async function runReviewProcess(
   const CUTOFF_TOKEN = Symbol("review-equivalence-cutoff");
   let pendingEquivalence: PendingEquivalence | undefined;
   let equivalenceRequested = false;
+  // Frozen F_host kept apart from the optional batch until a required gate
+  // either passes its first evaluation or discards it on a required re-steer.
+  let requiredFrozenHost: string | undefined;
   let cutoffReached = false;
   let cutoffFallbackText: string | undefined;
   let cutoffSignal: Promise<typeof CUTOFF_TOKEN> | undefined;
@@ -1010,9 +1013,11 @@ export async function runReviewProcess(
     // The optional batch ends before a required gate steers the resubmission:
     // its work, cutoff timer and proofs stop and are never resumed or re-armed.
     const closeOptionalEquivalence = (): void => {
+      const pending = pendingEquivalence;
+      requiredFrozenHost = pending?.hostText;
       disarmOptionalCutoff();
       cancelTrackedOptionalChildren();
-      pendingEquivalence?.batch.dispose();
+      pending?.batch.dispose();
       pendingEquivalence = undefined;
     };
     const raceOptionalCutoff = async <T>(work: Promise<T>): Promise<T | typeof CUTOFF_TOKEN> => {
@@ -1144,6 +1149,17 @@ export async function runReviewProcess(
       pending.batch.dispose();
       if (pendingEquivalence === pending) pendingEquivalence = undefined;
       return { text: finalText };
+    };
+    // A resubmission that enters the required gates after closing the optional
+    // batch keeps the frozen F_host only when its first evaluation passes them
+    // without steering; a required re-steer discards that fallback.
+    const acceptedTerminal = async (
+      hostText: string,
+      hostAnalysis: NativeReviewAnalysis,
+      modelText: string,
+    ): Promise<Step> => {
+      if (requiredFrozenHost !== undefined) return { text: requiredFrozenHost };
+      return terminalAccepted(hostText, hostAnalysis, modelText);
     };
     /** Judges only an assistant message produced since the latest prompt. */
     const evaluate = async (): Promise<Step> => {
@@ -1436,9 +1452,9 @@ export async function runReviewProcess(
             ...(hostConfirmations === undefined ? {} : { hostConfirmations }),
           });
           if (attributionUnprovenWithdrawn && rebuilt.verdict === "APPROVED") failUnprovenApproval();
-          return terminalAccepted(JSON.stringify(rebuilt), rebuilt, text);
+          return acceptedTerminal(JSON.stringify(rebuilt), rebuilt, text);
         }
-        if (!hasHostConfirmation) return terminalAccepted(text, checked.analysis, text);
+        if (!hasHostConfirmation) return acceptedTerminal(text, checked.analysis, text);
         const confirmed = finalizeAttributionAnalysis(checked.analysis, classification.decisions, {
           assertRequiredEvidence: () => criticEvidence.assertAccepted(),
           ...(hostConfirmations === undefined ? {} : { hostConfirmations }),
@@ -1448,7 +1464,7 @@ export async function runReviewProcess(
             "regenerated_result_invalid",
             "Host-confirmed review analysis was not serialized for handoff",
           );
-        return terminalAccepted(confirmed.text, confirmed.analysis, text);
+        return acceptedTerminal(confirmed.text, confirmed.analysis, text);
       }
       const confirmationFailures = classification.failures.filter(
         (failure) => failure.reason === "independent_confirmation_required",
@@ -1542,7 +1558,7 @@ export async function runReviewProcess(
         (attributionUnprovenWithdrawn || classification.failures.some(({ index }) => movedConsequential.has(index)))
       )
         failUnprovenApproval();
-      return terminalAccepted(finalized.text, finalized.analysis, text);
+      return acceptedTerminal(finalized.text, finalized.analysis, text);
     };
     lastAssistant = undefined;
     await session.prompt(prompt);
@@ -1581,6 +1597,7 @@ export async function runReviewProcess(
         terminalFrozen = step.frozenAccepted === true;
         break;
       }
+      requiredFrozenHost = undefined;
       if (steering.turns >= REVIEW_STEERING_TURN_LIMIT) {
         steering.unresolved = step.reason;
         step.fail();

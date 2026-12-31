@@ -4030,3 +4030,40 @@ test("#69-red: preserving same-axis P1 and P2 originals retains each exact dispo
   });
   expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
 });
+
+test("#a9-red: independently confirmed same-axis P1 and P2 originals restore to their own indices", () => {
+  const p1 = finding({ severity: "P1", blocking: true, axes: ["A2"] });
+  const p2 = finding({ severity: "P2", blocking: true, axes: ["A2"] });
+  const f = fixture({ A2: [p1, p2] });
+  f.complete();
+  const dismissed = analysis([], "APPROVED");
+  expect(f.gate.adjudicationStatus(dismissed)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:1", "A2:2"],
+  });
+  countercheck(f, {
+    id: "C1",
+    assignment: "countercheck A2:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:1", "confirmed"),
+  });
+  countercheck(f, {
+    id: "C2",
+    assignment: "countercheck A2:2 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:2", "confirmed"),
+  });
+
+  const restored = analysis([p1, p2]);
+  expect(f.gate.confirmedRestorations(restored)).toEqual([
+    { candidate: "A2:1", findingIndex: 0 },
+    { candidate: "A2:2", findingIndex: 1 },
+  ]);
+  expect(f.gate.adjudicationStatus(restored)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(restored)).not.toThrow();
+});

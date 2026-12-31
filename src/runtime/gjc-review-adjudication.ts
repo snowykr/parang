@@ -685,29 +685,54 @@ function matchCandidates(
   // Exact ownership and confirmed legacy matches are settled for every
   // candidate before any pure disposition downgrade is considered, so an
   // exact original never shadows a separately preserved downgraded original.
+  // Disposition-exact ownership always outranks the disposition-free legacy
+  // identity, including for confirmed restorations: same-root P1 and P2
+  // originals must not collide through their shared legacy identity.
+  const ownershipFindings = new Set<number>();
+  const ownershipCandidateIndexes = new Set<number>();
   for (const [candidateIndex, candidate] of candidates.entries()) {
     if (candidate.ownershipAmbiguous) {
       resolved[candidateIndex] = { kind: "conflicted", reason: "exact" };
       continue;
     }
-    const identity = candidateIdentity(candidate);
     const ownership = candidateOwnershipIdentity(candidate);
-    const confirmedCandidate = confirmed.has(candidateIndex);
-    const exact: number[] = [];
+    if (ownership === undefined) continue;
+    const ownershipMatches: number[] = [];
     for (const [findingIndex, finding] of findings.entries()) {
       if (!siteBoundMatch(candidateIndex, candidate, finding)) continue;
-      const ownershipMatch = ownership !== undefined && finding.ownershipIdentity === ownership;
-      const confirmedLegacyMatch =
-        confirmedCandidate && finding.identity !== undefined && finding.identity === identity;
-      if (ownershipMatch || confirmedLegacyMatch) exact.push(findingIndex);
+      if (finding.ownershipIdentity === ownership) ownershipMatches.push(findingIndex);
     }
-    if (exact.length === 0) continue;
-    for (const findingIndex of exact) exactFindings.add(findingIndex);
-    if (exact.length > 1) {
+    if (ownershipMatches.length === 0) continue;
+    ownershipCandidateIndexes.add(candidateIndex);
+    for (const findingIndex of ownershipMatches) {
+      ownershipFindings.add(findingIndex);
+      exactFindings.add(findingIndex);
+    }
+    if (ownershipMatches.length > 1) {
       resolved[candidateIndex] = { kind: "conflicted", reason: "exact" };
       continue;
     }
-    const findingIndex = exact[0]!;
+    const findingIndex = ownershipMatches[0]!;
+    const owners = exactOwners.get(findingIndex);
+    if (owners) owners.push(candidateIndex);
+    else exactOwners.set(findingIndex, [candidateIndex]);
+  }
+  for (const [candidateIndex, candidate] of candidates.entries()) {
+    if (resolved[candidateIndex] !== null || ownershipCandidateIndexes.has(candidateIndex)) continue;
+    if (!confirmed.has(candidateIndex)) continue;
+    const identity = candidateIdentity(candidate);
+    const legacyMatches: number[] = [];
+    for (const [findingIndex, finding] of findings.entries()) {
+      if (!siteBoundMatch(candidateIndex, candidate, finding)) continue;
+      if (finding.identity !== undefined && finding.identity === identity) legacyMatches.push(findingIndex);
+    }
+    if (legacyMatches.length === 0) continue;
+    for (const findingIndex of legacyMatches) exactFindings.add(findingIndex);
+    if (legacyMatches.length > 1 || legacyMatches.some((findingIndex) => ownershipFindings.has(findingIndex))) {
+      resolved[candidateIndex] = { kind: "conflicted", reason: "exact" };
+      continue;
+    }
+    const findingIndex = legacyMatches[0]!;
     const owners = exactOwners.get(findingIndex);
     if (owners) owners.push(candidateIndex);
     else exactOwners.set(findingIndex, [candidateIndex]);

@@ -20,6 +20,8 @@ export interface EquivalenceOrigin {
   readonly ordinal: number;
   readonly finding: EquivalenceFinding;
   readonly digest: string;
+  /** Verified surviving finding index whose provisional union included this origin. */
+  readonly unionFindingIndex?: number;
 }
 
 /** Compact accepted-submission record: key, order, axis, normalized axes and exact finding hash only. */
@@ -410,6 +412,8 @@ export function reconstructEquivalenceOrigins(
     const match = survivorsByDigest.get(descriptor.digest)?.[0];
     if (match !== undefined) reconstructed.set(descriptor.key, copyFindingBase(match));
   }
+  const unionFindingIndexes = new Map<string, number>();
+  const conflictingUnionKeys = new Set<string>();
   for (const union of unionOrigins) {
     const survivor = survivingFindings[union.findingIndex];
     if (survivor === undefined || union.originKeys.length < 2) continue;
@@ -441,19 +445,29 @@ export function reconstructEquivalenceOrigins(
     }
     if (!verified) continue;
     for (const origin of recovered) {
+      const existing = unionFindingIndexes.get(origin.key);
+      if (existing !== undefined && existing !== union.findingIndex) {
+        conflictingUnionKeys.add(origin.key);
+        continue;
+      }
+      unionFindingIndexes.set(origin.key, union.findingIndex);
+    }
+    for (const origin of recovered) {
       if (!reconstructed.has(origin.key)) reconstructed.set(origin.key, origin.finding);
     }
   }
   const origins: EquivalenceOrigin[] = [];
   for (const descriptor of descriptors) {
     const finding = reconstructed.get(descriptor.key);
-    if (finding === undefined) continue;
+    if (finding === undefined || conflictingUnionKeys.has(descriptor.key)) continue;
+    const unionFindingIndex = unionFindingIndexes.get(descriptor.key);
     origins.push({
       key: descriptor.key,
       axis: descriptor.axis,
       ordinal: descriptor.ordinal,
       finding: copyFindingBase(finding),
       digest: descriptor.digest,
+      ...(unionFindingIndex === undefined ? {} : { unionFindingIndex }),
     });
   }
   return origins;
@@ -500,7 +514,18 @@ export function matchEquivalenceOrigins(
     const compatible = survivors.map((survivor) => {
       const masks: number[] = [];
       for (let mask = 1; mask < maskCount; mask += 1) {
-        if (sameAxes(unionAxesByMask[mask]!, survivor.finding.axes)) masks.push(mask);
+        if (!sameAxes(unionAxesByMask[mask]!, survivor.finding.axes)) continue;
+        let bindingValid = true;
+        for (let index = 0; index < origins.length; index += 1) {
+          const binding = origins[index]!.unionFindingIndex;
+          if (binding === undefined) continue;
+          const included = (mask & (1 << index)) !== 0;
+          if (binding === survivor.findingIndex ? !included : included) {
+            bindingValid = false;
+            break;
+          }
+        }
+        if (bindingValid) masks.push(mask);
       }
       return masks;
     });
@@ -601,9 +626,25 @@ export function matchEquivalenceOrigins(
       new Set(survivorAxesKeys).size === survivorAxesKeys.length &&
       originAxesKeys.length === survivorAxesKeys.length &&
       originAxesKeys.every((key) => survivorAxesKeys.includes(key));
+    const boundToSurvivor = (origin: EquivalenceOrigin, survivor: BucketSurvivor): boolean =>
+      origin.unionFindingIndex === undefined || origin.unionFindingIndex === survivor.findingIndex;
+    const exactBijectionBound =
+      exactBijection &&
+      matches.every((origin) => {
+        const survivor = survivors.find((item) => sameAxes(origin.finding.axes, item.finding.axes));
+        return survivor !== undefined && boundToSurvivor(origin, survivor);
+      });
     for (const survivor of survivors) {
       const finding = survivor.finding;
-      if (distinctOriginAxes && sameAxes(unionAxes, finding.axes)) {
+      // A multi-origin fallback that merges every bucket origin is only
+      // unambiguous when there is exactly one survivor to own it; otherwise
+      // overlapping original axes could reassign one origin to another index.
+      if (
+        matches.length === 1 &&
+        distinctOriginAxes &&
+        sameAxes(unionAxes, finding.axes) &&
+        boundToSurvivor(matches[0]!, survivor)
+      ) {
         const keys = matches.map((origin) => origin.key).sort(compareText);
         decisions.set(survivor.findingIndex, {
           kind: "candidate",
@@ -611,8 +652,10 @@ export function matchEquivalenceOrigins(
         });
         continue;
       }
-      const fullMatches = matches.filter((origin) => sameAxes(origin.finding.axes, finding.axes));
-      if (exactBijection && fullMatches.length === 1) {
+      const fullMatches = matches.filter(
+        (origin) => sameAxes(origin.finding.axes, finding.axes) && boundToSurvivor(origin, survivor),
+      );
+      if (exactBijectionBound && fullMatches.length === 1) {
         const origin = fullMatches[0]!;
         decisions.set(survivor.findingIndex, {
           kind: "candidate",
