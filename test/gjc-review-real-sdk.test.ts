@@ -101,7 +101,7 @@ const finding = (quote: string, overrides: Partial<Finding> = {}): Finding => ({
 });
 
 type ChatMessage = { role: string; content?: unknown };
-type ToolCall = { name: string; arguments: Record<string, unknown> };
+type ToolCall = { name: string; arguments: Record<string, unknown>; id?: string };
 type Turn = { text: string } | { tools: ToolCall[] };
 
 function text(content: unknown): string {
@@ -474,7 +474,7 @@ function startScriptedModel(
               role: "assistant",
               tool_calls: turn.tools.map((tool, index) => ({
                 index,
-                id: `call_${++calls}`,
+                id: tool.id ?? `call_${++calls}`,
                 type: "function",
                 function: { name: tool.name, arguments: JSON.stringify(tool.arguments) },
               })),
@@ -4791,6 +4791,7 @@ test.concurrent(
     expect(result.snapshot.steering).toEqual(steered({ adjudication: 1 }));
     expect(result.snapshot.criticEvidence?.rejection).toBeNull();
     expectNoAdjudicationReceipt(result);
+    expect(result.snapshot.preview).toBeUndefined();
     expectOwnedCollisionCountercheckRequest(result);
     const messages = steeringSent(result);
     expect(messages).toHaveLength(1);
@@ -4888,6 +4889,9 @@ const previewCall: Turn = {
 const previewRetainedCall: Turn = {
   tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify([ledgerCandidate]) } }],
 };
+const previewMissingArgumentsCall: Turn = {
+  tools: [{ name: "review_preview", arguments: {} }],
+};
 const previewThirdCall: Turn = {
   tools: [
     {
@@ -4901,6 +4905,26 @@ const previewThirdCall: Turn = {
           }),
         ]),
       },
+    },
+  ],
+};
+
+// The completions protocol preserves non-consecutive duplicate tool call ids
+// (A/B/A) as separate blocks. One turn carries a rejected first A, a valid
+// non-conflicting B, and a valid conflicting second A so a missing conflict
+// tally can be attributed only after all three real results are visible.
+const previewDuplicateIdCall: Turn = {
+  tools: [
+    { id: "call_preview_a", name: "review_preview", arguments: {} },
+    {
+      id: "call_preview_b",
+      name: "review_preview",
+      arguments: { findingsJson: JSON.stringify([ledgerCandidate]) },
+    },
+    {
+      id: "call_preview_a",
+      name: "review_preview",
+      arguments: { findingsJson: JSON.stringify(previewDraft) },
     },
   ],
 };
@@ -4948,6 +4972,13 @@ const REPEATED_TOOL_DESCRIPTIONS_FIXTURE: NonNullable<RunOptions["fixtureFiles"]
   base: { ".cursor/settings.json": REPEATED_TOOL_DESCRIPTIONS_SETTINGS },
 };
 
+function expectPreviewDiagnostics(
+  result: RealReview,
+  expected: { readonly attempted: boolean; readonly rejected: boolean; readonly conflictReturned: boolean },
+): void {
+  expect(result.snapshot.preview).toEqual(expected);
+}
+
 /** Only the post-cohort coordinator advertises the read-only preview tool. */
 function expectPreviewAvailability(result: RealReview) {
   const coordinator = result.requests.filter((request) => !request.critic);
@@ -4982,6 +5013,24 @@ for (const protocol of ["completions", "codex"] as const) {
       expectAdmitted(result, 0, null, failures(), steered(), canonical);
       expectNoAdjudicationReceipt(result);
       expectPreviewAdvertising(result);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: true });
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): a single non-conflicting preview records an attempt without rejection or conflict`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const result = await runPreviewReview(canonical, protocol, previewRetainedCall);
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = expectPreviewAvailability(result);
+      const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+      expect(previewResponse).toBe(
+        ["Review preview only; final validation required.", "A2:1 retained findingIndex=0"].join("\n"),
+      );
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: false });
     },
     RUN_TIMEOUT,
   );
@@ -5003,6 +5052,7 @@ for (const protocol of ["completions", "codex"] as const) {
       });
       expect(result.snapshot.adjudicationDetail).toEqual({ titleOnly: false, citationOnly: true, mixed: false });
       expectPreviewAdvertising(result);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: true });
     },
     RUN_TIMEOUT,
   );
@@ -5030,6 +5080,28 @@ for (const protocol of ["completions", "codex"] as const) {
       expect(previewResponse).toBe("Review preview unavailable.");
       expect(previewResponse).not.toContain(ledgerCandidate.evidence.quote);
       expect(previewResponse).not.toContain(unexpected);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: true, conflictReturned: false });
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): an empty call is rejected by SDK required-argument validation and counted once without changing the final judgment`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const result = await runPreviewReview(canonical, protocol, previewMissingArgumentsCall);
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = expectPreviewAvailability(result);
+      const toolResults = coordinator.at(-1)?.toolResults ?? [];
+      expect(toolResults).toHaveLength(3);
+      const validationResponse = toolResults[2] ?? "";
+      expect(validationResponse).toContain('Validation failed for tool "review_preview"');
+      expect(validationResponse).toContain("findingsJson");
+      expect(validationResponse).toContain("is required");
+      expect(validationResponse).not.toContain("Review preview only; final validation required.");
+      expect(validationResponse).not.toContain(ledgerCandidate.evidence.quote);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: true, conflictReturned: false });
     },
     RUN_TIMEOUT,
   );
@@ -5101,6 +5173,7 @@ for (const protocol of ["completions", "codex"] as const) {
         expect(refusedResponse).toBe("Review preview unavailable.");
         expect(refusedResponse).not.toContain(ledgerCandidate.evidence.quote);
         expect(refusedResponse).not.toContain(unexpected);
+        expectPreviewDiagnostics(result, { attempted: true, rejected: true, conflictReturned: true });
       } finally {
         hold.release();
       }
@@ -5161,6 +5234,50 @@ for (const protocol of ["completions", "codex"] as const) {
             ["Review preview only; final validation required.", "A2:1 retained findingIndex=0"].join("\n"),
         ).toBe(true);
         expect(toolResults[5] === "Review preview unavailable.").toBe(true);
+        expectPreviewDiagnostics(result, { attempted: true, rejected: true, conflictReturned: true });
+      } finally {
+        hold.release();
+      }
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): two valid non-conflicting previews followed by a third beyond the limit record rejection without conflict`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const hold = safetyHold();
+      try {
+        const result = await runRealReview(
+          [initialTask, awaitCritics, previewRetainedCall, previewRetainedCall, previewThirdCall, { text: canonical }],
+          previewCritic(hold),
+          (requests) => {
+            if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
+            return false;
+          },
+          undefined,
+          { protocol },
+        );
+        expectAdmitted(result, 0, null, failures(), steered(), canonical);
+        expectNoAdjudicationReceipt(result);
+        const coordinator = result.requests.filter((request) => !request.critic);
+        expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3, 4, 5]);
+        for (const request of result.requests) {
+          const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 2;
+          expect(request.tools.includes("review_preview")).toBe(lateCoordinator);
+          if (lateCoordinator) expect(request.preview?.count).toBe(1);
+          else expect(request.preview).toBeUndefined();
+        }
+        const toolResults = coordinator.at(-1)?.toolResults ?? [];
+        expect(toolResults.length).toBe(5);
+        const retainedResponse = [
+          "Review preview only; final validation required.",
+          "A2:1 retained findingIndex=0",
+        ].join("\n");
+        expect(toolResults[2]).toBe(retainedResponse);
+        expect(toolResults[3]).toBe(retainedResponse);
+        expect(toolResults[4]).toBe("Review preview unavailable.");
+        expectPreviewDiagnostics(result, { attempted: true, rejected: true, conflictReturned: false });
       } finally {
         hold.release();
       }
@@ -5178,6 +5295,7 @@ for (const protocol of ["completions", "codex"] as const) {
       expectAdmitted(result, 0, null, failures(), steered(), canonical);
       expectNoAdjudicationReceipt(result);
       const coordinator = expectPreviewAdvertising(result);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: true });
       for (const early of coordinator.slice(0, 2)) {
         // The setting reached the SDK: other tools keep their repeated descriptions.
         expect(early.system).toContain("<tool name=");
@@ -5194,6 +5312,72 @@ for (const protocol of ["completions", "codex"] as const) {
     RUN_TIMEOUT,
   );
 }
+
+// The single A/B/A turn produces three tool results at once, so the scripted
+// model's next coordinator request arrives with toolResults.length 5; indexes
+// 3 and 4 are unreachable placeholders.
+test.concurrent(
+  "#442 preview (completions): a rejected first A call does not consume a later duplicate A call's conflict return",
+  async () => {
+    const canonical = analysis([ledgerCandidate]);
+    const hold = safetyHold();
+    try {
+      const result = await runRealReview(
+        [
+          initialTask,
+          awaitCritics,
+          previewDuplicateIdCall,
+          { text: canonical },
+          { text: canonical },
+          { text: canonical },
+        ],
+        previewCritic(hold),
+        (requests) => {
+          if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
+          return false;
+        },
+        undefined,
+        { protocol: "completions" },
+      );
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = result.requests.filter((request) => !request.critic);
+      expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 5]);
+      for (const request of result.requests) {
+        const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 2;
+        expect(request.tools.includes("review_preview")).toBe(lateCoordinator);
+        if (lateCoordinator) expect(request.preview?.count).toBe(1);
+        else expect(request.preview).toBeUndefined();
+      }
+      const toolResults = coordinator.at(-1)?.toolResults ?? [];
+      expect(toolResults).toHaveLength(5);
+      const previewResults = toolResults.slice(2);
+      const validationResponse =
+        previewResults.find((response) => response.includes('Validation failed for tool "review_preview"')) ?? "";
+      expect(validationResponse).toContain('Validation failed for tool "review_preview"');
+      expect(validationResponse).toContain("findingsJson");
+      expect(validationResponse).toContain("is required");
+      expect(validationResponse).not.toContain("Review preview only; final validation required.");
+      expect(validationResponse).not.toContain(ledgerCandidate.evidence.quote);
+      expect(
+        previewResults.filter(
+          (response) =>
+            response === ["Review preview only; final validation required.", "A2:1 retained findingIndex=0"].join("\n"),
+        ),
+      ).toHaveLength(1);
+      expect(
+        previewResults.filter(
+          (response) =>
+            response === ["Review preview only; final validation required.", "A2:1 conflict=citationOnly"].join("\n"),
+        ),
+      ).toHaveLength(1);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: true, conflictReturned: true });
+    } finally {
+      hold.release();
+    }
+  },
+  RUN_TIMEOUT,
+);
 
 // #272-sdk: the fixture changes a caller that reaches an untouched failure site.
 const UNTOUCHED_SITE = "export function read(value: string | null): string {\n  return value!.trim();\n}\n";

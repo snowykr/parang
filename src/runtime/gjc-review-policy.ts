@@ -43,7 +43,7 @@ export const CANDIDATE_LEDGER_POLICY = Object.freeze({
 export const REVIEW_PREVIEW_POLICY = Object.freeze({
   name: "review_preview",
   description:
-    "Read-only diagnostic for the coordinator after the initial critic cohort. Before your first submission, check the actual v2 draft findings array through the single argument findingsJson, the JSON string of that array. When a conflict is reported, compare it against the original critic submissions; do not delete findings arbitrarily or fit them to the ledger. This preview is a diagnostic only, not a final judgment: final validation is still required, and it grants no approval, omission or restoration authority. At most 2 calls per session.",
+    "Read-only diagnostic for the coordinator after the initial critic cohort. Before your first submission, check the actual v2 draft findings array through the single argument findingsJson, the JSON string of that array. When a conflict is reported, compare it against the original critic submissions; do not delete findings arbitrarily or fit them to the ledger. If a conflict is reported, compare the affected candidates with their original submissions and recheck the entire revised draft within the call limit. This preview is a diagnostic only, not a final judgment: final validation is still required, and it grants no approval, omission or restoration authority. At most 2 calls per session.",
   limit: 2,
 });
 

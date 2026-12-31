@@ -1285,6 +1285,59 @@ test("records watchdog cancellations by reason and still parses artifacts writte
     );
 });
 
+test("records optional review preview outcomes and still parses artifacts written before the field existed", () => {
+  const { observer } = fixture();
+  const base = JSON.parse(JSON.stringify(observer.snapshot())) as Record<string, unknown>;
+  delete base.preview;
+  for (const preview of [
+    { attempted: false, rejected: false, conflictReturned: false },
+    { attempted: true, rejected: false, conflictReturned: false },
+    { attempted: true, rejected: true, conflictReturned: false },
+    { attempted: true, rejected: false, conflictReturned: true },
+  ])
+    expect(parseReviewExecutionDiagnostics({ ...base, preview }).preview).toEqual(preview);
+  const legacy = parseReviewExecutionDiagnostics(base);
+  expect(Object.hasOwn(legacy, "preview")).toBe(false);
+  expect(legacy.preview).toBeUndefined();
+  for (const preview of [
+    undefined,
+    null,
+    [],
+    {},
+    { attempted: true, rejected: false },
+    { attempted: true, conflictReturned: true },
+    { rejected: false, conflictReturned: true },
+    { attempted: true, rejected: false, conflictReturned: true, extra: true },
+    { attempted: true, rejected: false, conflictReturned: true, [secret]: true },
+    { attempted: "true", rejected: false, conflictReturned: false },
+    { attempted: true, rejected: 1, conflictReturned: false },
+    { attempted: true, rejected: null, conflictReturned: false },
+    { attempted: true, rejected: false, conflictReturned: "false" },
+    { attempted: false, rejected: true, conflictReturned: false },
+    { attempted: false, rejected: false, conflictReturned: true },
+    { attempted: false, rejected: true, conflictReturned: true },
+  ])
+    expect(() => parseReviewExecutionDiagnostics({ ...base, preview })).toThrow("Invalid review execution diagnostics");
+});
+
+test("preview observations only change memory and are persisted by the next existing checkpoint", () => {
+  const { observer, advance, saved, writes } = fixture();
+  observer.checkpoint(true);
+  expect(writes()).toBe(1);
+  advance(1_000);
+  observer.observePreview("attempted");
+  expect(writes()).toBe(1);
+  expect(saved().preview).toBeUndefined();
+  expect(observer.snapshot().preview).toEqual({ attempted: true, rejected: false, conflictReturned: false });
+  observer.checkpoint();
+  expect(writes()).toBe(2);
+  expect(parseReviewExecutionDiagnostics(saved()).preview).toEqual({
+    attempted: true,
+    rejected: false,
+    conflictReturned: false,
+  });
+});
+
 test("records steering counts and still parses artifacts written before the field existed", () => {
   const { observer } = fixture();
   expect(observer.snapshot().steering).toEqual(emptySteeringSummary());

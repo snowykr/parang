@@ -3,6 +3,7 @@
 import "./review-process-hardening.js";
 import { closeSync, ftruncateSync, openSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { isToolFailureEnvelope } from "@gajae-code/agent-core/types";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore, type Tool } from "@gajae-code/ai/core";
 import type { CustomTool } from "@gajae-code/coding-agent/sdk";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
@@ -316,6 +317,15 @@ const REVIEW_PREVIEW_PARAMETERS = {
   additionalProperties: false,
 };
 
+// The SDK validates arguments before beforeToolCall and execute, so a rejected
+// preview call never reaches the hooks. Its fixed failure envelope is the only
+// structured signal that the coordinator attempted the tool.
+function reviewPreviewArgumentValidationFailure(result: unknown): boolean {
+  if (result === null || typeof result !== "object" || Array.isArray(result)) return false;
+  const details = (result as { details?: unknown }).details;
+  return isToolFailureEnvelope(details) && details.failureKind === "argument_validation";
+}
+
 function reviewPreviewFindingsJson(params: unknown): string | undefined {
   if (params === null || typeof params !== "object" || Array.isArray(params)) return undefined;
   const keys = Object.keys(params);
@@ -373,19 +383,27 @@ function withoutReviewPreviewInventory(systemPrompt: readonly string[]): string[
   });
 }
 
+type ReviewPreviewObservation = "attempted" | "rejected" | "conflictReturned";
+
 function createReviewPreviewTool(
   criticEvidence: () => ReviewCriticEvidence | undefined,
   calls: { count: number },
+  observePreview?: (outcome: ReviewPreviewObservation) => void,
+  rememberConflict?: (details: object) => void,
 ): CustomTool {
-  const unavailable = () => ({
-    content: [{ type: "text" as const, text: REVIEW_PREVIEW_UNAVAILABLE }],
-  });
+  const unavailable = () => {
+    observePreview?.("rejected");
+    return {
+      content: [{ type: "text" as const, text: REVIEW_PREVIEW_UNAVAILABLE }],
+    };
+  };
   return {
     name: REVIEW_PREVIEW_POLICY.name,
     label: REVIEW_PREVIEW_LABEL,
     description: REVIEW_PREVIEW_POLICY.description,
     parameters: REVIEW_PREVIEW_PARAMETERS,
     async execute(_toolCallId, params) {
+      observePreview?.("attempted");
       const evidence = criticEvidence();
       if (!evidence || evidence.initialCohortPending() || evidence.state().kind === "rejected") return unavailable();
       if (calls.count >= REVIEW_PREVIEW_POLICY.limit) return unavailable();
@@ -393,12 +411,27 @@ function createReviewPreviewTool(
       const findingsJson = reviewPreviewFindingsJson(params);
       if (findingsJson === undefined) return unavailable();
       let preview: string | undefined;
+      let previewRejected = false;
+      let previewConflictReturned = false;
       try {
-        preview = evidence.previewFindings(findingsJson);
+        preview = evidence.previewFindings(findingsJson, (result) => {
+          previewRejected = result.rejected;
+          previewConflictReturned = result.conflictReturned;
+        });
       } catch {
         return unavailable();
       }
-      return preview === undefined ? unavailable() : { content: [{ type: "text" as const, text: preview }] };
+      if (preview === undefined) return unavailable();
+      if (previewRejected) {
+        observePreview?.("rejected");
+        return { content: [{ type: "text" as const, text: preview }] };
+      }
+      if (previewConflictReturned) {
+        const details = {};
+        rememberConflict?.(details);
+        return { content: [{ type: "text" as const, text: preview }], details };
+      }
+      return { content: [{ type: "text" as const, text: preview }] };
     },
   };
 }
@@ -447,6 +480,22 @@ export async function runReviewProcess(
   let credentialState: ReviewCredentialState | undefined;
   let criticEvidence!: ReviewCriticEvidence;
   const reviewPreviewCalls = { count: 0 };
+  // The SDK rebuilds each result and copies its text content blocks before
+  // `tool_execution_end`, but preserves the returned `details` object reference.
+  // Track that private response object in memory only, so duplicate wire call ids
+  // cannot consume another call's conflict outcome; nothing enters diagnostics.
+  const previewConflictResults = new WeakSet<object>();
+  const rememberPreviewConflict = (details: object): void => {
+    previewConflictResults.add(details);
+  };
+  const isPreviewConflict = (result: unknown): boolean => {
+    if (result === null || typeof result !== "object") return false;
+    const details = (result as { details?: unknown }).details;
+    return details !== null && typeof details === "object" && previewConflictResults.has(details);
+  };
+  const observePreview = (outcome: ReviewPreviewObservation): void => {
+    observe(() => diagnostics?.observePreview(outcome));
+  };
   const { session, eventBus } = await (async () => {
     const agentDir = process.env.GJC_CODING_AGENT_DIR;
     if (!agentDir) throw new ReviewConfigurationError("Review SDK requires its dedicated provider state directory");
@@ -458,7 +507,9 @@ export async function runReviewProcess(
     return createAgentSession({
       ...GJC_REVIEW_EXECUTION_POLICY,
       // Coordinator-only: child critic sessions are created without these custom tools.
-      customTools: [createReviewPreviewTool(() => criticEvidence, reviewPreviewCalls)],
+      customTools: [
+        createReviewPreviewTool(() => criticEvidence, reviewPreviewCalls, observePreview, rememberPreviewConflict),
+      ],
       cwd: process.cwd(),
       agentDir,
       ...(credentialState === undefined
@@ -534,16 +585,20 @@ export async function runReviewProcess(
     const guarded = priorBeforeToolCall ? await priorBeforeToolCall(context, signal) : undefined;
     if (guarded?.block) return guarded;
     if (context.toolCall.name === REVIEW_PREVIEW_POLICY.name) {
-      if (criticEvidence.initialCohortPending() || criticEvidence.state().kind === "rejected")
+      observePreview("attempted");
+      if (criticEvidence.initialCohortPending() || criticEvidence.state().kind === "rejected") {
+        observePreview("rejected");
         return {
           block: true,
           reason:
             "Review preview is available only to the post-cohort coordinator after the initial critic cohort completes successfully.",
         };
+      }
       // The SDK validates a coerced copy and can strip unrecognized root keys
       // before execute; reject the original raw arguments instead.
       if (reviewPreviewRawArgumentsValid(context.toolCall.arguments, context.toolCall.intent !== undefined))
         return guarded;
+      observePreview("rejected");
       return { block: true, reason: REVIEW_PREVIEW_UNAVAILABLE };
     }
     if (context.toolCall.name === "task") {
@@ -639,6 +694,17 @@ export async function runReviewProcess(
     unsubscribers.push(
       session.subscribe((event) => {
         if (event.type === "message_end" && event.message.role === "assistant") lastAssistant = event.message;
+        if (event.type === "tool_execution_end" && event.toolName === REVIEW_PREVIEW_POLICY.name) {
+          const conflict = isPreviewConflict(event.result);
+          if (event.isError === true) {
+            if (conflict || reviewPreviewArgumentValidationFailure(event.result)) {
+              observePreview("attempted");
+              observePreview("rejected");
+            }
+          } else if (conflict) {
+            observePreview("conflictReturned");
+          }
+        }
         gate(() => criticEvidence.observeSession(event));
         observe(() => diagnostics?.observeSession(event));
       }),
