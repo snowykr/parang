@@ -4,7 +4,7 @@
 // reservation and revalidated immediately before the switch.
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { runCli } from "../src/cli/commands.js";
 import { runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
@@ -85,11 +85,12 @@ function gitAt(root: string, ...args: string[]): string {
 }
 
 /** A minimal v0.6.0 release checkout containing this checkout's real source code, tagged like the operator's clone. */
-function prepareRelease(d: Deployment): ReceiptIdentity {
+function prepareRelease(d: Deployment, omit: readonly string[] = []): ReceiptIdentity {
   const root = d.newRoot;
   mkdirSync(root, { recursive: true });
   for (const entry of ["src", "systemd", "package.json", "bun.lock", "tsconfig.json", "biome.json", ".gitignore"])
     cpSync(resolve(entry), join(root, entry), { recursive: true });
+  for (const file of omit) rmSync(join(root, file), { force: true });
   symlinkSync(resolve("node_modules"), join(root, "node_modules"));
   const manifest = join(root, "package.json");
   const content = readFileSync(manifest, "utf8");
@@ -631,6 +632,129 @@ test(
       expect(legacy?.phase).toBe("scheduled");
       expect(activationOf(legacy)).toBeUndefined();
       expectSettled(d, "new");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#056-red: a 0.6.0 target without the review policy module is still refused without --activation-receipt",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      prepareRelease(d, ["src/runtime/gjc-review-policy.ts"]);
+      for (const mode of ["--dry-run", "--yes"] as const) {
+        const refused = await cli(["update", "--to", NEW_TAG, mode], d.deps());
+        expect(refused.exit).toBe(1);
+        expect(refused.stderr).toMatch(MISSING_RECEIPT);
+        expectUntouched(d);
+      }
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#056-red: a 0.6.0 target without the review policy module is refused even with an activation receipt",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const target = prepareRelease(d, ["src/runtime/gjc-review-policy.ts"]);
+      const receipt = writeReceipt(d, "receipt-missing-policy-module.json", receiptFor(target));
+      const refused = await cli(["update", "--to", NEW_TAG, "--activation-receipt", receipt, "--dry-run"], d.deps());
+      expect(refused.exit).toBe(1);
+      expect(refused.stderr).not.toContain("Unknown option");
+      expect(refused.stderr).toMatch(BINDING_REFUSAL);
+      expectUntouched(d);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#056-red: an existing 0.6.0 reservation without an activation receipt and policy module is refused before the drain",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      useRealTargetCode(d);
+      const receipt = writeReceipt(d, "receipt-missing-module-after.json", receiptFor(approved));
+      let saved: UpdateState | undefined;
+      let final: UpdateState | undefined;
+      const result = await cli(["update", "--to", NEW_TAG, "--activation-receipt", receipt, "--yes", "--foreground"], {
+        ...d.deps(),
+        runAttached: async (argv) => {
+          const id = argv.at(-1)!;
+          const state = await readState(d.stateDir, id);
+          const legacyTarget = { ...state.target };
+          delete (legacyTarget as { activation?: unknown }).activation;
+          await writeState(d.stateDir, { ...state, target: legacyTarget });
+          saved = await readState(d.stateDir, id);
+          rmSync(join(d.newRoot, "src", "runtime", "gjc-review-policy.ts"));
+          await runUpdateCommand({ run: id }, d.deps()).catch(() => {});
+          final = await readState(d.stateDir, id);
+          return 0;
+        },
+      });
+      expect(result.exit).toBe(1);
+      expect(result.stderr).toMatch(/activation|receipt/i);
+      expect(saved?.phase).toBe("scheduled");
+      expect(activationOf(saved)).toBeUndefined();
+      if (final === undefined) throw new Error("the runner did not record its state");
+      expect(final.phase).toBe("done");
+      expect(final.outcome).toBe("failed");
+      expect(final.error ?? "").toMatch(/activation|receipt/i);
+      expect(final.history.map((entry) => entry.phase)).not.toContain("draining");
+      expect(d.services.events).toEqual([]);
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#056-red: an activation refusal records state without installing the launcher",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      useRealTargetCode(d);
+      const receipt = writeReceipt(d, "receipt-launcher-side-effect.json", receiptFor(approved));
+      const launcher = join(d.home, ".local", "bin", "parang");
+      expect(existsSync(launcher)).toBe(false);
+      let final: UpdateState | undefined;
+      const result = await cli(["update", "--to", NEW_TAG, "--activation-receipt", receipt, "--yes", "--foreground"], {
+        ...d.deps(),
+        runAttached: async (argv) => {
+          const id = argv.at(-1)!;
+          const state = await readState(d.stateDir, id);
+          const legacyTarget = { ...state.target };
+          delete (legacyTarget as { activation?: unknown }).activation;
+          await writeState(d.stateDir, { ...state, target: legacyTarget });
+          await runUpdateCommand({ run: id }, d.deps()).catch(() => {});
+          final = await readState(d.stateDir, id);
+          return 0;
+        },
+      });
+      expect(result.exit).toBe(1);
+      expect(result.stderr).toMatch(/activation|receipt/i);
+      if (final === undefined) throw new Error("the runner did not record its state");
+      expect(final.phase).toBe("done");
+      expect(final.outcome).toBe("failed");
+      expect(final.error ?? "").toMatch(/activation|receipt/i);
+      expect(final.history.map((entry) => entry.phase)).not.toContain("draining");
+      expect(d.services.events).toEqual([]);
+      expect(final.launcher).toBeUndefined();
+      expect(existsSync(launcher)).toBe(false);
+      expectSettled(d, "old");
     } finally {
       d.cleanup();
     }

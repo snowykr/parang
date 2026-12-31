@@ -417,7 +417,7 @@ async function activationForTarget(
   targetRoot: string,
   targetVersion: string,
 ): Promise<ActivationReceipt | undefined> {
-  if (!targetIntroducesReviewPolicy(targetRoot, targetVersion)) return undefined;
+  if (!targetIntroducesReviewPolicy(targetVersion)) return undefined;
   if (options.activationReceipt === undefined)
     throw new UpdateError(
       `The target ${targetRoot} introduces the v4 review policy; pass --activation-receipt <path> with the receipt printed by scripts/release/activation.ts before reserving the update`,

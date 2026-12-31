@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type Exec, runChecked, UpdateError } from "./system.js";
 
-/** The first release whose checked-out target carries the v4 review policy. */
+/** The first release whose target requires review policy activation approval. */
 export const REVIEW_POLICY_ACTIVATION_MIN_VERSION = "0.6.0";
 export const ACTIVATION_RECEIPT_KIND = "review-activation-receipt";
 export const REVIEW_POLICY_MODES = ["v4/off", "v4/equivalence-v1"] as const;
@@ -32,12 +32,9 @@ const SESSION_MODULE = join("src", "runtime", "gjc-review-session.ts");
 const SHA40 = /^[0-9a-f]{40}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 
-/** Whether this actual target checkout introduces the v4 review policy rather than a legacy release. */
-export function targetIntroducesReviewPolicy(targetRoot: string, targetVersion: string): boolean {
-  return (
-    Bun.semver.order(targetVersion, REVIEW_POLICY_ACTIVATION_MIN_VERSION) >= 0 &&
-    existsSync(join(targetRoot, POLICY_MODULE))
-  );
+/** Whether this target release requires review policy activation approval rather than a legacy release. */
+export function targetIntroducesReviewPolicy(targetVersion: string): boolean {
+  return Bun.semver.order(targetVersion, REVIEW_POLICY_ACTIVATION_MIN_VERSION) >= 0;
 }
 
 function receiptText(object: Record<string, unknown>, field: string, path: string): string {

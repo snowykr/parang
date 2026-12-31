@@ -115,10 +115,13 @@ class Run {
     return this.deps.checkpoint?.(name) ?? Promise.resolve();
   }
 
-  async finish(outcome: UpdateOutcome, error?: string): Promise<UpdateState> {
-    // The launcher runs whichever version the environment file names, so every ending (re)writes it.
+  async finish(outcome: UpdateOutcome, error?: string, writeLauncher = true): Promise<UpdateState> {
+    // The launcher runs whichever version the environment file names, so every ending (re)writes it
+    // except an activation refusal, which only records its state.
     const launcher =
-      this.settings.launcherPath === undefined ? undefined : await launcherNote(this.settings.launcherPath);
+      !writeLauncher || this.settings.launcherPath === undefined
+        ? undefined
+        : await launcherNote(this.settings.launcherPath);
     if (launcher !== undefined) this.deps.log(launcher);
     this.deps.log(`${outcome}${error === undefined ? "" : `: ${error}`}`);
     await this.save({
@@ -296,7 +299,7 @@ async function checkScheduledActivation(run: Run): Promise<void> {
     await verifyScheduledActivation(run);
     return;
   }
-  if (!targetIntroducesReviewPolicy(target.sourceRoot, target.version)) return;
+  if (!targetIntroducesReviewPolicy(target.version)) return;
   throw new UpdateError(
     `The scheduled target ${target.sourceRoot} introduces the v4 review policy, but the reservation has no activation receipt; nothing was changed. Reschedule with --activation-receipt <path>`,
   );
@@ -309,11 +312,16 @@ async function startChecks(run: Run): Promise<UpdateState | undefined> {
   let changed: string | undefined;
   try {
     changed = await deploymentChanged(run);
-    if (changed === undefined) await checkScheduledActivation(run);
   } catch (error) {
     return run.finish("failed", message(error));
   }
-  return changed === undefined ? undefined : run.finish("failed", changed);
+  if (changed !== undefined) return run.finish("failed", changed);
+  try {
+    await checkScheduledActivation(run);
+  } catch (error) {
+    return run.finish("failed", message(error), false);
+  }
+  return undefined;
 }
 
 async function stopBoth(run: Run): Promise<void> {
@@ -558,7 +566,7 @@ async function repairForward(run: Run, reason: string): Promise<UpdateState> {
 }
 
 /** Automatic rollback of an update whose backup, switch or start failed. */
-async function rollBack(run: Run, reason: string): Promise<UpdateState> {
+async function rollBack(run: Run, reason: string, writeLauncher = true): Promise<UpdateState> {
   try {
     const backup = await readBackup(run.settings.backupsDir, run.state.backupId!);
     assertSameCutoverSchema(withDatabase(run.settings.databasePath, schemaVersion), backup.previous.schemaVersion);
@@ -569,6 +577,7 @@ async function rollBack(run: Run, reason: string): Promise<UpdateState> {
     return run.finish(
       "rollback_failed",
       `${reason}; ${message(error)}. Repair forward with the cutover-aware release; admission remains held`,
+      writeLauncher,
     );
   }
   if (run.state.phase !== "rolling_back") {
@@ -581,12 +590,12 @@ async function rollBack(run: Run, reason: string): Promise<UpdateState> {
     await restoreConcurrency(run);
     // Whatever runs now came from this update's attempt: a plain --rollback returns to its backup.
     await writeHead(run.settings.backupsDir, run.state.backupId!);
-    return run.finish("rollback_failed", `${reason}; the rollback failed too: ${message(error)}`);
+    return run.finish("rollback_failed", `${reason}; the rollback failed too: ${message(error)}`, writeLauncher);
   }
   await restoreConcurrency(run);
   // The backup holds the version and database running again now; it is no rollback target.
   await removeBackup(run.settings.backupsDir, run.state.backupId!);
-  return run.finish("rolled_back", reason);
+  return run.finish("rolled_back", reason, writeLauncher);
 }
 
 /** Runs a scheduled update to its end. */
@@ -622,7 +631,11 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
     await run.step("backup:written");
     await run.save({ backupId: backup.id });
     await run.step("backup");
-    await verifyScheduledActivation(run);
+    try {
+      await verifyScheduledActivation(run);
+    } catch (error) {
+      return rollBack(run, message(error), false);
+    }
     await run.enter("switching");
     await setSourceRoot(settings.envFile, run.state.target.sourceRoot);
     await run.step("switch:env");

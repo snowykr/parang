@@ -1557,7 +1557,12 @@ runs the CLI of the deployment selected by that file and follows its updates
 and rollbacks without being rewritten. A file at that path without the `# parang-launcher-v1`
 line, or a link there (such as the one `install:local` makes), is not replaced:
 the update reports `left ~/.local/bin/parang alone` and completes; remove it and
-run `update` again to install the launcher. The examples below write
+run `update` again to install the launcher. An activation refusal is the
+exception to launcher installation: a scheduled update refused at startup for a
+missing or invalid activation receipt, or for a target checkout missing the
+review policy module, records only its `failed` state, and a refusal immediately
+before the switch records only its rollback outcome; neither installs or
+refreshes the target launcher. The examples below write
 `parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
 shell, and uses `gh` with that user's login.
@@ -1580,7 +1585,7 @@ parang update --check               # running version and revision, latest relea
 parang update --dry-run             # the whole preflight; changes nothing in the running deployment
 parang update                       # schedule the update to the latest release
 parang update --to <newer-release-tag> # target must support schema 106 or newer
-parang update --to <newer-release-tag> --activation-receipt <path> # required for a 0.6.0+ target carrying the v4 policy
+parang update --to <newer-release-tag> --activation-receipt <path> # required for every 0.6.0+ update target
 parang update --now                 # refused across cutover; never bypasses remote drain
 parang update --status [<id>]       # where it stands (finishes an update whose runner died)
 parang update --cancel [<id>]       # before the stop begins: releases only the update hold
@@ -1590,21 +1595,22 @@ parang update --rollback [--backup <id>] [--now]
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
 
-An update to a 0.6.0 or later release whose target checkout carries the
-v4 review policy requires `--activation-receipt <path>`: the approved
-`review-activation-receipt` JSON from `scripts/release/activation.ts`. This
+Every update to a 0.6.0 or later release requires `--activation-receipt <path>`,
+regardless of the target checkout's contents: the approved
+`review-activation-receipt` JSON from `scripts/release/activation.ts`. A 0.6.0
+or later target whose checkout is missing the review policy module is refused
+even when a receipt is supplied, rather than treated as a legacy release. This
 includes patch releases whose policy mode and runtime digest are unchanged from
 the running build; a matching digest does not replace approval of that build.
 Before reserving the update, `parang update` checks the target checkout's commit
 SHA, Git tree, clean working tree, policy mode and runtime policy digest against
 that receipt; it revalidates the same binding from the target checkout
-immediately before the switch. A mismatch or dirty checkout fails without
-switching. The update consumes only the approved receipt; do not ask the
-deploying operator for the private qualification report, record or approval.
-Existing qualification requirements and the separate approval are preserved:
-both are still required to produce the receipt. Rollback and releases that do
-not carry the v4 review policy (all pre-0.6.0 releases) need no activation
-receipt.
+immediately before the switch. A missing policy module, mismatch or dirty
+checkout fails without switching. The update consumes only the approved receipt;
+do not ask the deploying operator for the private qualification report, record
+or approval. Existing qualification requirements and the separate approval are
+preserved: both are still required to produce the receipt. Rollback and
+pre-0.6.0 releases need no activation receipt.
 
 ### Moving remote workers to 0.5.5
 
@@ -2067,9 +2073,10 @@ controller, worker and every SSH or WSL-mode resident together to the same
    action.** This preflight produces the single approved receipt consumed by
    every production switch: the manual SSH/WSL resident replacement (step 3),
    the controller and worker switch (step 5), and any later
-   `parang update --to` to a 0.6.0 or later target carrying the v4 review
-   policy (including a patch release with the same mode and runtime digest) all
-   require that receipt first. A matching runtime digest is not build approval;
+   `parang update --to` to any 0.6.0 or later target (including a patch release
+   with the same mode and runtime digest) all require that receipt first. A 0.6.0
+   or later target whose checkout lacks the review policy module is refused, not
+   treated as legacy. A matching runtime digest is not build approval;
    each build needs a receipt bound to its exact commit and tree. The release
    operator who holds the qualification evidence runs it from the exact build
    being switched to, before the backup in step 1 and before any lane drain,
@@ -2129,24 +2136,26 @@ controller, worker and every SSH or WSL-mode resident together to the same
    to those exact values; retain it with the switch record. Do not start step 1,
    drain lanes, replace files, or schedule `parang update --to` without it. The
    receipt binds the commit SHA, Git tree, policy mode and runtime digest. Any
-   later update to a 0.6.0 or later target carrying the v4 review policy
-   (including a patch release whose mode and runtime digest are unchanged) must
-   pass that build's approved receipt with `--activation-receipt <path>`; the
-   updater binds it at reservation and revalidates the target checkout's commit
-   SHA, tree, clean status, policy mode and runtime digest immediately before
-   the switch. A receipt for another build with the same runtime digest does not
-   authorize the switch because its commit and tree must also match.
-   The runner also refuses a scheduled update whose target introduces the v4
-   review policy when the reservation stored no activation receipt: it fails
-   at startup before the holding, draining or stopping phases, so no service is
-   stopped and no rollback starts; the state ends `failed` with that error
-   (visible with `parang update --status <id>`). Earlier
-   reservations for legacy 0.5.x targets without the binding still run, and
-   `--rollback` never needs an activation receipt. When the receipt is present,
-   the runner re-verifies the approved checkout and policy binding before
-   draining as well as immediately before the switch, so a target changed after
-   reservation fails before any stop or, when changed after the backup, rolls
-   back instead of switching.
+   later update to a 0.6.0 or later target (including a patch release whose mode
+   and runtime digest are unchanged) must pass that build's approved receipt
+   with `--activation-receipt <path>`, and a target checkout missing the review
+   policy module is refused even with a receipt; the updater binds it at
+   reservation and revalidates the target checkout's commit SHA, tree, clean
+   status, policy mode and runtime digest immediately before the switch. A
+   receipt for another build with the same runtime digest does not authorize the
+   switch because its commit and tree must also match.
+   The runner also refuses every scheduled update to a 0.6.0 or later target
+   whose reservation stored no activation receipt, whether or not its checkout
+   has the review policy module: it fails at startup before the holding,
+   draining or stopping phases, so no service is stopped and no rollback starts
+   (visible with `parang update --status <id>`). Earlier reservations for legacy
+   0.5.x targets without the binding still run, and `--rollback` never needs an
+   activation receipt. When the receipt is present, the runner re-verifies the
+   approved checkout and policy binding before draining as well as immediately
+   before the switch, so a target changed after reservation or missing its
+   review policy module fails before any stop or, when changed after the backup,
+   rolls back instead of switching. An activation refusal records state only and
+   does not install or refresh the target launcher.
    Clean status is stricter than an empty `git status --porcelain`: before
    reservation and before the switch the updater also runs
    `git ls-files -v -z` in the target checkout and refuses any tracked entry
@@ -2264,9 +2273,9 @@ controller, worker and every SSH or WSL-mode resident together to the same
    control plane and confirm stable startup and schema 124 (or the published
    release's expected schema), then start the matching worker. The updater's
    `--activation-receipt <path>` route with the same binding applies to later
-   updates to any 0.6.0 or later target carrying the v4 policy (including patches
-   whose policy mode and digest are unchanged), not this first switch from
-   0.5.9.
+   updates to any 0.6.0 or later target (including patches whose policy mode and
+   digest are unchanged; a checkout missing the review policy module is
+   refused), not this first switch from 0.5.9.
 6. Second verification, through the controller. For enabled Local, wait until
    `parang env show local` reports `ready` after worker startup. For each SSH
    environment, enabled or disabled, read the current revision with
@@ -2639,7 +2648,7 @@ what a plain `--rollback` restores; a failed `--rollback` records only the
 restore error. The runner,
 and `update --foreground`, exit 1 unless the outcome is `completed`; a
 scheduled `parang update` whose runner ends at its start checks (a changed
-deployment, a cancel, or an activation-receipt refusal) fails with that error
+deployment, a cancel) fails with that error
 too. `--status` shows the last
 step, also within a phase (for example, the worker stopped or was killed and
 the control plane is stopping).
@@ -2664,17 +2673,8 @@ update as `(runner active)`, and `--cancel` only asks the runner to stop: it is
 refused once the update is past the drain. When the
 runner starts it also checks that `PARANG_SOURCE_ROOT`, that tree's commit and
 the database schema are still what the preflight saw; if not, it ends `failed`
-before changing anything, and you run `parang update` again. For a scheduled
-update to a target carrying the v4 review policy, it also requires the
-activation receipt stored in the reservation and re-verifies the target
-checkout's commit, tree, clean status (including no assume-unchanged or
-skip-worktree entry in `git ls-files -v -z`), policy mode and runtime digest
-before holding or draining, then again immediately before the switch. A v4
-target reservation without that receipt ends `failed` at startup before any
-hold, drain or service stop; legacy 0.5.x reservations without the binding
-still run, and `--rollback` needs no activation receipt. A target change found
-at startup fails before anything stops; one found at the final check rolls
-back instead of switching. The backup records the schema of the copy it took.
+before changing anything, and you run `parang update` again. The backup records
+the schema of the copy it took.
 
 `--cancel` works while the update is scheduled, holding or draining: the runner
 starts both units again on the old version, restores concurrency and ends
