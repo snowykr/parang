@@ -1320,6 +1320,24 @@ test("records optional review preview outcomes and still parses artifacts writte
     expect(() => parseReviewExecutionDiagnostics({ ...base, preview })).toThrow("Invalid review execution diagnostics");
 });
 
+test("preview observations only change memory and are persisted by the next existing checkpoint", () => {
+  const { observer, advance, saved, writes } = fixture();
+  observer.checkpoint(true);
+  expect(writes()).toBe(1);
+  advance(1_000);
+  observer.observePreview("attempted");
+  expect(writes()).toBe(1);
+  expect(saved().preview).toBeUndefined();
+  expect(observer.snapshot().preview).toEqual({ attempted: true, rejected: false, conflictReturned: false });
+  observer.checkpoint();
+  expect(writes()).toBe(2);
+  expect(parseReviewExecutionDiagnostics(saved()).preview).toEqual({
+    attempted: true,
+    rejected: false,
+    conflictReturned: false,
+  });
+});
+
 test("records steering counts and still parses artifacts written before the field existed", () => {
   const { observer } = fixture();
   expect(observer.snapshot().steering).toEqual(emptySteeringSummary());

@@ -4999,6 +4999,23 @@ for (const protocol of ["completions", "codex"] as const) {
   );
 
   test.concurrent(
+    `#442 preview (${protocol}): a single non-conflicting preview records an attempt without rejection or conflict`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const result = await runPreviewReview(canonical, protocol, previewRetainedCall);
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = expectPreviewAvailability(result);
+      const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+      expect(previewResponse).toBe(
+        ["Review preview only; final validation required.", "A2:1 retained findingIndex=0"].join("\n"),
+      );
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: false });
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
     `#442 preview (${protocol}): an unresolved citation collision is still rejected after its preview`,
     async () => {
       const conflicting = analysis(previewDraft);

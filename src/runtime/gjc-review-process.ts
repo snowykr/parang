@@ -389,6 +389,7 @@ function createReviewPreviewTool(
   criticEvidence: () => ReviewCriticEvidence | undefined,
   calls: { count: number },
   observePreview?: (outcome: ReviewPreviewObservation) => void,
+  rememberConflict?: (toolCallId: string) => void,
 ): CustomTool {
   const unavailable = () => {
     observePreview?.("rejected");
@@ -401,7 +402,7 @@ function createReviewPreviewTool(
     label: REVIEW_PREVIEW_LABEL,
     description: REVIEW_PREVIEW_POLICY.description,
     parameters: REVIEW_PREVIEW_PARAMETERS,
-    async execute(_toolCallId, params) {
+    async execute(toolCallId, params) {
       observePreview?.("attempted");
       const evidence = criticEvidence();
       if (!evidence || evidence.initialCohortPending() || evidence.state().kind === "rejected") return unavailable();
@@ -425,7 +426,7 @@ function createReviewPreviewTool(
         observePreview?.("rejected");
         return { content: [{ type: "text" as const, text: preview }] };
       }
-      if (previewConflictReturned) observePreview?.("conflictReturned");
+      if (previewConflictReturned) rememberConflict?.(toolCallId);
       return { content: [{ type: "text" as const, text: preview }] };
     },
   };
@@ -475,8 +476,25 @@ export async function runReviewProcess(
   let credentialState: ReviewCredentialState | undefined;
   let criticEvidence!: ReviewCriticEvidence;
   const reviewPreviewCalls = { count: 0 };
+  // Structured conflict outcomes await the SDK's own end event for the same
+  // coordinator tool call. Only in memory, bounded by the preview call limit;
+  // call ids are matched verbatim and never parsed or copied into diagnostics.
+  const previewConflictCandidates: string[] = [];
+  const rememberPreviewConflict = (toolCallId: string): void => {
+    const existing = previewConflictCandidates.indexOf(toolCallId);
+    if (existing !== -1) previewConflictCandidates.splice(existing, 1);
+    previewConflictCandidates.push(toolCallId);
+    if (previewConflictCandidates.length > REVIEW_PREVIEW_POLICY.limit)
+      previewConflictCandidates.splice(0, previewConflictCandidates.length - REVIEW_PREVIEW_POLICY.limit);
+  };
+  const takePreviewConflict = (toolCallId: string): boolean => {
+    const index = previewConflictCandidates.indexOf(toolCallId);
+    if (index === -1) return false;
+    previewConflictCandidates.splice(index, 1);
+    return true;
+  };
   const observePreview = (outcome: ReviewPreviewObservation): void => {
-    diagnostics?.observePreview(outcome);
+    observe(() => diagnostics?.observePreview(outcome));
   };
   const { session, eventBus } = await (async () => {
     const agentDir = process.env.GJC_CODING_AGENT_DIR;
@@ -489,7 +507,9 @@ export async function runReviewProcess(
     return createAgentSession({
       ...GJC_REVIEW_EXECUTION_POLICY,
       // Coordinator-only: child critic sessions are created without these custom tools.
-      customTools: [createReviewPreviewTool(() => criticEvidence, reviewPreviewCalls, observePreview)],
+      customTools: [
+        createReviewPreviewTool(() => criticEvidence, reviewPreviewCalls, observePreview, rememberPreviewConflict),
+      ],
       cwd: process.cwd(),
       agentDir,
       ...(credentialState === undefined
@@ -674,14 +694,16 @@ export async function runReviewProcess(
     unsubscribers.push(
       session.subscribe((event) => {
         if (event.type === "message_end" && event.message.role === "assistant") lastAssistant = event.message;
-        if (
-          event.type === "tool_execution_end" &&
-          event.toolName === REVIEW_PREVIEW_POLICY.name &&
-          event.isError === true &&
-          reviewPreviewArgumentValidationFailure(event.result)
-        ) {
-          observePreview("attempted");
-          observePreview("rejected");
+        if (event.type === "tool_execution_end" && event.toolName === REVIEW_PREVIEW_POLICY.name) {
+          const conflict = takePreviewConflict(event.toolCallId);
+          if (event.isError === true) {
+            if (conflict || reviewPreviewArgumentValidationFailure(event.result)) {
+              observePreview("attempted");
+              observePreview("rejected");
+            }
+          } else if (conflict) {
+            observePreview("conflictReturned");
+          }
         }
         gate(() => criticEvidence.observeSession(event));
         observe(() => diagnostics?.observeSession(event));

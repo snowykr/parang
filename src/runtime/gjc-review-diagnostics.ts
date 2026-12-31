@@ -453,7 +453,6 @@ export class ReviewDiagnosticsObserver {
     if (outcome === "rejected") preview.rejected = true;
     else if (outcome === "conflictReturned") preview.conflictReturned = true;
     this.dirty = true;
-    this.checkpoint();
   }
 
   private elapsed(): number {
