@@ -38,9 +38,56 @@ const repository = {
   enabled: true,
 };
 
-test("policy identity binds analysis protocol, prompt digest and enforced tool policy", () => {
+type GjcReviewPolicyMode = "v4/off" | "v4/equivalence-v1";
+const policyModes: readonly GjcReviewPolicyMode[] = ["v4/off", "v4/equivalence-v1"];
+const expectedCandidateMergePolicy = {
+  originalText: "code-point-exact",
+  witness: "complete-exact",
+  disposition: "severity-blocking-exact",
+  normalization: "forbidden",
+  crossAxisOnly: true,
+  uniqueMapping: true,
+  provisionalOwnerBeforeAttribution: true,
+  confirmOncePerOwnerWitness: true,
+} as const;
+const expectedEquivalenceOffPolicy = {
+  mode: "off",
+  maxExtraTasks: 0,
+  maxBatches: 0,
+  retries: 0,
+  requiresMandatoryComplete: false,
+  fresh: false,
+  omittedTopLevelField: "context",
+  inheritContext: "none",
+  onePairPerTask: false,
+  fallback: "F_host",
+  cutoff: null,
+} as const;
+const expectedEquivalenceV1Policy = {
+  mode: "equivalence-v1",
+  maxExtraTasks: 2,
+  maxBatches: 1,
+  retries: 0,
+  requiresMandatoryComplete: true,
+  fresh: true,
+  omittedTopLevelField: "context",
+  inheritContext: "none",
+  onePairPerTask: true,
+  fallback: "F_host",
+  cutoff: {
+    outerDeadlineUnchanged: true,
+    reserveHandoffMargin: true,
+    startBeforeCutoff: true,
+    scopedCancel: true,
+    discardLateResults: true,
+    deliverFHostBeforeOuterDeadline: true,
+  },
+} as const;
+
+test("policy identity defaults to v4/off, selects v4/equivalence-v1 only explicitly and binds every v4 field", () => {
   const binding = gjcReviewPolicyBinding();
-  expect(binding.protocol).toBe("gjc-analysis-only-v3");
+  expect(binding.protocol).toBe("gjc-analysis-only-v4");
+  expect(GJC_REVIEW_PROTOCOL).toBe("gjc-analysis-only-v4");
   expect(binding.promptDigest).toBe(GJC_REVIEW_PROMPT_DIGEST);
   expect(binding.executionPolicy.spawns).toBe("critic");
   expect(binding.initialCriticTaskPolicy).toMatchObject({
@@ -50,32 +97,38 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
   });
   expect(Object.keys(binding).sort()).toEqual([
     "candidateLedgerPolicy",
+    "candidateMergePolicy",
+    "equivalencePolicy",
     "executionPolicy",
     "initialCriticTaskPolicy",
     "promptDigest",
     "protocol",
     "reviewPreviewPolicy",
   ]);
-  const canonicalPolicy = canonicalizeJson({
-    repository: {
-      ...repository,
-      requirePassedCi: true,
-      requiredCiChecks: [],
-      ciSource: "rest_check_runs",
-      ciObservationContract: "pr-rollup-v3",
-    },
-    githubHost: "github.com",
-    reviewPolicy: {
-      policyBinding: binding,
-      policyBindingDigest: gjcReviewPolicyDigest(),
-    },
-  } as unknown as JsonValue);
-  expect(canonicalPolicy).not.toContain('"commentOnSelfReview"');
-  expect(canonicalPolicy).not.toContain('"autoSelfReview"');
-  expect(policyReviewConfigId(repository, "github.com")).toBe(sha256Hex(canonicalPolicy));
-  const retiredPolicy = JSON.parse(canonicalPolicy);
-  retiredPolicy.repository.commentOnSelfReview = true;
-  expect(policyReviewConfigId(repository, "github.com")).not.toBe(sha256Hex(canonicalizeJson(retiredPolicy)));
+  expect(binding.candidateMergePolicy).toEqual(expectedCandidateMergePolicy);
+  expect(binding.initialCriticTaskPolicy).toEqual(INITIAL_CRITIC_TASK_POLICY);
+  expect(binding.initialCriticTaskPolicy.description).toContain(
+    "Initially use ONE batch with task IDs exactly A1, A2, A3, A4, A5, A6",
+  );
+  expect(binding.candidateLedgerPolicy).toEqual(CANDIDATE_LEDGER_POLICY);
+  expect(binding.reviewPreviewPolicy).toEqual(REVIEW_PREVIEW_POLICY);
+  expect(binding.reviewPreviewPolicy).toMatchObject({
+    name: "review_preview",
+    limit: 2,
+    maxBytes: 4096,
+    positionBase: 0,
+  });
+  const previewDescription = binding.reviewPreviewPolicy.description.toLowerCase();
+  expect(previewDescription).toContain("0-based");
+  expect(previewDescription).toMatch(/unresolved|conflict/);
+  expect(previewDescription).toContain("key");
+  expect(previewDescription).toMatch(/owner|holder/);
+  expect(previewDescription).toContain("not a final judgment");
+  expect(binding.reviewPreviewPolicy.description).toContain(
+    "grants no approval, omission, restoration or equivalence authority",
+  );
+  expect(GJC_REVIEW_EXECUTION_POLICY.toolNames).not.toContain(binding.reviewPreviewPolicy.name);
+  expect(binding.equivalencePolicy).toEqual(expectedEquivalenceOffPolicy);
 
   const independentPromptDigest = sha256Hex(
     canonicalizeJson({
@@ -86,22 +139,58 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
   );
   expect(GJC_REVIEW_PROMPT_DIGEST).toBe(independentPromptDigest);
   const independentBinding = {
-    protocol: GJC_REVIEW_PROTOCOL,
+    protocol: "gjc-analysis-only-v4" as const,
     promptDigest: independentPromptDigest,
     executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
     initialCriticTaskPolicy: INITIAL_CRITIC_TASK_POLICY,
     candidateLedgerPolicy: CANDIDATE_LEDGER_POLICY,
+    candidateMergePolicy: expectedCandidateMergePolicy,
     reviewPreviewPolicy: REVIEW_PREVIEW_POLICY,
+    equivalencePolicy: expectedEquivalenceOffPolicy,
   };
   expect(binding).toEqual(independentBinding);
   const independentDigest = sha256Hex(canonicalizeJson(independentBinding as unknown as JsonValue));
   expect(gjcReviewPolicyDigest()).toBe(independentDigest);
+  expect(gjcReviewPolicyDigest("v4/off")).toBe(independentDigest);
   const { reviewPreviewPolicy: _reviewPreviewPolicy, ...bindingWithoutPreview } = independentBinding;
-  const digestWithoutPreview = sha256Hex(canonicalizeJson(bindingWithoutPreview as unknown as JsonValue));
-  expect(independentDigest).not.toBe(digestWithoutPreview);
-  expect(gjcReviewPolicyDigest()).not.toBe(digestWithoutPreview);
+  expect(sha256Hex(canonicalizeJson(bindingWithoutPreview as unknown as JsonValue))).not.toBe(independentDigest);
+  for (const [field, replacement] of [
+    ["candidateMergePolicy", { ...expectedCandidateMergePolicy, normalization: "allowed" }],
+    ["equivalencePolicy", { ...expectedEquivalenceOffPolicy, maxExtraTasks: 1 }],
+    ["protocol", "gjc-analysis-only-v3"],
+  ] as const) {
+    const changed = { ...independentBinding, [field]: replacement };
+    expect(sha256Hex(canonicalizeJson(changed as unknown as JsonValue))).not.toBe(independentDigest);
+  }
 
-  const independentlyStructuredPolicy = canonicalizeJson({
+  const equivalenceBinding = gjcReviewPolicyBinding("v4/equivalence-v1");
+  expect(equivalenceBinding.protocol).toBe(binding.protocol);
+  expect(equivalenceBinding.initialCriticTaskPolicy).toEqual(binding.initialCriticTaskPolicy);
+  expect(equivalenceBinding.candidateMergePolicy).toEqual(binding.candidateMergePolicy);
+  expect(equivalenceBinding.candidateLedgerPolicy).toEqual(binding.candidateLedgerPolicy);
+  expect(equivalenceBinding.reviewPreviewPolicy).toEqual(binding.reviewPreviewPolicy);
+  expect(equivalenceBinding.equivalencePolicy).toEqual(expectedEquivalenceV1Policy);
+  expect(equivalenceBinding.promptDigest).not.toBe(independentPromptDigest);
+  const equivalenceDigest = sha256Hex(canonicalizeJson(equivalenceBinding as unknown as JsonValue));
+  expect(gjcReviewPolicyDigest("v4/equivalence-v1")).toBe(equivalenceDigest);
+  expect(equivalenceDigest).not.toBe(independentDigest);
+  for (const mode of policyModes) {
+    const modeBinding = gjcReviewPolicyBinding(mode);
+    expect(modeBinding.protocol).toBe("gjc-analysis-only-v4");
+    expect(gjcReviewPolicyDigest(mode)).toBe(sha256Hex(canonicalizeJson(modeBinding as unknown as JsonValue)));
+  }
+  for (const retired of ["v3", "v3/off", "v4/on"] as const) {
+    expect(() => gjcReviewPolicyBinding(retired as never)).toThrow();
+    expect(() => gjcReviewPolicyDigest(retired as never)).toThrow();
+    expect(() => policyReviewConfigId(repository, "github.com", retired as never)).toThrow();
+  }
+  for (const unknown of ["v4/unknown", "v4/equivalence-v2", "V4/OFF", "", "off"] as const) {
+    expect(() => gjcReviewPolicyBinding(unknown as never)).toThrow();
+    expect(() => gjcReviewPolicyDigest(unknown as never)).toThrow();
+    expect(() => policyReviewConfigId(repository, "github.com", unknown as never)).toThrow();
+  }
+
+  const repositoryPolicy = {
     repository: {
       ...repository,
       requirePassedCi: true,
@@ -114,24 +203,118 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
       policyBinding: independentBinding,
       policyBindingDigest: independentDigest,
     },
-  } as unknown as JsonValue);
-  expect(policyReviewConfigId(repository, "github.com")).toBe(sha256Hex(independentlyStructuredPolicy));
-  const policyWithoutPreview = canonicalizeJson({
-    repository: {
-      ...repository,
-      requirePassedCi: true,
-      requiredCiChecks: [],
-      ciSource: "rest_check_runs",
-      ciObservationContract: "pr-rollup-v3",
+  };
+  const canonicalPolicy = canonicalizeJson(repositoryPolicy as unknown as JsonValue);
+  expect(canonicalPolicy).not.toContain('"commentOnSelfReview"');
+  expect(canonicalPolicy).not.toContain('"autoSelfReview"');
+  expect(policyReviewConfigId(repository, "github.com")).toBe(sha256Hex(canonicalPolicy));
+  expect(policyReviewConfigId(repository, "github.com", "v4/off")).toBe(sha256Hex(canonicalPolicy));
+  const retiredPolicy = JSON.parse(canonicalPolicy);
+  retiredPolicy.repository.commentOnSelfReview = true;
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(sha256Hex(canonicalizeJson(retiredPolicy)));
+
+  const canonicalEquivalencePolicy = canonicalizeJson({
+    ...repositoryPolicy,
+    reviewPolicy: {
+      policyBinding: equivalenceBinding,
+      policyBindingDigest: equivalenceDigest,
     },
-    githubHost: "github.com",
+  } as unknown as JsonValue);
+  expect(policyReviewConfigId(repository, "github.com", "v4/equivalence-v1")).toBe(
+    sha256Hex(canonicalEquivalencePolicy),
+  );
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId(repository, "github.com", "v4/equivalence-v1"),
+  );
+  const policyWithoutPreview = canonicalizeJson({
+    ...repositoryPolicy,
     reviewPolicy: {
       policyBinding: bindingWithoutPreview,
-      policyBindingDigest: digestWithoutPreview,
+      policyBindingDigest: sha256Hex(canonicalizeJson(bindingWithoutPreview as unknown as JsonValue)),
     },
   } as unknown as JsonValue);
   expect(policyReviewConfigId(repository, "github.com")).not.toBe(sha256Hex(policyWithoutPreview));
 });
+
+type PolicyModeSelectionProbe = {
+  readonly defaultDigest: string;
+  readonly offDigest: string;
+  readonly enabledDigest: string;
+  readonly offPromptDigest: string;
+  readonly enabledPromptDigest: string;
+  readonly offEquivalenceMode: string;
+  readonly enabledEquivalenceMode: string;
+  readonly offConfigId: string;
+  readonly enabledConfigId: string;
+  readonly defaultConfigId: string;
+};
+
+test("explicit policy mode selection keeps v4/off and v4/equivalence-v1 digests when the default changes", () => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const policyModule = fileURLToPath(new URL("../src/runtime/gjc-review-policy.ts", import.meta.url));
+  const sessionModule = fileURLToPath(new URL("../src/runtime/gjc-review-session.ts", import.meta.url));
+  const identityModule = fileURLToPath(new URL("../src/cli/policy-identity.ts", import.meta.url));
+  const probe = (defaultMode: GjcReviewPolicyMode): PolicyModeSelectionProbe => {
+    const script = `
+import { mock } from "bun:test";
+const policyModule = ${JSON.stringify(policyModule)};
+const policy = await import(policyModule);
+mock.module(policyModule, () => ({
+  ...policy,
+  DEFAULT_GJC_REVIEW_POLICY_MODE: ${JSON.stringify(defaultMode)},
+  resolveGjcReviewPolicyMode(mode) {
+    if (mode === undefined) return ${JSON.stringify(defaultMode)};
+    if (mode === "v4/off" || mode === "v4/equivalence-v1") return mode;
+    throw new TypeError("Unsupported GJC review policy mode");
+  },
+}));
+const session = await import(${JSON.stringify(sessionModule)});
+const { policyReviewConfigId } = await import(${JSON.stringify(identityModule)});
+const repository = ${JSON.stringify(repository)};
+const off = session.gjcReviewPolicyBinding("v4/off");
+const enabled = session.gjcReviewPolicyBinding("v4/equivalence-v1");
+console.log(JSON.stringify({
+  defaultDigest: session.gjcReviewPolicyDigest(),
+  offDigest: session.gjcReviewPolicyDigest("v4/off"),
+  enabledDigest: session.gjcReviewPolicyDigest("v4/equivalence-v1"),
+  offPromptDigest: off.promptDigest,
+  enabledPromptDigest: enabled.promptDigest,
+  offEquivalenceMode: off.equivalencePolicy.mode,
+  enabledEquivalenceMode: enabled.equivalencePolicy.mode,
+  offConfigId: policyReviewConfigId(repository, "github.com", "v4/off"),
+  enabledConfigId: policyReviewConfigId(repository, "github.com", "v4/equivalence-v1"),
+  defaultConfigId: policyReviewConfigId(repository, "github.com"),
+}));
+`;
+    const result = Bun.spawnSync([process.execPath, "--eval", script], { cwd: root });
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+    return JSON.parse(result.stdout.toString()) as PolicyModeSelectionProbe;
+  };
+
+  const offDefault = probe("v4/off");
+  const enabledDefault = probe("v4/equivalence-v1");
+
+  // The mocked default drives omitted-mode selection, proving the subprocess saw each default.
+  expect(offDefault.defaultDigest).toBe(offDefault.offDigest);
+  expect(enabledDefault.defaultDigest).toBe(enabledDefault.enabledDigest);
+  expect(offDefault.defaultConfigId).toBe(offDefault.offConfigId);
+  expect(enabledDefault.defaultConfigId).toBe(enabledDefault.enabledConfigId);
+  expect(offDefault.defaultDigest).not.toBe(enabledDefault.defaultDigest);
+
+  // Explicit re-selection binds each mode to its own digest and identity under either default.
+  expect(offDefault.offEquivalenceMode).toBe("off");
+  expect(enabledDefault.enabledEquivalenceMode).toBe("equivalence-v1");
+  expect(offDefault.offDigest).toBe(enabledDefault.offDigest);
+  expect(enabledDefault.enabledDigest).toBe(offDefault.enabledDigest);
+  expect(offDefault.offPromptDigest).toBe(enabledDefault.offPromptDigest);
+  expect(enabledDefault.enabledPromptDigest).toBe(offDefault.enabledPromptDigest);
+  expect(offDefault.offConfigId).toBe(enabledDefault.offConfigId);
+  expect(enabledDefault.enabledConfigId).toBe(offDefault.enabledConfigId);
+  expect(offDefault.offDigest).not.toBe(offDefault.enabledDigest);
+  expect(enabledDefault.offDigest).not.toBe(enabledDefault.enabledDigest);
+  expect(offDefault.offConfigId).not.toBe(offDefault.enabledConfigId);
+}, 30_000);
 
 test("a deploy that only changes host source keeps queued and running reviews; a prompt change queues them again", () => {
   const root = fileURLToPath(new URL("..", import.meta.url));

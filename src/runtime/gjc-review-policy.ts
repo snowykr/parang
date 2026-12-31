@@ -1,5 +1,15 @@
 import { REVIEW_AXES } from "../review/axes.js";
 
+export const GJC_REVIEW_POLICY_MODES = ["v4/off", "v4/equivalence-v1"] as const;
+export type GjcReviewPolicyMode = (typeof GJC_REVIEW_POLICY_MODES)[number];
+export const DEFAULT_GJC_REVIEW_POLICY_MODE: GjcReviewPolicyMode = "v4/off";
+
+export function resolveGjcReviewPolicyMode(mode: unknown): GjcReviewPolicyMode {
+  if (mode === undefined) return DEFAULT_GJC_REVIEW_POLICY_MODE;
+  if (mode === "v4/off" || mode === "v4/equivalence-v1") return mode;
+  throw new TypeError(`Unsupported GJC review policy mode: ${typeof mode === "string" ? mode : typeof mode}`);
+}
+
 /** SDK-enforced tool policy shared by the host policy identity and analysis subprocess. */
 export const GJC_REVIEW_EXECUTION_POLICY = Object.freeze({
   spawns: "critic",
@@ -39,12 +49,65 @@ export const CANDIDATE_LEDGER_POLICY = Object.freeze({
   maxBytes: 4096,
 });
 
+/** Exact cross-axis candidate union rules; normalized text never merges candidates. */
+export const CANDIDATE_MERGE_POLICY = Object.freeze({
+  originalText: "code-point-exact",
+  witness: "complete-exact",
+  disposition: "severity-blocking-exact",
+  normalization: "forbidden",
+  crossAxisOnly: true,
+  uniqueMapping: true,
+  provisionalOwnerBeforeAttribution: true,
+  confirmOncePerOwnerWitness: true,
+});
+
 /** Read-only coordinator diagnostic after the initial critic cohort succeeds. */
 export const REVIEW_PREVIEW_POLICY = Object.freeze({
   name: "review_preview",
   description:
-    "Read-only diagnostic for the coordinator after the initial critic cohort. Before your first submission, check the actual v2 draft findings array through the single argument findingsJson, the JSON string of that array. When a conflict is reported, compare it against the original critic submissions; do not delete findings arbitrarily or fit them to the ledger. If a conflict is reported, compare the affected candidates with their original submissions and recheck the entire revised draft within the call limit. This preview is a diagnostic only, not a final judgment: final validation is still required, and it grants no approval, omission or restoration authority. At most 2 calls per session.",
+    "Read-only diagnostic for the coordinator after the initial critic cohort. Before your first submission, check the actual v2 draft findings array through the single argument findingsJson, the JSON string of that array. When a conflict is reported, compare it against the original critic submissions; do not delete findings arbitrarily or fit them to the ledger. When a conflict is unresolved, report only the unresolved key's 0-based draft position and its current owner; treat key positions as diagnostic locations, not findings or proof. If a conflict is reported, compare the affected candidates with their original submissions and recheck the entire revised draft within the call limit. This preview is a diagnostic only, not a final judgment: final validation is still required, and it grants no approval, omission, restoration or equivalence authority. At most 2 calls per session and 4096 bytes.",
   limit: 2,
+  maxBytes: 4096,
+  positionBase: 0,
+});
+
+/** Optional post-verification equivalence work is disabled in the default mode. */
+export const EQUIVALENCE_POLICY_OFF = Object.freeze({
+  mode: "off",
+  maxExtraTasks: 0,
+  maxBatches: 0,
+  retries: 0,
+  requiresMandatoryComplete: false,
+  fresh: false,
+  omittedTopLevelField: "context",
+  inheritContext: "none",
+  onePairPerTask: false,
+  fallback: "F_host",
+  cutoff: null,
+});
+
+const EQUIVALENCE_CUTOFF_POLICY = Object.freeze({
+  outerDeadlineUnchanged: true,
+  reserveHandoffMargin: true,
+  startBeforeCutoff: true,
+  scopedCancel: true,
+  discardLateResults: true,
+  deliverFHostBeforeOuterDeadline: true,
+});
+
+/** Optional equivalence work only under the separately qualified v1 mode. */
+export const EQUIVALENCE_POLICY_V1 = Object.freeze({
+  mode: "equivalence-v1",
+  maxExtraTasks: 2,
+  maxBatches: 1,
+  retries: 0,
+  requiresMandatoryComplete: true,
+  fresh: true,
+  omittedTopLevelField: "context",
+  inheritContext: "none",
+  onePairPerTask: true,
+  fallback: "F_host",
+  cutoff: EQUIVALENCE_CUTOFF_POLICY,
 });
 
 /**

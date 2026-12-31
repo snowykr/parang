@@ -126,6 +126,16 @@ export interface EvaluationModelInput {
   readonly mergeBaseSha: string;
 }
 
+export const EVALUATION_POLICY_MODES = ["v4/off", "v4/equivalence-v1"] as const;
+export type EvaluationPolicyMode = (typeof EVALUATION_POLICY_MODES)[number];
+
+const RUNTIME_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+export interface EvaluationPolicyIdentity {
+  readonly runtimeDigest?: string;
+  readonly policyMode?: EvaluationPolicyMode;
+}
+
 export interface EvaluationPolicyTarget {
   readonly policySha: string;
   readonly checkout: string;
@@ -160,7 +170,7 @@ export interface EvaluationReviewRequest extends EvaluationWorkerBaseRequest {
 
 export type EvaluationWorkerRequest = EvaluationPreflightRequest | EvaluationReviewRequest;
 
-export interface EvaluationPreflightResponse {
+export interface EvaluationPreflightResponse extends EvaluationPolicyIdentity {
   readonly protocol: typeof REVIEW_EVAL_WORKER_PROTOCOL;
   readonly action: "preflight";
   readonly policySha: string;
@@ -174,7 +184,7 @@ export interface EvaluationPreflightResponse {
 export const EVALUATION_UNKNOWN_USAGE = "unknown" as const;
 export type EvaluationUsage = typeof EVALUATION_UNKNOWN_USAGE | Readonly<Record<string, number>>;
 
-export interface EvaluationReviewWorkerResponse {
+export interface EvaluationReviewWorkerResponse extends EvaluationPolicyIdentity {
   readonly protocol: typeof REVIEW_EVAL_WORKER_PROTOCOL;
   readonly action: "review";
   readonly policySha: string;
@@ -523,6 +533,26 @@ function optionalFailureKind(record: Record<string, unknown>): GjcReviewFailureK
   return value as GjcReviewFailureKind;
 }
 
+function optionalRuntimeDigest(record: Record<string, unknown>): string | undefined {
+  const value = record.runtimeDigest;
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !RUNTIME_DIGEST_PATTERN.test(value))
+    throw new EvaluationRequestError(
+      "Evaluation worker response runtimeDigest must be a lowercase SHA-256 digest",
+    );
+  return value;
+}
+
+function optionalPolicyMode(record: Record<string, unknown>): EvaluationPolicyMode | undefined {
+  const value = record.policyMode;
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !(EVALUATION_POLICY_MODES as readonly string[]).includes(value))
+    throw new EvaluationRequestError(
+      "Evaluation worker response policyMode must be a fixed review policy mode",
+    );
+  return value as EvaluationPolicyMode;
+}
+
 export function parseEvaluationWorkerResponse(value: unknown): EvaluationWorkerResponse {
   if (!isRecord(value) || value.protocol !== REVIEW_EVAL_WORKER_PROTOCOL)
     throw new EvaluationRequestError("Invalid evaluation worker response protocol");
@@ -535,6 +565,8 @@ export function parseEvaluationWorkerResponse(value: unknown): EvaluationWorkerR
     const resolvedPreset = optionalString(value, "resolvedPreset", 256);
     if (value.credentialChecked !== undefined && typeof value.credentialChecked !== "boolean")
       throw new EvaluationRequestError("Invalid preflight credentialChecked");
+    const runtimeDigest = optionalRuntimeDigest(value);
+    const policyMode = optionalPolicyMode(value);
     return {
       protocol: REVIEW_EVAL_WORKER_PROTOCOL,
       action: "preflight",
@@ -544,6 +576,8 @@ export function parseEvaluationWorkerResponse(value: unknown): EvaluationWorkerR
       ...(error === undefined ? {} : { error }),
       ...(resolvedPreset === undefined ? {} : { resolvedPreset }),
       ...(value.credentialChecked === undefined ? {} : { credentialChecked: value.credentialChecked }),
+      ...(runtimeDigest === undefined ? {} : { runtimeDigest }),
+      ...(policyMode === undefined ? {} : { policyMode }),
     };
   }
   if (value.action !== "review") throw new EvaluationRequestError("Invalid evaluation worker response action");
@@ -561,6 +595,8 @@ export function parseEvaluationWorkerResponse(value: unknown): EvaluationWorkerR
   const failureKind = optionalFailureKind(value);
   const error = optionalString(value, "error", 1_024);
   const diagnostics = value.diagnostics === undefined ? undefined : parseEvaluationDiagnostics(value.diagnostics);
+  const runtimeDigest = optionalRuntimeDigest(value);
+  const policyMode = optionalPolicyMode(value);
   return {
     protocol: REVIEW_EVAL_WORKER_PROTOCOL,
     action: "review",
@@ -579,6 +615,8 @@ export function parseEvaluationWorkerResponse(value: unknown): EvaluationWorkerR
     usage: parseEvaluationUsage(value.usage),
     durationMs: value.durationMs as number,
     ...(diagnostics === undefined ? {} : { diagnostics }),
+    ...(runtimeDigest === undefined ? {} : { runtimeDigest }),
+    ...(policyMode === undefined ? {} : { policyMode }),
   };
 }
 
@@ -763,13 +801,15 @@ export interface ReviewAuthBrokerEndpointLike {
   release(): Promise<void>;
 }
 
-export interface EvaluationPolicyModules {
+export interface EvaluationPolicyModules extends EvaluationPolicyIdentity {
   readonly runGjcReviewSession: (input: {
     readonly runner: EvaluationCommandRunner;
     readonly cwd: string;
     readonly agentDir: string;
     readonly temporaryRoot?: string;
     readonly preset: string;
+    readonly policyMode?: EvaluationPolicyMode;
+    readonly deadlineAt?: number;
     readonly pullRequestUrl: string;
     readonly repositoryId: string;
     readonly headSha: string;
@@ -818,6 +858,7 @@ const POLICY_MODULE_FILES = [
 ] as const;
 
 const POLICY_ATTRIBUTION_MODULE_FILE = "src/review/attribution.ts" as const;
+const POLICY_IDENTITY_MODULE_FILE = "src/runtime/gjc-review-policy.ts" as const;
 
 type ValidateTerminalAttributions = NonNullable<
   EvaluationPolicyModules["validateTerminalAttributions"]
@@ -857,6 +898,174 @@ function requiredExport(module: Record<string, unknown>, name: string, source: s
   return value as (...args: never[]) => unknown;
 }
 
+function optionalFunctionExport(
+  module: Record<string, unknown>,
+  name: string,
+  source: string,
+): ((...args: unknown[]) => unknown) | undefined {
+  const value = module[name];
+  if (value === undefined) return undefined;
+  if (typeof value !== "function")
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      `Policy checkout ${source} exports a non-function ${name}`,
+    );
+  return value as (...args: unknown[]) => unknown;
+}
+
+function declaredPolicyModes(value: unknown, source: string): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string"))
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      `Policy checkout ${source} GJC_REVIEW_POLICY_MODES must be an array of mode names`,
+    );
+  return value as readonly string[];
+}
+
+function checkoutRuntimeDigest(
+  session: Record<string, unknown>,
+  mode: EvaluationPolicyMode | undefined,
+): string | undefined {
+  const digest = optionalFunctionExport(
+    session,
+    "gjcReviewPolicyDigest",
+    "src/runtime/gjc-review-session.ts",
+  );
+  if (digest === undefined) return undefined;
+  let value: unknown;
+  try {
+    value = mode === undefined ? digest() : digest(mode);
+  } catch (error) {
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      `Policy checkout review policy digest failed: ${redactEvaluationError(error)}`,
+    );
+  }
+  if (typeof value !== "string" || !RUNTIME_DIGEST_PATTERN.test(value))
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      "Policy checkout gjcReviewPolicyDigest must return a lowercase SHA-256 digest",
+    );
+  return value;
+}
+
+/**
+ * Reads the fixed build-time review policy identity exported by the actual
+ * checkout. There is no caller-controlled mode: a mode-capable checkout uses
+ * its exported default, and legacy v3 checkouts report only an exported digest.
+ */
+function checkoutPolicyIdentity(
+  session: Record<string, unknown>,
+  policyModule: Record<string, unknown>,
+): EvaluationPolicyIdentity {
+  const sources = [
+    ["src/runtime/gjc-review-session.ts", session],
+    ["src/runtime/gjc-review-policy.ts", policyModule],
+  ] as const;
+  let fixedDefaultMode: unknown;
+  let modes: readonly string[] | undefined;
+  const resolvers: Array<(...args: unknown[]) => unknown> = [];
+  for (const [source, module] of sources) {
+    if (Object.hasOwn(module, "DEFAULT_GJC_REVIEW_POLICY_MODE")) {
+      const value = module.DEFAULT_GJC_REVIEW_POLICY_MODE;
+      if (fixedDefaultMode !== undefined && fixedDefaultMode !== value)
+        throw new EvaluationWorkerFailure(
+          "policy_checkout_invalid",
+          "Policy checkout exports conflicting fixed default review policy modes",
+        );
+      fixedDefaultMode = value;
+    }
+    const declared = declaredPolicyModes(module.GJC_REVIEW_POLICY_MODES, source);
+    if (declared !== undefined) {
+      if (modes !== undefined && modes.join(",") !== declared.join(","))
+        throw new EvaluationWorkerFailure(
+          "policy_checkout_invalid",
+          "Policy checkout exports conflicting GJC_REVIEW_POLICY_MODES declarations",
+        );
+      modes = declared;
+    }
+    const resolver = optionalFunctionExport(module, "resolveGjcReviewPolicyMode", source);
+    if (resolver !== undefined) resolvers.push(resolver);
+  }
+  if (fixedDefaultMode === undefined && modes === undefined && resolvers.length === 0) {
+    const runtimeDigest = checkoutRuntimeDigest(session, undefined);
+    return runtimeDigest === undefined ? {} : { runtimeDigest };
+  }
+  let resolvedMode: unknown;
+  for (const resolver of resolvers) {
+    let value: unknown;
+    try {
+      value = resolver(undefined);
+    } catch (error) {
+      throw new EvaluationWorkerFailure(
+        "policy_checkout_invalid",
+        `Policy checkout could not resolve its fixed review policy mode: ${redactEvaluationError(error)}`,
+      );
+    }
+    if (resolvedMode !== undefined && resolvedMode !== value)
+      throw new EvaluationWorkerFailure(
+        "policy_checkout_invalid",
+        "Policy checkout mode resolvers disagree on the fixed review policy mode",
+      );
+    resolvedMode = value;
+  }
+  if (fixedDefaultMode !== undefined) {
+    if (typeof fixedDefaultMode !== "string")
+      throw new EvaluationWorkerFailure(
+        "policy_checkout_invalid",
+        "Policy checkout DEFAULT_GJC_REVIEW_POLICY_MODE must be a mode name",
+      );
+    if (resolvedMode !== undefined && resolvedMode !== fixedDefaultMode)
+      throw new EvaluationWorkerFailure(
+        "policy_checkout_invalid",
+        "Policy checkout fixed review policy mode differs from its default declaration",
+      );
+    resolvedMode = fixedDefaultMode;
+  }
+  if (
+    typeof resolvedMode !== "string" ||
+    !(EVALUATION_POLICY_MODES as readonly string[]).includes(resolvedMode)
+  )
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      "Policy checkout fixed review policy mode is unsupported",
+    );
+  const policyMode = resolvedMode as EvaluationPolicyMode;
+  if (modes !== undefined && !modes.includes(policyMode))
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      "Policy checkout fixed review policy mode is not declared by GJC_REVIEW_POLICY_MODES",
+    );
+  const runtimeDigest = checkoutRuntimeDigest(session, policyMode);
+  if (runtimeDigest === undefined)
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      "Policy checkout does not export gjcReviewPolicyDigest for its fixed review policy mode",
+    );
+  return { runtimeDigest, policyMode };
+}
+
+function evaluationPolicyIdentity(modules: EvaluationPolicyModules): EvaluationPolicyIdentity {
+  if (modules.runtimeDigest !== undefined && !RUNTIME_DIGEST_PATTERN.test(modules.runtimeDigest))
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      "Policy checkout runtimeDigest must be a lowercase SHA-256 digest",
+    );
+  if (
+    modules.policyMode !== undefined &&
+    !(EVALUATION_POLICY_MODES as readonly string[]).includes(modules.policyMode)
+  )
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      "Policy checkout policyMode must be a fixed review policy mode",
+    );
+  return {
+    ...(modules.runtimeDigest === undefined ? {} : { runtimeDigest: modules.runtimeDigest }),
+    ...(modules.policyMode === undefined ? {} : { policyMode: modules.policyMode }),
+  };
+}
+
 export async function loadEvaluationPolicyModules(checkout: string): Promise<EvaluationPolicyModules> {
   const root = await requireRealDirectory(checkout, "policy checkout", "policy_checkout_invalid");
   const files = await Promise.all(POLICY_MODULE_FILES.map((path) => requirePolicyFile(root.real, path)));
@@ -870,9 +1079,20 @@ export async function loadEvaluationPolicyModules(checkout: string): Promise<Eva
       "policy_checkout_invalid",
       `Policy checkout ${POLICY_ATTRIBUTION_MODULE_FILE} must be a real file`,
     );
-  const [sessionModule, analysisModule, profilesModule, brokerModule] = await Promise.all(
-    files.map((path) => importPolicyModule(path)),
-  );
+  const identityPath = join(root.real, ...POLICY_IDENTITY_MODULE_FILE.split("/"));
+  const identityFile = await lstat(identityPath).catch(() => undefined);
+  if (
+    identityFile !== undefined &&
+    (identityFile.isSymbolicLink() || !identityFile.isFile())
+  )
+    throw new EvaluationWorkerFailure(
+      "policy_checkout_invalid",
+      `Policy checkout ${POLICY_IDENTITY_MODULE_FILE} must be a real file`,
+    );
+  const [sessionModule, analysisModule, profilesModule, brokerModule, policyModule] = await Promise.all([
+    ...files.map((path) => importPolicyModule(path)),
+    identityFile === undefined ? undefined : importPolicyModule(identityPath),
+  ]);
   const attributionModule =
     attributionFile === undefined ? undefined : await importPolicyModule(attributionPath);
   const session = sessionModule!;
@@ -886,7 +1106,9 @@ export async function loadEvaluationPolicyModules(checkout: string): Promise<Eva
     attributionModule !== undefined && typeof attributionModule.validateTerminalAttributions === "function"
       ? (attributionModule.validateTerminalAttributions as unknown as ValidateTerminalAttributions)
       : undefined;
+  const identity = checkoutPolicyIdentity(session, policyModule ?? {});
   return {
+    ...identity,
     runGjcReviewSession: requiredExport(
       session,
       "runGjcReviewSession",
@@ -1147,6 +1369,8 @@ function defaultRunSession(
     agentDir: request.agentDir,
     temporaryRoot: request.temporaryRoot,
     preset: request.preset,
+    ...(modules.policyMode === undefined ? {} : { policyMode: modules.policyMode }),
+    ...(request.deadlineAt === undefined ? {} : { deadlineAt: request.deadlineAt }),
     pullRequestUrl: input.pullRequestUrl,
     repositoryId: request.modelInput.repositoryId,
     headSha: request.modelInput.headSha,
@@ -1280,6 +1504,7 @@ async function executePreflight(
   request: EvaluationPreflightRequest,
   dependencies: EvaluationWorkerDependencies,
 ): Promise<EvaluationPreflightResponse> {
+  let identity: EvaluationPolicyIdentity = {};
   try {
     if (dependencies.signal?.aborted)
       throw new EvaluationWorkerFailure("aborted", "Evaluation preflight was cancelled");
@@ -1287,6 +1512,7 @@ async function executePreflight(
     await validatePaths(request);
     await verifyPolicyCheckoutRevision(request.policy);
     const modules = await (dependencies.loadModules ?? loadEvaluationPolicyModules)(request.policy.checkout);
+    identity = evaluationPolicyIdentity(modules);
     const validateProfile = dependencies.validateProfile ?? validateEvaluationProfile;
     const resolvedPreset = await validateProfile(modules, request);
     if (dependencies.signal?.aborted)
@@ -1309,6 +1535,7 @@ async function executePreflight(
       status: "ready",
       resolvedPreset,
       credentialChecked: request.requiresCredential,
+      ...identity,
     };
   } catch (error) {
     const failure = normalizeFailure(error);
@@ -1319,6 +1546,7 @@ async function executePreflight(
       status: "failed",
       errorCode: failure.errorCode,
       error: failure.message,
+      ...identity,
     };
   }
 }
@@ -1352,6 +1580,7 @@ async function executeReview(
     mergeBaseSha: request.modelInput.mergeBaseSha,
   };
   let diagnostics: EvaluationRunDiagnostics = unknownEvaluationDiagnostics();
+  let identity: EvaluationPolicyIdentity = {};
   const fail = (
     status: RunStatus,
     errorCode: string,
@@ -1364,6 +1593,7 @@ async function executeReview(
     failureKind?: GjcReviewFailureKind,
   ): EvaluationReviewWorkerResponse => ({
     ...common,
+    ...identity,
     status,
     errorCode,
     ...(failureKind === undefined ? {} : { failureKind }),
@@ -1392,6 +1622,7 @@ async function executeReview(
     await verifyFixture(request);
     if (dependencies.signal?.aborted) return fail("cancelled", "aborted", "Evaluation review was cancelled");
     const modules = await (dependencies.loadModules ?? loadEvaluationPolicyModules)(request.policy.checkout);
+    identity = evaluationPolicyIdentity(modules);
     if (!request.credentialChecked) {
       const validateProfile = dependencies.validateProfile ?? validateEvaluationProfile;
       await validateProfile(modules, request);
@@ -1589,6 +1820,7 @@ async function executeReview(
       return fail("cancelled", "aborted", "Evaluation review was cancelled", counters);
     return {
       ...common,
+      ...identity,
       status: "completed",
       analysis: validated,
       renderedReview,

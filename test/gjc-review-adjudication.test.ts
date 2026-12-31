@@ -2158,6 +2158,7 @@ test("merged revision confirmation", () => {
       quote: "  return a - b;",
     },
   });
+  const a6Head = finding({ ...headReport, axes: ["A6"] });
   const baseReport = finding({
     ...headReport,
     axes: ["A6"],
@@ -2165,7 +2166,8 @@ test("merged revision confirmation", () => {
   });
   const mergedHead = finding({ ...headReport, axes: ["A2", "A6"] });
   const mergedBase = finding({ ...headReport, axes: ["A2", "A6"], evidence: baseReport.evidence });
-  const f = fixture({ A2: [headReport], A6: [baseReport] });
+  // Both axes submit the same complete head witness so they form one provisional union owner.
+  const f = fixture({ A2: [headReport], A6: [a6Head] });
   f.complete();
 
   const dismissed = analysis([], "APPROVED");
@@ -2255,6 +2257,162 @@ test("merged revision confirmation", () => {
     missingCounterchecks: ["A2:1"],
   });
   expect(() => f.gate.assertAdjudicated(replacement)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("split head and base revision candidates need independent counterchecks without cross restoration", () => {
+  const headReport = finding({
+    axes: ["A2"],
+    evidence: {
+      ...baseFinding.evidence,
+      revision: "head",
+      path: "src/app.ts",
+      startLine: 2,
+      endLine: 2,
+      quote: "  return a - b;",
+    },
+  });
+  const baseReport = finding({
+    ...headReport,
+    axes: ["A6"],
+    evidence: { ...headReport.evidence, revision: "base" },
+  });
+  const f = fixture({ A2: [headReport], A6: [baseReport] });
+  f.complete();
+  const dismissed = analysis([], "APPROVED");
+  expect(f.gate.adjudicationStatus(dismissed)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: false,
+    missingCounterchecks: ["A2:1", "A6:1"],
+  });
+
+  const task = (id: string, candidate: string): Record<string, unknown> => ({
+    id,
+    description: id,
+    assignment: `countercheck ${candidate} strongest unresolved hypothesis.`,
+    inheritContext: "none",
+  });
+  const a2Task = task("C1", "A2:1");
+  const a6Task = task("C2", "A6:1");
+  const args = { agent: "critic", tasks: [a2Task, a6Task] };
+  expect(f.gate.canonicalizeTaskArgs("split-revision-confirm", args)).toBeUndefined();
+
+  const payload = (value: Record<string, unknown>) => {
+    const line = (value.assignment as string).split("\n").find((item) => item.startsWith("Candidate: "));
+    if (line === undefined) throw new Error("canonical countercheck payload has no candidate line");
+    return JSON.parse(line.slice("Candidate: ".length)) as {
+      readonly evidence?: { readonly revision?: string };
+    };
+  };
+  const a2Payload = payload(a2Task);
+  const a6Payload = payload(a6Task);
+  expect(a2Payload.evidence?.revision).toBe("head");
+  expect(JSON.stringify(a2Payload)).not.toContain('"revision":"base"');
+  expect(a6Payload.evidence?.revision).toBe("base");
+  expect(a6Task.assignment).not.toBe(a2Task.assignment);
+
+  f.gate.completeTaskCall("split-revision-confirm", {
+    content: [{ type: "text", text: secret }],
+    details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "job", type: "task" } },
+  });
+  const finish = (taskValue: Record<string, unknown>, candidate: string) => {
+    const id = `0-Session123.30-${taskValue.id as string}`;
+    const assignment = taskValue.assignment as string;
+    const lifecycle = (status: string) =>
+      f.gate.observeLifecycle({ id, index: 0, agent: "critic", agentSource: "project", status });
+    lifecycle("started");
+    f.gate.observeProgress({
+      agent: "critic",
+      assignment,
+      progress: {
+        id,
+        agent: "critic",
+        status: "completed",
+        extractedToolData: { yield: [{ status: "success", data: countercheckSubmission(candidate, "confirmed") }] },
+      },
+    });
+    lifecycle("completed");
+  };
+
+  // Only the head revision was confirmed: the base candidate still needs its own
+  // countercheck and the head confirmation never restores the base report.
+  finish(a2Task, "A2:1");
+  expect(f.gate.completedCounterchecks(dismissed)).toEqual([{ candidate: "A2:1", outcome: "confirmed" }]);
+  const headRestored = analysis([headReport]);
+  expect(f.gate.adjudicationStatus(headRestored)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: ["A6:1"],
+  });
+  expect(f.gate.confirmedRestorations(headRestored)).toEqual([{ candidate: "A2:1", findingIndex: 0 }]);
+  expect(f.gate.confirmedRestorations(analysis([baseReport]))).toEqual([]);
+  expect(
+    checkAdjudicationRestoration(
+      dismissed,
+      analysis([baseReport]),
+      ["A2:1"],
+      f.gate.confirmedRestorations(analysis([baseReport])),
+      f.gate.candidateMatches(dismissed),
+    ),
+  ).toBe(false);
+
+  finish(a6Task, "A6:1");
+  expect(f.gate.completedCounterchecks(dismissed)).toEqual([
+    { candidate: "A2:1", outcome: "confirmed" },
+    { candidate: "A6:1", outcome: "confirmed" },
+  ]);
+  const bothRestored = analysis([headReport, baseReport]);
+  expect(f.gate.confirmedRestorations(bothRestored)).toEqual([
+    { candidate: "A2:1", findingIndex: 0 },
+    { candidate: "A6:1", findingIndex: 1 },
+  ]);
+  expect(f.gate.adjudicationStatus(bothRestored)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(bothRestored)).not.toThrow();
+  expect(
+    checkAdjudicationRestoration(
+      dismissed,
+      bothRestored,
+      ["A2:1", "A6:1"],
+      f.gate.confirmedRestorations(bothRestored),
+      f.gate.candidateMatches(dismissed),
+    ),
+  ).toBe(true);
+  expect(f.gate.confirmedRestorations(analysis([baseReport]))).toEqual([{ candidate: "A6:1", findingIndex: 0 }]);
+
+  // Confirming only the base candidate symmetrically leaves the head candidate
+  // independently required and grants no restoration authority over its report.
+  const reverse = fixture({ A2: [headReport], A6: [baseReport] });
+  reverse.complete();
+  countercheck(reverse, {
+    id: "C6",
+    assignment: "countercheck A6:1 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A6:1", "confirmed"),
+  });
+  expect(reverse.gate.completedCounterchecks(dismissed)).toEqual([{ candidate: "A6:1", outcome: "confirmed" }]);
+  const baseRestored = analysis([baseReport]);
+  expect(reverse.gate.adjudicationStatus(baseRestored)).toEqual({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    conflicted: true,
+    missingCounterchecks: ["A2:1"],
+  });
+  expect(reverse.gate.confirmedRestorations(baseRestored)).toEqual([{ candidate: "A6:1", findingIndex: 0 }]);
+  expect(reverse.gate.confirmedRestorations(headRestored)).toEqual([]);
+  expect(
+    checkAdjudicationRestoration(
+      dismissed,
+      headRestored,
+      ["A6:1"],
+      reverse.gate.confirmedRestorations(headRestored),
+      reverse.gate.candidateMatches(dismissed),
+    ),
+  ).toBe(false);
 });
 
 test("unconfirmed unique citation correction still retains the candidate without refutation", () => {
@@ -3639,4 +3797,168 @@ test("#461 receipt: missing counterchecks count only fixed fields and a valid pr
     missingCounterchecks: [],
   });
   expect(receipts).toEqual([]);
+});
+
+const normalizationCollisionCases: ReadonlyArray<readonly [string, Partial<Finding>, Partial<Finding>]> = [
+  ["title case", { title: "Foo" }, { title: "foo" }],
+  ["title internal whitespace", { title: "add  subtracts" }, { title: "add subtracts" }],
+  ["title outer whitespace", { title: " add subtracts " }, { title: "add subtracts" }],
+  [
+    "explanation whitespace",
+    { explanation: "The function named add returns a  difference." },
+    { explanation: "The function named add returns a difference." },
+  ],
+];
+
+test.each(
+  normalizationCollisionCases,
+)("#AC1: %s across axes never provisional-unions on normalized text", (_name, a2Overrides, a6Overrides) => {
+  const a2 = finding({ ...a2Overrides, axes: ["A2"] });
+  const a6 = finding({ ...a6Overrides, axes: ["A6"] });
+  const merged = finding({ ...a2, axes: ["A2", "A6"] });
+  const f = fixture({ A2: [a2], A6: [a6] });
+  f.complete();
+  const final = analysis([merged]);
+  expect(f.gate.adjudicationStatus(final).satisfied).toBe(false);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+const witnessMismatchCases: ReadonlyArray<readonly [string, Partial<Finding>]> = [
+  ["evidence revision", { evidence: { ...baseFinding.evidence, revision: "base" } }],
+  ["evidence path", { evidence: { ...baseFinding.evidence, path: "src/other.ts" } }],
+  ["evidence range", { evidence: { ...baseFinding.evidence, startLine: 3, endLine: 3 } }],
+  ["evidence quote", { evidence: { ...baseFinding.evidence, quote: "return b - a;" } }],
+  [
+    "attribution text",
+    { attribution: { ...baseFinding.attribution, trigger: "A caller invokes add from another path." } },
+  ],
+  [
+    "attribution anchor",
+    {
+      attribution: {
+        ...baseFinding.attribution,
+        anchors: [{ revision: "mergeBase", path: "src/app.ts", startLine: 2, endLine: 2, quote: "  return a - b;" }],
+      },
+    },
+  ],
+];
+
+test.each(
+  witnessMismatchCases,
+)("#AC1: identical wording with a witness mismatch (%s) never provisional-unions across axes", (_name, a6Overrides) => {
+  const a2 = finding({ axes: ["A2"] });
+  const a6 = finding({ ...a6Overrides, axes: ["A6"] });
+  const merged = finding({ ...a2, axes: ["A2", "A6"] });
+  const f = fixture({ A2: [a2], A6: [a6] });
+  f.complete();
+  const final = analysis([merged]);
+  expect(f.gate.adjudicationStatus(final).satisfied).toBe(false);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+const dispositionMismatchCases: ReadonlyArray<readonly [string, Partial<Finding>, Partial<Finding>, Partial<Finding>]> =
+  [
+    [
+      "severity",
+      { severity: "P1", blocking: true },
+      { severity: "P2", blocking: true },
+      { severity: "P1", blocking: true },
+    ],
+    [
+      "blocking",
+      { severity: "P1", blocking: true },
+      { severity: "P1", blocking: false },
+      { severity: "P1", blocking: true },
+    ],
+    [
+      "folded severity",
+      { severity: "P2", blocking: true },
+      { severity: "P1", blocking: true },
+      { severity: "P1", blocking: true },
+    ],
+  ];
+
+test.each(
+  dispositionMismatchCases,
+)("#AC1: identical wording with a disposition mismatch (%s) never provisional-unions across axes", (_name, a2Overrides, a6Overrides, mergedOverrides) => {
+  const a2 = finding({ ...a2Overrides, axes: ["A2"] });
+  const a6 = finding({ ...a6Overrides, axes: ["A6"] });
+  const merged = finding({ ...a2, ...mergedOverrides, axes: ["A2", "A6"] });
+  const f = fixture({ A2: [a2], A6: [a6] });
+  f.complete();
+  const final = analysis([merged]);
+  expect(f.gate.adjudicationStatus(final).satisfied).toBe(false);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#AC1: duplicate same-axis candidates are never folded into one provisional owner", () => {
+  const candidate = finding({ axes: ["A2"] });
+  const f = fixture({ A2: [candidate, candidate] });
+  f.complete();
+  const final = analysis([candidate]);
+  expect(f.gate.adjudicationStatus(final).satisfied).toBe(false);
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+const missingWitnessCases: ReadonlyArray<readonly [string, (value: Finding) => Finding]> = [
+  [
+    "missing evidence",
+    (value) => {
+      const copy: Record<string, unknown> = { ...value };
+      delete copy.evidence;
+      return copy as unknown as Finding;
+    },
+  ],
+  [
+    "missing evidence revision",
+    (value) => {
+      const evidence: Record<string, unknown> = { ...value.evidence };
+      delete evidence.revision;
+      const copy: Record<string, unknown> = { ...value, evidence };
+      return copy as unknown as Finding;
+    },
+  ],
+  [
+    "missing attribution",
+    (value) => {
+      const copy: Record<string, unknown> = { ...value };
+      delete copy.attribution;
+      return copy as unknown as Finding;
+    },
+  ],
+  ["missing attribution anchors", (value) => finding({ ...value, attribution: { ...value.attribution, anchors: [] } })],
+];
+
+test.each(missingWitnessCases)("#AC1: a submission with %s cannot provisional-union across axes", (_name, strip) => {
+  const a2 = finding({ axes: ["A2"] });
+  const a6 = strip(finding({ axes: ["A6"] }));
+  const merged = finding({ ...a2, axes: ["A2", "A6"] });
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([a2], "A2")));
+  ledger.recordCandidates("A6", ledger.captureSubmission(submission([a6], "A6")));
+  const final = analysis([merged]);
+  expect(ledger.status(final).satisfied).toBe(false);
+  expect(() => ledger.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#AC1: exact raw text, complete witness and disposition across axes form one provisional union", () => {
+  const a2 = finding({
+    title: "Foo  bar",
+    explanation: "The function named add returns a difference.",
+    action: "Return the sum.",
+    axes: ["A2"],
+  });
+  const a6 = finding({ ...a2, axes: ["A6"] });
+  const merged = finding({ ...a2, axes: ["A2", "A6"] });
+  // Both hostConfirmation fields are absent; provisional ownership does not require them.
+  const f = fixture({ A2: [a2], A6: [a6] });
+  f.complete();
+  const final = analysis([merged]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
 });

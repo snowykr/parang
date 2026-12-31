@@ -171,8 +171,12 @@ export interface ReviewCandidateReport {
   readonly ordinal: number;
   /** Exact identifying hash including citation location and axes, required to retain a candidate. */
   readonly identity: string;
-  /** Hash of the root-cause fields with citation location but without axes, used to merge across axes. */
+  /** Hash of the root-cause fields with citation location but without axes, used for legacy matching. */
   readonly rootIdentity: string;
+  /** Exact raw text, complete witness and disposition hash without axes, used for provisional union ownership. */
+  readonly ownershipRoot?: string;
+  /** Exact raw text and complete witness hash without axes or disposition, used for pure downgrades. */
+  readonly ownershipWitness?: string;
   /** Hash of the root-cause text without citation or axes, used to resolve a unique citation correction. */
   readonly logicalRoot: string;
   /** Hash of revision, normalized path, cited range and quote binding a confirmed restoration. */
@@ -187,7 +191,11 @@ export interface ReviewCandidateReport {
 interface MutableCandidate {
   readonly candidate: string;
   readonly rootIdentity: string;
+  readonly ownershipRoot: string | undefined;
+  readonly ownershipWitness: string | undefined;
   readonly logicalRoot: string;
+  /** Submitting axes already mapped into this provisional owner. */
+  readonly sources: Set<string>;
   /** Single site from the canonical countercheck assignment; confirmation restores only this site. */
   confirmationSite: string | undefined;
   readonly keys: Set<string>;
@@ -198,6 +206,8 @@ interface MutableCandidate {
 
 interface MutableFinding {
   readonly identity: string | undefined;
+  readonly ownershipIdentity: string | undefined;
+  readonly ownershipWitness: string | undefined;
   readonly rootIdentity: string | undefined;
   readonly logicalRoot: string | undefined;
   readonly logicalIdentity: string | undefined;
@@ -471,6 +481,107 @@ function findingIdentities(value: unknown): FindingIdentities | undefined {
   };
 }
 
+function completeWitnessHash(value: Record<string, unknown>): string | undefined {
+  const evidence = record(value.evidence);
+  if (
+    !evidence ||
+    !nonEmptyText(evidence.revision) ||
+    !nonEmptyText(evidence.path) ||
+    !Number.isSafeInteger(evidence.startLine) ||
+    !Number.isSafeInteger(evidence.endLine) ||
+    !nonEmptyText(evidence.quote)
+  )
+    return undefined;
+  const attribution = record(value.attribution);
+  if (
+    !attribution ||
+    !nonEmptyText(attribution.trigger) ||
+    !nonEmptyText(attribution.before) ||
+    !nonEmptyText(attribution.after) ||
+    !nonEmptyText(attribution.causalPath) ||
+    !Array.isArray(attribution.anchors) ||
+    attribution.anchors.length === 0
+  )
+    return undefined;
+  const anchors: string[] = [];
+  for (const anchorValue of attribution.anchors as readonly unknown[]) {
+    const anchor = record(anchorValue);
+    if (
+      !anchor ||
+      !nonEmptyText(anchor.revision) ||
+      !nonEmptyText(anchor.path) ||
+      !Number.isSafeInteger(anchor.startLine) ||
+      !Number.isSafeInteger(anchor.endLine) ||
+      !nonEmptyText(anchor.quote)
+    )
+      return undefined;
+    anchors.push(
+      hashTuple("anchor", [
+        anchor.revision as string,
+        anchor.path as string,
+        anchor.startLine as number,
+        anchor.endLine as number,
+        anchor.quote as string,
+      ]),
+    );
+  }
+  return hashTuple("complete-witness", [
+    evidence.revision as string,
+    evidence.path as string,
+    evidence.startLine as number,
+    evidence.endLine as number,
+    evidence.quote as string,
+    attribution.trigger as string,
+    attribution.before as string,
+    attribution.after as string,
+    attribution.causalPath as string,
+    ...anchors,
+  ]);
+}
+
+function exactOwnershipWitness(value: unknown): string | undefined {
+  const item = record(value);
+  if (!item || !validFindingIdentity(item)) return undefined;
+  const witness = completeWitnessHash(item);
+  if (witness === undefined) return undefined;
+  return hashTuple("ownership-witness", [
+    item.title as string,
+    item.explanation as string,
+    item.action as string,
+    witness,
+  ]);
+}
+
+function exactOwnershipRoot(value: unknown): string | undefined {
+  const item = record(value);
+  if (!item || !validFindingIdentity(item)) return undefined;
+  const witness = completeWitnessHash(item);
+  if (witness === undefined) return undefined;
+  const severity = parseSeverity(item.severity);
+  if (severity === undefined || typeof item.blocking !== "boolean") return undefined;
+  return hashTuple("ownership-root", [
+    item.title as string,
+    item.explanation as string,
+    item.action as string,
+    witness,
+    severity,
+    item.blocking ? 1 : 0,
+  ]);
+}
+
+function exactOwnershipIdentity(value: unknown): string | undefined {
+  const root = exactOwnershipRoot(value);
+  if (root === undefined) return undefined;
+  const item = record(value)!;
+  const axes = [...new Set(item.axes as readonly string[])].sort();
+  return hashTuple("ownership-identity", [root, axes.join(",")]);
+}
+
+function candidateOwnershipIdentity(candidate: MutableCandidate): string | undefined {
+  if (candidate.ownershipRoot === undefined) return undefined;
+  return hashTuple("ownership-identity", [candidate.ownershipRoot, [...candidate.axes].sort().join(",")]);
+}
+
 function candidateIdentity(candidate: MutableCandidate): string {
   return hashTuple("identity", [candidate.rootIdentity, [...candidate.axes].sort().join(",")]);
 }
@@ -485,6 +596,18 @@ function dispositionDowngraded(candidate: MutableCandidate, finding: MutableFind
     (finding.severity === undefined || SEVERITY_RANK[finding.severity] > SEVERITY_RANK[candidate.severity]);
   const blockingDowngraded = candidate.blocking && !finding.blocking;
   return severityDowngraded || blockingDowngraded;
+}
+
+// A pure disposition downgrade keeps the exact raw text, complete witness and
+// axes while lowering severity or clearing blocking. It stays separate from the
+// ownership identity so disposition mismatches never form a provisional union.
+function pureDowngradeMatch(candidate: MutableCandidate, finding: MutableFinding): boolean {
+  if (candidate.ownershipWitness === undefined || finding.ownershipWitness === undefined) return false;
+  if (candidate.ownershipWitness !== finding.ownershipWitness) return false;
+  if (!dispositionDowngraded(candidate, finding)) return false;
+  if (finding.axes.size !== candidate.axes.size) return false;
+  for (const axis of candidate.axes) if (!finding.axes.has(axis)) return false;
+  return true;
 }
 
 // Only a strict axis superset of the same root at the confirmed canonical site
@@ -549,15 +672,19 @@ function matchCandidates(
   const exactOwners = new Map<number, number[]>();
   for (const [candidateIndex, candidate] of candidates.entries()) {
     const identity = candidateIdentity(candidate);
+    const ownership = candidateOwnershipIdentity(candidate);
+    const confirmedCandidate = confirmed.has(candidateIndex);
     const exact: number[] = [];
-    for (const [findingIndex, finding] of findings.entries())
-      if (
-        finding.identity !== undefined &&
-        finding.identity === identity &&
-        (!confirmed.has(candidateIndex) ||
-          (candidate.confirmationSite !== undefined && finding.site === candidate.confirmationSite))
-      )
-        exact.push(findingIndex);
+    for (const [findingIndex, finding] of findings.entries()) {
+      const siteBound =
+        !confirmedCandidate ||
+        (candidate.confirmationSite !== undefined && finding.site === candidate.confirmationSite);
+      const ownershipMatch = siteBound && ownership !== undefined && finding.ownershipIdentity === ownership;
+      const downgradeMatch = siteBound && pureDowngradeMatch(candidate, finding);
+      const confirmedLegacyMatch =
+        confirmedCandidate && siteBound && finding.identity !== undefined && finding.identity === identity;
+      if (ownershipMatch || downgradeMatch || confirmedLegacyMatch) exact.push(findingIndex);
+    }
     if (exact.length === 0) continue;
     for (const findingIndex of exact) exactFindings.add(findingIndex);
     if (exact.length > 1) {
@@ -670,10 +797,14 @@ function captureFinding(value: unknown, ordinal: number): ReviewCandidateReport 
   // candidates never require an independent countercheck to be omitted.
   if (!blocking && severity !== "P0" && severity !== "P1") return undefined;
   const axes = [...new Set(item.axes as readonly string[])].sort();
+  const ownershipRoot = exactOwnershipRoot(item);
+  const ownershipWitness = exactOwnershipWitness(item);
   return {
     ordinal,
     identity: identities.identity,
     rootIdentity: identities.root,
+    ...(ownershipRoot === undefined ? {} : { ownershipRoot }),
+    ...(ownershipWitness === undefined ? {} : { ownershipWitness }),
     logicalRoot: identities.logicalRoot,
     site: identities.site,
     keys: [...keys],
@@ -1234,11 +1365,7 @@ export class ReviewAdjudicationLedger {
   private addCandidate(axis: string, report: ReviewCandidateReport): MutableCandidate | undefined {
     const candidate = `${axis}:${report.ordinal}`;
     const keys = new Set(report.keys);
-    // Identical causes reported by multiple axes are one logical candidate.
-    const existing =
-      this.candidates.find((item) => item.candidate === candidate) ??
-      this.candidates.find((item) => item.rootIdentity === report.rootIdentity);
-    if (existing) {
+    const merge = (existing: MutableCandidate): MutableCandidate => {
       for (const key of keys) existing.keys.add(key);
       if (
         report.severity !== undefined &&
@@ -1247,8 +1374,20 @@ export class ReviewAdjudicationLedger {
         existing.severity = report.severity;
       existing.blocking = existing.blocking || report.blocking;
       for (const item of report.axes) existing.axes.add(item);
+      existing.sources.add(axis);
       return existing;
-    }
+    };
+    const sameId = this.candidates.find((item) => item.candidate === candidate);
+    if (sameId) return merge(sameId);
+    // Only an exact raw-text, complete-witness and disposition match from a
+    // distinct submitting axis may form one provisional union owner. A missing
+    // witness, a same-axis duplicate, or more than one candidate claimant
+    // stays isolated and fails closed.
+    const ownershipMatches =
+      report.ownershipRoot === undefined
+        ? []
+        : this.candidates.filter((item) => item.ownershipRoot === report.ownershipRoot && !item.sources.has(axis));
+    if (ownershipMatches.length === 1) return merge(ownershipMatches[0]!);
     if (this.candidates.length >= REVIEW_ADJUDICATION_RECEIPT_LIMIT) {
       this.overflow = true;
       return undefined;
@@ -1256,8 +1395,11 @@ export class ReviewAdjudicationLedger {
     const added: MutableCandidate = {
       candidate,
       rootIdentity: report.rootIdentity,
+      ownershipRoot: report.ownershipRoot,
+      ownershipWitness: report.ownershipWitness,
       logicalRoot: report.logicalRoot,
       confirmationSite: undefined,
+      sources: new Set([axis]),
       keys,
       ...(report.severity === undefined ? {} : { severity: report.severity }),
       blocking: report.blocking,
@@ -1451,6 +1593,8 @@ export class ReviewAdjudicationLedger {
       const severity = parseSeverity(item?.severity);
       return {
         identity: identities?.identity,
+        ownershipIdentity: exactOwnershipIdentity(item),
+        ownershipWitness: exactOwnershipWitness(item),
         rootIdentity: identities?.root,
         logicalRoot: identities?.logicalRoot,
         logicalIdentity: identities?.logicalIdentity,
@@ -1614,7 +1758,21 @@ export class ReviewAdjudicationLedger {
       } else if (match.kind === "conflicted") {
         conflictReturned = true;
         const reason = match.reason === "multiKey" ? match.collision : match.reason;
-        lines.push(`${candidate.candidate} conflict=${reason}`);
+        if (match.reason === "multiKey" && match.collision === "mixed") {
+          const positions = (prefix: "title:" | "citation:"): number[] => {
+            const indexes: number[] = [];
+            for (const [findingIndex, finding] of findings.entries()) {
+              if ([...finding.keys].some((key) => key.startsWith(prefix) && candidate.keys.has(key)))
+                indexes.push(findingIndex);
+            }
+            return indexes;
+          };
+          lines.push(
+            `${candidate.candidate} conflict=mixed title=[${positions("title:").join(",")}] citation=[${positions("citation:").join(",")}]`,
+          );
+        } else {
+          lines.push(`${candidate.candidate} conflict=${reason}`);
+        }
       } else {
         lines.push(`${candidate.candidate} omitted`);
       }

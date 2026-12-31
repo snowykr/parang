@@ -9529,6 +9529,7 @@ async function softDeadlineProductionFixture(input: {
   readonly progressCheck?: (input: SoftDeadlineProgressInput) => SoftDeadlineVerdict | Promise<SoftDeadlineVerdict>;
   readonly localProgressCheck?: () => ReviewProgressStatus;
   readonly rejectOnAbort?: boolean;
+  readonly observeSessionInput?: (input: Parameters<typeof runGjcReviewSession>[0]) => void;
 }) {
   const softDeadlineMs = 60 * 60_000;
   const database = new ParangDatabase(":memory:");
@@ -9622,6 +9623,7 @@ async function softDeadlineProductionFixture(input: {
           },
         }),
         runReviewSession: async (sessionInput: Parameters<typeof runGjcReviewSession>[0]) => {
+          input.observeSessionInput?.(sessionInput);
           signal = sessionInput.signal;
           retainTerminalAnalysis = sessionInput.diagnostics?.retainTerminalAnalysis;
           sessionInput.signal?.addEventListener(
@@ -9755,6 +9757,31 @@ function captureSoftDeadlineDecisionLogs() {
   });
   return { entries, restore: () => spy.mockRestore() };
 }
+
+test("Local production forwards its actual global execution deadline into the session with equivalence off", async () => {
+  let sessionInput: Parameters<typeof runGjcReviewSession>[0] | undefined;
+  const fixture = await softDeadlineProductionFixture({
+    observeSessionInput: (input) => {
+      sessionInput = input;
+    },
+  });
+  try {
+    const observed = sessionInput;
+    if (observed === undefined) throw new Error("Expected the Local session seam input");
+    const clock = fixture.repositories.readReviewExecutionClock(fixture.job.id, fixture.job.claimToken!);
+    if (clock === null) throw new Error("Expected the Local execution clock");
+    expect(observed.policyMode ?? "v4/off").toBe("v4/off");
+    expect(typeof observed.deadlineAt).toBe("number");
+    expect(Number.isSafeInteger(observed.deadlineAt)).toBeTrue();
+    expect(observed.deadlineAt!).toBeGreaterThan(0);
+    expect(observed.deadlineAt!).toBeLessThanOrEqual(clock.deadlineMs);
+    fixture.resolveSession();
+    const execution = await fixture.pending;
+    expect(execution.completion?.kind).toBe("completed_publication");
+  } finally {
+    await fixture.dispose();
+  }
+});
 
 test("#268 a live Local soft-deadline decision holds before abort and grants one 30-minute extension to the exact hard limit", async () => {
   const decision = Promise.withResolvers<SoftDeadlineVerdict>();

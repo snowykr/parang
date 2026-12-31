@@ -22,6 +22,20 @@ import {
   type ReviewRestorationPlan,
   validReviewSubmission,
 } from "./gjc-review-adjudication.js";
+import {
+  EQUIVALENCE_MAX_EXTRA_TASKS,
+  type EquivalenceFinding,
+  type EquivalenceFreshProof,
+  type EquivalenceGroup,
+  type EquivalenceOrigin,
+  type EquivalenceOriginDescriptor,
+  type EquivalencePairAssignment,
+  type EquivalenceSnapshot,
+  equivalenceOriginDescriptor,
+  reconstructEquivalenceOrigins,
+  validateEquivalenceFreshProof,
+} from "./gjc-review-equivalence.js";
+import { composeEquivalenceHostAssignment } from "./gjc-review-equivalence-lifecycle.js";
 
 export { placeholderYield };
 
@@ -300,6 +314,8 @@ interface AxisCritic {
   replacements: number;
   /** Candidate identities captured from this critic's accepted submission, without raw yield data. */
   submission: readonly ReviewCandidateReport[] | null;
+  /** Compact descriptors of this axis's final successful submission in submission order; no finding text. */
+  acceptedOrigins: readonly EquivalenceOriginDescriptor[] | null;
   /** Earlier critics of this axis that failed or were replaced; their late events are ignored. */
   retired: Set<string>;
   /** This axis's state before its pending replacement call, restored if the SDK schedules nothing. */
@@ -312,9 +328,477 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function acceptedOriginDescriptorsFrom(
+  axis: ReviewAxis,
+  data: unknown,
+  retainOrigins: boolean,
+): readonly EquivalenceOriginDescriptor[] | null {
+  const findings = record(data)?.findings;
+  if (!Array.isArray(findings)) return null;
+  if (!retainOrigins) return null;
+  try {
+    return findings.map((finding, ordinal) =>
+      equivalenceOriginDescriptor(axis, ordinal, finding as EquivalenceFinding),
+    );
+  } catch {
+    return null;
+  }
+}
+
+const EQUIVALENCE_ASSIGNMENT_PATTERN = /^[0-9a-f]{64}$/;
+
+interface EquivalenceBatchBinding {
+  readonly pairId: string;
+  readonly assignment: string;
+  readonly hostAssignment: string;
+}
+
+interface EquivalenceChildState {
+  readonly id: string;
+  pairId: string | null;
+  lifecycleStarted: boolean;
+  lifecycleStatus: string | null;
+  lifecycleTerminal: string | null;
+  progressStatus: string | null;
+  progressTerminal: boolean;
+  pendingProof: EquivalenceFreshProof | null;
+  committedPairId: string | null;
+  stale: boolean;
+}
+
+/**
+ * Volatile home for one active optional equivalence batch: host assignments,
+ * child identities and proofs never live on the original review gate. Callers
+ * dispose it immediately when the batch resolves, cuts off or is aborted; when
+ * optional equivalence is off no instance is created and nothing is retained.
+ */
+export class ReviewEquivalenceBatch {
+  private disposed = false;
+  private snapshotDigest = "";
+  private readonly pairByAssignment: Map<string, EquivalencePairAssignment>;
+  private readonly hostAssignmentByPairId: Map<string, string>;
+  private readonly hostBindingByHostAssignment: Map<string, EquivalenceBatchBinding>;
+  private admitted = false;
+  private readonly admittedBindings = new Map<string, EquivalenceBatchBinding>();
+  private readonly children = new Map<string, EquivalenceChildState>();
+  private readonly startedIds = new Set<string>();
+  private readonly staleIds = new Set<string>();
+  private readonly boundPairs = new Set<string>();
+  private readonly committed = new Map<string, { readonly childId: string; readonly proof: EquivalenceFreshProof }>();
+  private readonly initialCriticIds = new Set<string>();
+
+  constructor(
+    snapshot: EquivalenceSnapshot,
+    groups: readonly EquivalenceGroup[] | undefined,
+    initialCriticIds: Iterable<string>,
+  ) {
+    for (const id of initialCriticIds) this.initialCriticIds.add(id);
+    const raw = record(snapshot);
+    const snapshotDigest = raw?.snapshotDigest;
+    const rawPairs = raw?.pairs;
+    if (typeof snapshotDigest !== "string" || !EQUIVALENCE_ASSIGNMENT_PATTERN.test(snapshotDigest))
+      throw new ReviewCriticEvidenceError();
+    if (!Array.isArray(rawPairs) || rawPairs.length === 0 || rawPairs.length > EQUIVALENCE_MAX_EXTRA_TASKS)
+      throw new ReviewCriticEvidenceError();
+    const pairs: EquivalencePairAssignment[] = [];
+    const pairByAssignment = new Map<string, EquivalencePairAssignment>();
+    const pairIds = new Set<string>();
+    for (const value of rawPairs) {
+      const pair = record(value);
+      const pairId = pair?.pairId;
+      const assignment = pair?.assignment;
+      if (
+        typeof pairId !== "string" ||
+        pairId.length === 0 ||
+        typeof assignment !== "string" ||
+        !EQUIVALENCE_ASSIGNMENT_PATTERN.test(assignment) ||
+        pairIds.has(pairId) ||
+        pairByAssignment.has(assignment)
+      )
+        throw new ReviewCriticEvidenceError();
+      const entry: EquivalencePairAssignment = {
+        pairId,
+        groupId: typeof pair?.groupId === "string" ? pair.groupId : "",
+        pairIndex: typeof pair?.pairIndex === "number" ? pair.pairIndex : 0,
+        representativeKey: typeof pair?.representativeKey === "string" ? pair.representativeKey : "",
+        memberKey: typeof pair?.memberKey === "string" ? pair.memberKey : "",
+        assignment,
+      };
+      pairs.push(entry);
+      pairIds.add(pairId);
+      pairByAssignment.set(assignment, entry);
+    }
+    const resolvedGroups =
+      groups ?? (snapshot as EquivalenceSnapshot & { readonly groups?: readonly EquivalenceGroup[] }).groups;
+    const hostAssignmentByPairId = new Map<string, string>();
+    const hostBindingByHostAssignment = new Map<string, EquivalenceBatchBinding>();
+    for (const pair of pairs) {
+      let hostAssignment: string;
+      try {
+        hostAssignment = composeEquivalenceHostAssignment(
+          { snapshotDigest, hostFindings: snapshot.hostFindings },
+          pair,
+          resolvedGroups,
+        );
+      } catch {
+        throw new ReviewCriticEvidenceError();
+      }
+      const key = hostAssignment.trim();
+      if (key.length === 0 || hostBindingByHostAssignment.has(key)) throw new ReviewCriticEvidenceError();
+      hostAssignmentByPairId.set(pair.pairId, key);
+      hostBindingByHostAssignment.set(key, {
+        pairId: pair.pairId,
+        assignment: pair.assignment,
+        hostAssignment: key,
+      });
+    }
+    this.snapshotDigest = snapshotDigest;
+    this.pairByAssignment = pairByAssignment;
+    this.hostAssignmentByPairId = hostAssignmentByPairId;
+    this.hostBindingByHostAssignment = hostBindingByHostAssignment;
+  }
+
+  /** Drops all active-batch assignments, child state and proofs immediately. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.snapshotDigest = "";
+    this.pairByAssignment.clear();
+    this.hostAssignmentByPairId.clear();
+    this.hostBindingByHostAssignment.clear();
+    this.admitted = false;
+    this.admittedBindings.clear();
+    this.children.clear();
+    this.startedIds.clear();
+    this.staleIds.clear();
+    this.boundPairs.clear();
+    this.committed.clear();
+    this.initialCriticIds.clear();
+  }
+
+  /** Proofs from fresh equivalence children that completed progress and lifecycle. */
+  equivalenceProofs(): readonly unknown[] {
+    if (this.disposed) return [];
+    return [...this.committed.values()].map((entry) => cloneJson(entry.proof));
+  }
+
+  observeLifecycle(payload: Record<string, unknown> | undefined, failed: boolean): void {
+    if (this.disposed) return;
+    const id = payload?.id;
+    const status = payload?.status;
+    if (typeof id !== "string" || id.length === 0 || typeof status !== "string") return;
+    if (failed || !this.admitted) {
+      this.staleIds.add(id);
+      return;
+    }
+    if (this.staleIds.has(id) || this.initialCriticIds.has(id)) {
+      this.staleIds.add(id);
+      return;
+    }
+    const child = this.children.get(id);
+    if (child === undefined) {
+      if (status === "started" || status === "pending" || status === "running") {
+        if (this.startedIds.has(id)) this.staleIds.add(id);
+        else this.startedIds.add(id);
+        return;
+      }
+      // A terminal lifecycle before progress binds the identity is stale.
+      this.staleIds.add(id);
+      return;
+    }
+    this.applyLifecycle(child, status);
+  }
+
+  observeProgress(payload: Record<string, unknown> | undefined, failed: boolean): boolean {
+    if (this.disposed || failed) return false;
+    const progress = record(payload?.progress);
+    if (progress === undefined) return false;
+    const id = progress.id;
+    const status = progress.status;
+    if (typeof id !== "string" || id.length === 0 || typeof status !== "string") return false;
+    const assignment =
+      typeof payload?.assignment === "string"
+        ? payload.assignment
+        : typeof progress.assignment === "string"
+          ? progress.assignment
+          : undefined;
+    const binding =
+      this.admitted && assignment !== undefined ? this.admittedBindings.get(assignment.trim()) : undefined;
+    if (binding === undefined) {
+      if (!this.admitted) {
+        this.staleIds.add(id);
+        return false;
+      }
+      const existing = this.children.get(id);
+      if (existing !== undefined) {
+        this.staleChild(existing);
+        this.staleIds.add(id);
+        return true;
+      }
+      return false;
+    }
+    if (this.staleIds.has(id) || this.initialCriticIds.has(id)) {
+      this.staleIds.add(id);
+      const existing = this.children.get(id);
+      if (existing !== undefined) this.staleChild(existing);
+      return true;
+    }
+    let child = this.children.get(id);
+    if (child !== undefined) {
+      if (child.pairId !== binding.pairId) {
+        this.staleChild(child);
+        this.staleIds.add(id);
+        return true;
+      }
+    } else {
+      if (!this.startedIds.has(id) || this.boundPairs.has(binding.pairId)) {
+        this.staleIds.add(id);
+        return true;
+      }
+      this.boundPairs.add(binding.pairId);
+      child = {
+        id,
+        pairId: binding.pairId,
+        lifecycleStarted: true,
+        lifecycleStatus: "started",
+        lifecycleTerminal: null,
+        progressStatus: null,
+        progressTerminal: false,
+        pendingProof: null,
+        committedPairId: null,
+        stale: false,
+      };
+      this.children.set(id, child);
+    }
+    this.applyProgress(child, binding, progress, status);
+    return true;
+  }
+
+  canonicalizeTaskCall(
+    args: unknown,
+    unavailable: boolean,
+  ): { readonly block: true; readonly reason: string } | undefined | "fallthrough" {
+    if (this.disposed) return "fallthrough";
+    const request = record(args);
+    if (request === undefined || !Array.isArray(request.tasks)) return "fallthrough";
+    let equivalenceCall = false;
+    for (const value of request.tasks) {
+      const task = record(value);
+      if (task !== undefined && typeof task.assignment === "string" && this.pairByAssignment.has(task.assignment)) {
+        equivalenceCall = true;
+        break;
+      }
+    }
+    if (!equivalenceCall) return "fallthrough";
+    if (unavailable) {
+      return { block: true, reason: "Review equivalence batch is unavailable before the original review is accepted." };
+    }
+    if (this.admitted) {
+      return { block: true, reason: "Review accepts at most one equivalence batch task call without retries." };
+    }
+    if (request.agent !== "critic") {
+      return { block: true, reason: "Review equivalence tasks require the critic agent." };
+    }
+    const taskIds = new Set<string>();
+    const targets = new Set<string>();
+    const matched: Array<{
+      readonly task: Record<string, unknown>;
+      readonly pair: EquivalencePairAssignment;
+      readonly binding: EquivalenceBatchBinding;
+    }> = [];
+    for (const value of request.tasks) {
+      const task = record(value);
+      if (task === undefined) {
+        return { block: true, reason: "Review equivalence task call has a malformed task." };
+      }
+      const taskId = task.id;
+      if (typeof taskId !== "string" || taskId.length === 0) {
+        return { block: true, reason: "Review equivalence task call has a missing or invalid task identifier." };
+      }
+      if (taskIds.has(taskId)) {
+        return { block: true, reason: "Review equivalence task call has duplicate task identifiers." };
+      }
+      taskIds.add(taskId);
+      const assignment = task.assignment;
+      if (typeof assignment !== "string" || !this.pairByAssignment.has(assignment)) {
+        return { block: true, reason: "Review equivalence tasks require only the host-issued exact pair assignment." };
+      }
+      const pair = this.pairByAssignment.get(assignment)!;
+      if (targets.has(pair.pairId)) {
+        return { block: true, reason: "Review equivalence task call names the same pair more than once." };
+      }
+      targets.add(pair.pairId);
+      const hostAssignment = this.hostAssignmentByPairId.get(pair.pairId);
+      const binding = hostAssignment === undefined ? undefined : this.hostBindingByHostAssignment.get(hostAssignment);
+      if (binding === undefined) {
+        return { block: true, reason: "Review equivalence task has no frozen host assignment." };
+      }
+      matched.push({ task, pair, binding });
+    }
+    delete request.context;
+    delete request.schema;
+    delete request.duplicate_policy;
+    for (const entry of matched) {
+      entry.task.assignment = entry.binding.hostAssignment;
+      entry.task.description = "Review frozen equivalence pair.";
+      entry.task.inheritContext = "none";
+      delete entry.task.executionMode;
+      delete entry.task.schema;
+      delete entry.task.duplicate_policy;
+    }
+    this.admitted = true;
+    for (const entry of matched) {
+      this.admittedBindings.set(entry.binding.hostAssignment, entry.binding);
+    }
+    return undefined;
+  }
+
+  private staleChild(child: EquivalenceChildState): void {
+    child.stale = true;
+    child.pendingProof = null;
+    if (child.pairId !== null && child.committedPairId === child.pairId) {
+      const committed = this.committed.get(child.pairId);
+      if (committed !== undefined && committed.childId === child.id) {
+        this.committed.delete(child.pairId);
+      }
+      child.committedPairId = null;
+    }
+  }
+
+  private commitProof(child: EquivalenceChildState, proof: EquivalenceFreshProof): void {
+    if (child.pairId === null || child.stale) return;
+    if (this.committed.has(child.pairId)) return;
+    this.committed.set(child.pairId, { childId: child.id, proof });
+    child.committedPairId = child.pairId;
+    child.pendingProof = null;
+  }
+
+  private applyLifecycle(child: EquivalenceChildState, status: string): void {
+    if (status === "started" || status === "pending" || status === "running") {
+      if (child.lifecycleStarted || child.lifecycleTerminal !== null || child.progressTerminal) {
+        this.staleChild(child);
+        return;
+      }
+      child.lifecycleStarted = true;
+      child.lifecycleStatus = status;
+      return;
+    }
+    if (
+      status === "completed" ||
+      status === "failed" ||
+      status === "aborted" ||
+      status === "paused" ||
+      status === "cancelled"
+    ) {
+      if (child.lifecycleTerminal !== null) {
+        if (child.lifecycleTerminal === status) return;
+        this.staleChild(child);
+        return;
+      }
+      child.lifecycleTerminal = status;
+      child.lifecycleStatus = status;
+      if (status !== "completed" || child.stale) {
+        this.staleChild(child);
+        return;
+      }
+      if (
+        child.progressTerminal &&
+        child.progressStatus === "completed" &&
+        child.pendingProof !== null &&
+        child.pairId !== null
+      ) {
+        this.commitProof(child, child.pendingProof);
+      }
+      return;
+    }
+    this.staleChild(child);
+  }
+
+  private captureProof(data: unknown, binding: EquivalenceBatchBinding): EquivalenceFreshProof | null {
+    const payload = record(data);
+    if (payload === undefined) return null;
+    const keys = Object.keys(payload);
+    if (keys.length !== 4) return null;
+    for (const key of ["findings", "coverage", "limitations", "equivalence"] as const) {
+      if (!Object.hasOwn(payload, key)) return null;
+    }
+    if (!Array.isArray(payload.findings) || payload.findings.length !== 0) return null;
+    if (!Array.isArray(payload.limitations) || payload.limitations.length !== 0) return null;
+    const coverage = record(payload.coverage);
+    if (coverage === undefined) return null;
+    const coverageKeys = Object.keys(coverage);
+    if (coverageKeys.length !== 1 || coverageKeys[0] !== "equivalence") return null;
+    const label = coverage.equivalence;
+    if (typeof label !== "string" || label.trim().length === 0) return null;
+    const result = validateEquivalenceFreshProof(
+      payload.equivalence,
+      { snapshotDigest: this.snapshotDigest, pairId: binding.pairId, assignment: binding.assignment },
+      () => true,
+    );
+    return result.ok ? result.proof : null;
+  }
+
+  private applyProgress(
+    child: EquivalenceChildState,
+    binding: EquivalenceBatchBinding,
+    progress: Record<string, unknown>,
+    status: string,
+  ): void {
+    if (child.stale) return;
+    if (status === "pending" || status === "running") {
+      if (child.progressTerminal || child.lifecycleTerminal !== null) {
+        this.staleChild(child);
+        this.staleIds.add(child.id);
+        return;
+      }
+      child.progressStatus = status;
+      return;
+    }
+    if (status === "failed" || status === "aborted" || status === "paused" || status === "cancelled") {
+      child.progressTerminal = true;
+      child.progressStatus = status;
+      this.staleChild(child);
+      this.staleIds.add(child.id);
+      return;
+    }
+    if (status !== "completed") {
+      this.staleChild(child);
+      this.staleIds.add(child.id);
+      return;
+    }
+    if (child.progressTerminal) {
+      if (child.progressStatus !== status) {
+        this.staleChild(child);
+        this.staleIds.add(child.id);
+      }
+      return;
+    }
+    if (child.lifecycleTerminal !== null) {
+      this.staleChild(child);
+      this.staleIds.add(child.id);
+      return;
+    }
+    child.progressTerminal = true;
+    child.progressStatus = status;
+    const last = lastYield(progress);
+    const successYield =
+      last !== undefined &&
+      last.status === "success" &&
+      last.data !== null &&
+      last.data !== undefined &&
+      (last.error === null || last.error === undefined);
+    child.pendingProof = successYield ? this.captureProof(last?.data, binding) : null;
+  }
+}
+
 /** Trusted root-SDK observations, never checkpoint-file or model-text authority.
- * Only critic identities, fixed counters and closed flags live in memory; no assignments, messages or result data are retained.
+ * Critic identities, fixed counters, closed flags and compact accepted-origin descriptors live in memory; no assignments, messages or other result data are retained.
  * Yield data is read only for the SDK's placeholder check and hashed adjudication candidate capture, never kept raw;
+ * optional equivalence batch state lives in a separate volatile object that is disposed immediately when inactive;
  * completed pre-registered attribution checks retain only their validated citations for the host verifier.
  * This proves dispatch/submission/completion, not semantic quality or independent reasoning.
  */
@@ -361,6 +845,7 @@ export class ReviewCriticEvidence {
         recovered: false,
         replacements: 0,
         submission: null,
+        acceptedOrigins: null,
         retired: new Set<string>(),
         previous: null,
       },
@@ -369,11 +854,17 @@ export class ReviewCriticEvidence {
 
   private readonly reportedAxes = new Set<Axis>();
   private readonly adjudication = new ReviewAdjudicationLedger();
+  private readonly initialCriticIds = new Set<string>();
+  private equivalenceBatchIssued = false;
+  private readonly retainEquivalenceOrigins: boolean;
 
   constructor(
     private readonly statuses: () => ReturnType<AgentSession["getSubagentLifecycleStatuses"]>,
     private readonly onAcceptedAxes?: (axes: readonly ReviewCriticAxis[]) => void,
-  ) {}
+    options?: { readonly equivalenceOrigins?: boolean },
+  ) {
+    this.retainEquivalenceOrigins = options?.equivalenceOrigins ?? true;
+  }
 
   private reject(reason: ReviewCriticRejection): never {
     this.failed = true;
@@ -507,6 +998,7 @@ export class ReviewCriticEvidence {
         recovered: false,
         replacements: critic.replacements + 1,
         submission: null,
+        acceptedOrigins: null,
       });
     }
     return axes;
@@ -665,6 +1157,7 @@ export class ReviewCriticEvidence {
     // A new identity binds only to an axis whose replacement was requested.
     if (critic.id !== null && critic.id !== id) this.reject("child_id");
     critic.id = id;
+    this.initialCriticIds.add(id);
     return critic;
   }
 
@@ -716,14 +1209,16 @@ export class ReviewCriticEvidence {
     critic.progressCompleted = false;
     critic.lifecycleCompleted = false;
     critic.submission = null;
+    critic.acceptedOrigins = null;
   }
 
-  observeLifecycle(value: unknown): void {
+  observeLifecycle(value: unknown, equivalence?: ReviewEquivalenceBatch): void {
     if (record(value)?.status === "started") this.candidateReady = false;
     if (this.initialComplete) {
       const payload = record(value);
       if (!payload || payload.agent !== "critic") this.reject("child_agent");
       if (typeof payload.id === "string" && this.retiredChild(payload.id)) return;
+      equivalence?.observeLifecycle(payload, this.failed);
       this.adjudication.observeLifecycle(value);
       return;
     }
@@ -743,7 +1238,7 @@ export class ReviewCriticEvidence {
     this.complete();
   }
 
-  observeProgress(value: unknown): void {
+  observeProgress(value: unknown, equivalence?: ReviewEquivalenceBatch): void {
     const statusValue = record(record(value)?.progress)?.status;
     if (statusValue === "pending" || statusValue === "running") this.candidateReady = false;
     if (this.initialComplete) {
@@ -751,6 +1246,7 @@ export class ReviewCriticEvidence {
       if (!payload || payload.agent !== "critic") this.reject("child_agent");
       const id = record(payload.progress)?.id;
       if (typeof id === "string" && this.retiredChild(id)) return;
+      if (equivalence !== undefined && equivalence.observeProgress(payload, this.failed)) return;
       this.adjudication.observeProgress(value);
       return;
     }
@@ -766,7 +1262,9 @@ export class ReviewCriticEvidence {
       if (!critic.recovered) {
         this.failures.total += 1;
         this.failures.byCause.submitted_then_failed += 1;
-        critic.submission = this.adjudication.captureSubmission(lastYield(progress)?.data);
+        const yielded = lastYield(progress)?.data;
+        critic.submission = this.adjudication.captureSubmission(yielded);
+        critic.acceptedOrigins = acceptedOriginDescriptorsFrom(axis, yielded, this.retainEquivalenceOrigins);
       }
       Object.assign(critic, { recovered: true, submitted: true, progressCompleted: true });
     } else if (status === "failed" || status === "aborted" || status === "paused") this.fail(critic, status, progress);
@@ -789,6 +1287,7 @@ export class ReviewCriticEvidence {
         critic.submitted = true;
         critic.progressCompleted = true;
         critic.submission = this.adjudication.captureSubmission(data);
+        critic.acceptedOrigins = acceptedOriginDescriptorsFrom(axis, data, this.retainEquivalenceOrigins);
       }
     } else if (status !== "pending" && status !== "running") this.reject("child_status");
     this.complete();
@@ -863,13 +1362,45 @@ export class ReviewCriticEvidence {
   }
 
   /**
+   * Creates the one volatile equivalence batch after the original mandatory
+   * cohort has been accepted. Nothing from the batch is stored on this gate.
+   */
+  requireEquivalenceBatch(snapshot: EquivalenceSnapshot, groups?: readonly EquivalenceGroup[]): ReviewEquivalenceBatch {
+    if (this.failed || !this.initialComplete || !this.settled() || this.equivalenceBatchIssued)
+      throw new ReviewCriticEvidenceError();
+    const batch = new ReviewEquivalenceBatch(snapshot, groups, this.initialCriticIds);
+    this.equivalenceBatchIssued = true;
+    return batch;
+  }
+
+  /**
+   * Reconstructs accepted origins only from descriptor hashes and the surviving
+   * frozen host findings supplied by the caller. Unmatched descriptors drop.
+   */
+  equivalenceOrigins(survivingFindings: readonly EquivalenceFinding[]): readonly EquivalenceOrigin[] {
+    if (!this.retainEquivalenceOrigins || !this.initialComplete || this.failed) return [];
+    const descriptors: EquivalenceOriginDescriptor[] = [];
+    for (const axis of AXES) {
+      const stored = this.critics.get(axis)!.acceptedOrigins;
+      if (stored === null) continue;
+      for (const descriptor of stored) descriptors.push({ ...descriptor });
+    }
+    return reconstructEquivalenceOrigins(descriptors, survivingFindings);
+  }
+
+  /**
    * Canonicalizes a host-approved post-cohort check task call before dispatch.
    * Returns a block result for duplicate/ambiguous task calls.
    */
   canonicalizeTaskArgs(
     toolCallId: string,
     args: unknown,
+    equivalence?: ReviewEquivalenceBatch,
   ): { readonly block: true; readonly reason: string } | undefined {
+    if (equivalence !== undefined) {
+      const result = equivalence.canonicalizeTaskCall(args, this.failed || !this.initialComplete);
+      if (result !== "fallthrough") return result;
+    }
     return this.adjudication.canonicalizeTaskCall(toolCallId, args);
   }
 

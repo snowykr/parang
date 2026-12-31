@@ -40,6 +40,8 @@ export const REVIEW_STEERING_REASONS = [
   "attribution",
   /** A repaired result changed the findings or verdict of an earlier one. */
   "substance",
+  /** Optional post-verification equivalence work was requested from the accepted coordinator. */
+  "equivalence",
 ] as const;
 export type ReviewSteeringReason = (typeof REVIEW_STEERING_REASONS)[number];
 /** Counts only: no message, result text, path or rule detail is retained. */

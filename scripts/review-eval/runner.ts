@@ -47,6 +47,7 @@ import {
   isUndrainedEvaluationError,
   type EvaluationEnvironment,
   type EvaluationModelInput,
+  type EvaluationPolicyMode,
   type EvaluationPolicyTarget,
   type EvaluationPreflightRequest,
   type EvaluationPreflightResponse,
@@ -190,6 +191,12 @@ export interface EvaluationPolicyResult {
   readonly policySha: string;
   readonly checkout: string;
   readonly headSha?: string;
+  /** Git tree digest of the actual checkout; never the runtime policy binding digest. */
+  readonly policyDigest?: string;
+  /** Runtime policy binding digest reported by the actual checkout worker response. */
+  readonly runtimeDigest?: string;
+  /** Fixed build-time review policy mode reported by a mode-capable checkout. */
+  readonly policyMode?: EvaluationPolicyMode;
 }
 
 export interface EvaluationComparisonResult {
@@ -211,6 +218,9 @@ export interface EvaluationPilotResult {
   readonly pilot: true;
   readonly policySha: string;
   readonly policyHeadSha?: string;
+  readonly policyDigest?: string;
+  readonly runtimeDigest?: string;
+  readonly policyMode?: EvaluationPolicyMode;
   readonly fixtureId: string;
   readonly repositoryId: string;
   readonly mergeBaseSha: string;
@@ -360,6 +370,11 @@ function gitStatus(checkout: string): string {
   return gitOutput(checkout, ["status", "--porcelain=v1", "--untracked-files=all"]);
 }
 
+interface PolicyRuntimeIdentity {
+  runtimeDigest?: string;
+  policyMode?: EvaluationPolicyMode;
+}
+
 interface PreparedPolicy {
   readonly policySha: string;
   readonly checkout: string;
@@ -367,6 +382,7 @@ interface PreparedPolicy {
   readonly executionCheckout: string;
   readonly headSha?: string;
   readonly policyDigest?: string;
+  readonly identity: PolicyRuntimeIdentity;
   readonly cleanup?: () => void;
   readonly preserve?: () => void;
 }
@@ -550,6 +566,7 @@ async function preparePolicy(policy: EvaluationPolicyCheckout, label: string): P
     executionCheckout: pinned?.path ?? checkout.path,
     ...(headSha === undefined ? {} : { headSha }),
     ...(policyDigest === undefined ? {} : { policyDigest }),
+    identity: {},
     ...(pinned === undefined
       ? {}
       : {
@@ -967,6 +984,40 @@ function policyTarget(policy: PreparedPolicy): EvaluationPolicyTarget {
   };
 }
 
+function mergeResponsePolicyIdentity(
+  identity: PolicyRuntimeIdentity,
+  response: EvaluationPreflightResponse | EvaluationReviewWorkerResponse,
+): boolean {
+  if (
+    response.runtimeDigest !== undefined &&
+    identity.runtimeDigest !== undefined &&
+    response.runtimeDigest !== identity.runtimeDigest
+  )
+    return false;
+  if (
+    response.policyMode !== undefined &&
+    identity.policyMode !== undefined &&
+    response.policyMode !== identity.policyMode
+  )
+    return false;
+  if (response.runtimeDigest !== undefined) identity.runtimeDigest = response.runtimeDigest;
+  if (response.policyMode !== undefined) identity.policyMode = response.policyMode;
+  return true;
+}
+
+function policyResultOf(policy: PreparedPolicy): EvaluationPolicyResult {
+  return {
+    policySha: policy.policySha,
+    checkout: policy.checkout,
+    ...(policy.headSha === undefined ? {} : { headSha: policy.headSha }),
+    ...(policy.policyDigest === undefined ? {} : { policyDigest: policy.policyDigest }),
+    ...(policy.identity.runtimeDigest === undefined
+      ? {}
+      : { runtimeDigest: policy.identity.runtimeDigest }),
+    ...(policy.identity.policyMode === undefined ? {} : { policyMode: policy.identity.policyMode }),
+  };
+}
+
 function preflightRequestFor(prepared: PreparedEvaluation, policy: PreparedPolicy): EvaluationPreflightRequest {
   return {
     protocol: REVIEW_EVAL_WORKER_PROTOCOL,
@@ -1148,6 +1199,10 @@ async function runPreflight(
         throw new EvaluationCredentialError(`Evaluation policy ${policy.policySha} preflight failed: ${message}`);
       throw new EvaluationConfigurationError(`Evaluation policy ${policy.policySha} preflight failed: ${message}`);
     }
+    if (!mergeResponsePolicyIdentity(policy.identity, parsed))
+      throw new EvaluationConfigurationError(
+        `Evaluation preflight response runtime policy identity is inconsistent for policy ${policy.policySha}`,
+      );
   }
 }
 
@@ -1324,14 +1379,18 @@ async function executePlan(
         results[index] = failedResult(job, "worker_output_invalid", finishedAt - startedAt);
         return;
       }
-      responseConfirmed =
+      const responseMatches =
         parsed.policySha === job.policy.policySha &&
         parsed.fixtureId === job.fixture.modelInput.fixtureId &&
         parsed.repositoryId === job.fixture.repositoryId &&
         parsed.mergeBaseSha === job.fixture.mergeBaseSha;
-      results[index] = responseConfirmed
-        ? mapReviewResponse(job, parsed)
-        : failedResult(job, "worker_response_mismatch", parsed.durationMs);
+      responseConfirmed = responseMatches;
+      const identityMatches =
+        responseMatches && mergeResponsePolicyIdentity(job.policy.identity, parsed);
+      results[index] =
+        responseMatches && identityMatches
+          ? mapReviewResponse(job, parsed)
+          : failedResult(job, "worker_response_mismatch", parsed.durationMs);
       if (parsed.errorCode === EVALUATION_UNDRAINED_ERROR_CODE) {
         preserveOwned = true;
         stop = "undrained";
@@ -1482,16 +1541,8 @@ export async function runReviewEvaluationComparison(
     return {
       schemaVersion: REVIEW_EVAL_RESULT_SCHEMA_VERSION,
       pilot: false,
-      baseline: {
-        policySha: baselinePolicy.policySha,
-        checkout: baselinePolicy.checkout,
-        ...(baselinePolicy.headSha === undefined ? {} : { headSha: baselinePolicy.headSha }),
-      },
-      candidate: {
-        policySha: candidatePolicy.policySha,
-        checkout: candidatePolicy.checkout,
-        ...(candidatePolicy.headSha === undefined ? {} : { headSha: candidatePolicy.headSha }),
-      },
+      baseline: policyResultOf(baselinePolicy),
+      candidate: policyResultOf(candidatePolicy),
       repeats,
       records: recordsOf(results),
       runs: runsOf(results),
@@ -1556,6 +1607,11 @@ export async function runReviewEvaluationPilot(
       pilot: true,
       policySha: policy.policySha,
       ...(policy.headSha === undefined ? {} : { policyHeadSha: policy.headSha }),
+      ...(policy.policyDigest === undefined ? {} : { policyDigest: policy.policyDigest }),
+      ...(policy.identity.runtimeDigest === undefined
+        ? {}
+        : { runtimeDigest: policy.identity.runtimeDigest }),
+      ...(policy.identity.policyMode === undefined ? {} : { policyMode: policy.identity.policyMode }),
       fixtureId: fixture.fixtureId,
       repositoryId: fixture.repositoryId,
       mergeBaseSha: fixture.mergeBaseSha,

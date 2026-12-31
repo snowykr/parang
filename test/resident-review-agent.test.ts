@@ -7984,3 +7984,105 @@ test("restart never blocks on or removes another candidate's FIFO marker", async
     await restarted?.close();
   }
 }, 20_000);
+
+test.skipIf(process.platform !== "linux")(
+  "remote resident forwards its actual execution deadline to the review session with equivalence off",
+  async () => {
+    const f = await fixture(async () => {
+      throw new Error("not used");
+    });
+    await f.close();
+    const { headSha, baseSha, executor, environment } = await localSource(f.root);
+    const validAnalysis = {
+      schemaVersion: 2,
+      headSha,
+      baseSha,
+      verdict: "APPROVED",
+      summary: "Reviewed",
+      findings: [],
+      verification: [],
+      limitations: [],
+      axes: Object.fromEntries(
+        ["A1", "A2", "A3", "A4", "A5", "A6"].map((axis) => [axis, { verdict: "APPROVED", coverage: "fixture" }]),
+      ),
+    };
+    const capturedPath = join(f.root, "session-input.json");
+    const sessionModule = fileURLToPath(new URL("../src/runtime/gjc-review-session.ts", import.meta.url));
+    const script = `
+      import { mock } from 'bun:test';
+      import { writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      const options = JSON.parse(process.env.RESIDENT_OPTIONS);
+      const sessionModule = ${JSON.stringify(sessionModule)};
+      const session = await import(sessionModule);
+      mock.module(sessionModule, () => ({
+        ...session,
+        runGjcReviewSession: async (input) => {
+          writeFileSync(process.env.SESSION_CAPTURE, JSON.stringify({
+            deadlineAt: input.deadlineAt ?? null,
+            policyMode: input.policyMode ?? null,
+          }));
+          input.diagnostics?.retainTerminalAnalysis?.(process.env.ANALYSIS_TEXT);
+          return { stdout: process.env.ANALYSIS_TEXT, stderr: '' };
+        },
+      }));
+      const { acquireNativeFileLock } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/native-child-process.ts", import.meta.url)))});
+      const { createAgentReviewExecutor } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/agent-review-execution.ts", import.meta.url)))});
+      const { ResidentReviewAgent } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/resident-review-agent.ts", import.meta.url)))});
+      const lock = await acquireNativeFileLock(join(options.runtimeRoot, 'native.lock'), 0);
+      const backend = createAgentReviewExecutor({
+        runtimeRoot: options.runtimeRoot,
+        agentId: options.agentId,
+        agentDir: join(options.runtimeRoot, 'provider'),
+        lockFd: lock.fd,
+        ...JSON.parse(process.env.EXECUTOR_OPTIONS),
+      });
+      const resident = new ResidentReviewAgent({ ...options, ...backend, execute: backend.execute });
+      await resident.listen();
+      console.log('ready');
+    `;
+    const child = Bun.spawn([process.execPath, "--eval", script], {
+      stdout: "pipe",
+      stderr: "inherit",
+      env: {
+        ...process.env,
+        ...environment,
+        EXECUTOR_OPTIONS: JSON.stringify(executor),
+        RESIDENT_OPTIONS: JSON.stringify(f.resident.options),
+        ANALYSIS_TEXT: JSON.stringify(validAnalysis),
+        SESSION_CAPTURE: capturedPath,
+      },
+    });
+    cleanups.push(async () => {
+      child.kill("SIGKILL");
+      await child.exited;
+    });
+    const reader = child.stdout.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+    reader.releaseLock();
+    const peer = new Peer(f.resident.socketPath);
+    await peer.next("hello");
+    const baseDescriptor = descriptor();
+    const d = {
+      ...atCommits(baseDescriptor, headSha, baseSha),
+      limits: { ...baseDescriptor.limits, authorizationMs: 60_000 },
+    };
+    const identity = await prepared(peer, d, 15_000);
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+    const started = await peer.next("start_ack", 15_000);
+    expect(started.state).toBe("running");
+    expect(started.executionClock).toBeDefined();
+    const result = await peer.next("result", 15_000);
+    expect(result.result.category).toBe("analysis_completed");
+    const captured = JSON.parse(await readFile(capturedPath, "utf8")) as {
+      readonly deadlineAt: number | null;
+      readonly policyMode: string | null;
+    };
+    expect(captured.policyMode === null || captured.policyMode === "v4/off").toBeTrue();
+    expect(typeof captured.deadlineAt).toBe("number");
+    expect(Number.isSafeInteger(captured.deadlineAt)).toBeTrue();
+    expect(captured.deadlineAt!).toBeGreaterThan(0);
+    expect(captured.deadlineAt!).toBeLessThanOrEqual(started.executionClock!.deadlineMs);
+  },
+  60_000,
+);

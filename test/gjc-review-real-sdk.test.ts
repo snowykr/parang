@@ -6,6 +6,18 @@ import { fileURLToPath } from "node:url";
 import { attributionWitnessDigest } from "../src/review/attribution.js";
 import { parseReviewExecutionDiagnostics } from "../src/runtime/gjc-review-diagnostics.js";
 import {
+  buildEquivalenceGroups,
+  collectEquivalenceOrigins,
+  type EquivalenceAcceptedSubmission,
+  type EquivalenceFinding,
+  type EquivalenceFreshProof,
+  type EquivalenceSnapshot,
+  freezeEquivalenceSnapshot,
+  matchEquivalenceOrigins,
+  selectEquivalencePlan,
+} from "../src/runtime/gjc-review-equivalence.js";
+import { EQUIVALENCE_CUTOFF_RESERVE_MS } from "../src/runtime/gjc-review-equivalence-finalize.js";
+import {
   REVIEW_CRITIC_FAILURE_CAUSES,
   REVIEW_PROVIDER_FAILURE_CLASSES,
   type ReviewCriticFailureCause,
@@ -13,10 +25,11 @@ import {
   type ReviewCriticRejection,
   type ReviewTaskRefusal,
 } from "../src/runtime/gjc-review-evidence.js";
-import { REVIEW_CONFIG_EXIT_CODE } from "../src/runtime/gjc-review-policy.js";
+import { type GjcReviewPolicyMode, REVIEW_CONFIG_EXIT_CODE } from "../src/runtime/gjc-review-policy.js";
 import { GJC_REVIEW_CRITIC } from "../src/runtime/gjc-review-session.js";
 import {
   emptySteeringSummary,
+  REVIEW_STEERING_TURN_LIMIT,
   type ReviewSteeringReason,
   type ReviewSteeringSummary,
 } from "../src/runtime/gjc-review-steering.js";
@@ -130,6 +143,16 @@ type Axis = (typeof AXES)[number];
 type CriticReply = Turn | Response | Promise<Turn | Response>;
 /** Answers one critic request; `call` counts that critic's requests from 0. */
 type Critic = (axis: Axis, toolResults: string[], call: number, user?: string) => CriticReply;
+/** Answers a fresh optional equivalence critic identified by its `equivalence-v1` marker. */
+type EquivalenceCritic = (toolResults: string[], call: number, user: string) => CriticReply;
+type CoordinatorContext = {
+  readonly users: readonly string[];
+  readonly toolResults: readonly string[];
+  readonly steering: readonly string[];
+  readonly commits: { readonly head: string; readonly base: string };
+};
+/** A static coordinator turn, or one derived from the request it answers. */
+type CoordinatorTurn = Turn | ((context: CoordinatorContext) => Turn | Promise<Turn>);
 const submit = (data: unknown): Turn => ({ tools: [{ name: "yield", arguments: { result: { data } } }] });
 const submitted: Turn = { text: "Submitted." };
 /** Every critic submits through `yield` on its first request. */
@@ -405,13 +428,15 @@ function scriptedRequest(protocol: Protocol, body: Record<string, unknown>) {
  * chat-completions chunks or codex Responses events.
  */
 function startScriptedModel(
-  coordinator: Turn[],
+  coordinator: CoordinatorTurn[],
   critic: Critic = yieldingCritic,
   commits: { head: string; base: string } = { head: HEAD, base: BASE },
   protocol: Protocol = "completions",
+  equivalenceCritic?: EquivalenceCritic,
 ) {
   const requests: Array<{
     critic: boolean;
+    equivalence?: true;
     task?: ReturnType<typeof taskWire>;
     preview?: ReturnType<typeof previewWire>;
     axis?: Axis;
@@ -422,6 +447,7 @@ function startScriptedModel(
     steering: string[];
   }> = [];
   const criticCalls = new Map<Axis, number>();
+  let equivalenceCalls = 0;
   let calls = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -435,13 +461,15 @@ function startScriptedModel(
       const { system, users, toolResults } = scriptedRequest(protocol, body);
       const isCritic = system.includes("You are Critic");
       const user = users.join("\n");
-      const axis = isCritic ? AXES.find((id) => user.includes(`Review axis ${id}.`)) : undefined;
+      const equivalence = isCritic && user.includes("equivalence-v1");
+      const axis = isCritic && !equivalence ? AXES.find((id) => user.includes(`Review axis ${id}.`)) : undefined;
       // Follow-up user messages the review process sent this coordinator.
       const steering = isCritic ? [] : users.filter((value) => value.startsWith("[Parang review host]"));
       const task = !isCritic && protocol === "codex" ? taskWire(body.tools) : undefined;
       const preview = previewWire(body.tools);
       requests.push({
         critic: isCritic,
+        ...(equivalence ? { equivalence: true as const } : {}),
         ...(axis && { axis }),
         ...(task && { task }),
         ...(preview && { preview }),
@@ -451,14 +479,20 @@ function startScriptedModel(
         toolResults,
         steering,
       });
-      if (isCritic && !axis) throw new Error("Critic request without its axis");
+      if (isCritic && !axis && !equivalence) throw new Error("Critic request without its axis");
       let turn: CriticReply;
-      if (axis) {
+      if (equivalence) {
+        if (!equivalenceCritic) throw new Error("Unexpected equivalence critic request");
+        turn = equivalenceCritic(toolResults, equivalenceCalls++, user);
+      } else if (axis) {
         const call = criticCalls.get(axis) ?? 0;
         criticCalls.set(axis, call + 1);
         turn = critic(axis, toolResults, call, user);
         // A steering message advances the script like a tool result does.
-      } else turn = coordinator[toolResults.length + steering.length] ?? final;
+      } else {
+        const planned = coordinator[toolResults.length + steering.length] ?? final;
+        turn = typeof planned === "function" ? await planned({ users, toolResults, steering, commits }) : planned;
+      }
       turn = await turn;
       if (turn instanceof Response) return turn;
       if (protocol === "codex")
@@ -538,11 +572,23 @@ interface RunOptions {
     readonly base?: Readonly<Record<string, string>>;
     readonly head?: Readonly<Record<string, string>>;
   };
+  /** Policy mode delivered to the review process through PARANG_REVIEW_POLICY_MODE. */
+  readonly policyMode?: GjcReviewPolicyMode;
+  /** Host global deadline epoch ms; omit or pass null to leave PARANG_REVIEW_DEADLINE_AT_MS unset. */
+  readonly deadlineAt?: number | null;
+  /** Host global deadline measured from process spawn after this run holds a slot; overrides deadlineAt. */
+  readonly deadlineInMs?: number;
+  /** SIGTERM guard after the host deadline so a failed cutoff cannot hang the test. */
+  readonly deadlineGuardMs?: number;
+  /** Receives the absolute deadline applied to this run, or null when none was passed. */
+  readonly onDeadline?: (deadlineAt: number | null) => void;
+  /** Answers fresh post-verification equivalence critics identified by their `equivalence-v1` marker. */
+  readonly equivalenceCritic?: EquivalenceCritic;
 }
 
 /** `terminate` sends SIGTERM to the review process once it holds for the requests so far. */
 async function runRealReview(
-  coordinator: Turn[],
+  coordinator: CoordinatorTurn[],
   critic?: Critic,
   terminate?: (requests: ReturnType<typeof startScriptedModel>["requests"]) => boolean,
   preset = "scripted-review",
@@ -557,7 +603,7 @@ async function runRealReview(
 }
 
 async function runRealReviewInSlot(
-  coordinator: Turn[],
+  coordinator: CoordinatorTurn[],
   critic?: Critic,
   terminate?: (requests: ReturnType<typeof startScriptedModel>["requests"]) => boolean,
   preset = "scripted-review",
@@ -595,12 +641,20 @@ async function runRealReviewInSlot(
   });
   const resolve = (value: string) => value.replaceAll(HEAD, head).replaceAll(BASE, base);
   const protocol = options.protocol ?? "completions";
-  const { server, requests } = startScriptedModel(coordinator, critic, { head, base }, protocol);
+  const { server, requests } = startScriptedModel(
+    coordinator,
+    critic,
+    { head, base },
+    protocol,
+    options.equivalenceCritic,
+  );
   const terminalResults: string[] = [];
   let handedOffAt: number | undefined;
+  let handedOffAtWall: number | undefined;
   const handoff = await startReviewTerminalHandoff(
     (value) => {
       handedOffAt ??= performance.now();
+      handedOffAtWall ??= Date.now();
       terminalResults.push(value);
     },
     () => {
@@ -658,12 +712,16 @@ async function runRealReviewInSlot(
       ),
     );
     const childEnv = { ...process.env };
+    delete childEnv.PARANG_REVIEW_DEADLINE_AT_MS;
     if (options.strictToolSchemas) {
       delete childEnv.PI_NO_INTENT;
       delete childEnv.GJC_NO_INTENT;
       delete childEnv.GJC_NO_STRICT;
       delete childEnv.PI_NO_STRICT;
     }
+    const deadlineAt =
+      options.deadlineInMs !== undefined ? Date.now() + options.deadlineInMs : (options.deadlineAt ?? null);
+    options.onDeadline?.(deadlineAt);
     const child = Bun.spawn([process.execPath, processModule, preset, checkout, attributionMetadata], {
       cwd: checkout,
       env: {
@@ -672,6 +730,8 @@ async function runRealReviewInSlot(
         GJC_CODING_AGENT_DIR: agentDir,
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
+        ...(options.policyMode === undefined ? {} : { PARANG_REVIEW_POLICY_MODE: options.policyMode }),
+        ...(deadlineAt === null ? {} : { PARANG_REVIEW_DEADLINE_AT_MS: String(deadlineAt) }),
         PARANG_REVIEW_DIAGNOSTIC_PATH: evidence,
         PARANG_REVIEW_TERMINAL_SOCKET: handoff.path,
         ...(options.watchdog === undefined
@@ -706,18 +766,29 @@ async function runRealReviewInSlot(
           }
         })()
       : undefined;
-    let watching = terminate !== undefined;
-    if (terminate)
+    const deadlineGuardMs = options.deadlineGuardMs;
+    let guardTripped = false;
+    let watching = terminate !== undefined || deadlineGuardMs !== undefined;
+    if (watching)
       void (async () => {
-        while (watching && !terminate(requests)) await Bun.sleep(50);
-        if (watching) child.kill("SIGTERM");
+        while (watching) {
+          if (terminate?.(requests)) break;
+          if (deadlineGuardMs !== undefined && deadlineAt !== null && Date.now() > deadlineAt + deadlineGuardMs) {
+            guardTripped = true;
+            break;
+          }
+          await Bun.sleep(50);
+        }
+        if (watching) child.kill(guardTripped ? "SIGKILL" : "SIGTERM");
       })();
     let exitedAt = 0;
+    let exitedAtWall = 0;
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
       child.exited.then((code) => {
         exitedAt = performance.now();
+        exitedAtWall = Date.now();
         return code;
       }),
     ]);
@@ -729,7 +800,21 @@ async function runRealReviewInSlot(
     const survivors = await processesUnder(root);
     /** Milliseconds from the host retaining the result to the review process exiting. */
     const exitAfterHandoffMs = handedOffAt === undefined ? undefined : exitedAt - handedOffAt;
-    return { stdout, stderr, exitCode, snapshot, terminalResults, requests, resolve, exitAfterHandoffMs, survivors };
+    return {
+      stdout,
+      stderr,
+      exitCode,
+      snapshot,
+      terminalResults,
+      requests,
+      resolve,
+      exitAfterHandoffMs,
+      survivors,
+      deadlineAt,
+      guardTripped,
+      handedOffAtWall,
+      exitedAtWall,
+    };
   } finally {
     await handoff.close();
     server.stop(true);
@@ -5004,6 +5089,79 @@ function expectPreviewAdvertising(result: RealReview) {
   return coordinator;
 }
 
+// #442 mixed preview: the first draft matches both candidate keys while the
+// second matches only the citation, so each key reports its zero-based draft
+// positions without echoing any draft text.
+const previewMixedDraft: Finding[] = [
+  finding("  return a - b;", {
+    title: "Add subtracts",
+    explanation: "Mixed preview first draft explanation marker.",
+    action: "Apply the first mixed preview action marker.",
+  }),
+  finding("  return a - b;", {
+    title: "Mixed preview second draft title marker",
+    explanation: "Mixed preview second draft explanation marker.",
+    action: "Apply the second mixed preview action marker.",
+  }),
+];
+const previewMixedCall: Turn = {
+  tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify(previewMixedDraft) } }],
+};
+
+// #442 single synthetic union: the draft takes its title from one independent
+// candidate and its citation from another, so neither candidate has an owner
+// and both stay on the existing omission/countercheck path.
+const previewUnionCandidateA = finding("  return a - b;", {
+  axes: ["A1"],
+  title: "First independent cause for the union draft",
+  explanation: "The first cause reports the subtraction defect.",
+  action: "Fix the first independent cause.",
+});
+const previewUnionCandidateB = finding("export function add(a: number, b: number) {", {
+  axes: ["A2"],
+  title: "Second independent cause for the union draft",
+  explanation: "The second cause reports the changed function contract.",
+  action: "Fix the second independent cause.",
+  evidence: {
+    revision: "head",
+    path: "src/app.ts",
+    startLine: 1,
+    endLine: 1,
+    quote: "export function add(a: number, b: number) {",
+  },
+  attribution: {
+    trigger: "A caller invokes add expecting both arguments to be combined.",
+    before: "The function returned the sum before this change.",
+    after: "The function signature states the subtraction contract after this change.",
+    causalPath: "The changed function declaration exposes the subtraction contract.",
+    anchors: [
+      {
+        revision: "head",
+        path: "src/app.ts",
+        startLine: 1,
+        endLine: 1,
+        quote: "export function add(a: number, b: number) {",
+      },
+    ],
+  },
+});
+const previewUnionDraft: Finding = {
+  ...previewUnionCandidateB,
+  title: previewUnionCandidateA.title,
+  explanation: "A single synthetic union draft combines the first and second causes.",
+  action: "Resolve both reported causes with one change.",
+  axes: ["A1", "A2"],
+};
+const previewUnionCall: Turn = {
+  tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify([previewUnionDraft]) } }],
+};
+const previewUnionAnalysis = analysis([previewUnionDraft]);
+const previewUnionCritic: Critic = (axis, toolResults) => {
+  if (toolResults.length > 0) return submitted;
+  const findings = axis === "A1" ? [previewUnionCandidateA] : axis === "A2" ? [previewUnionCandidateB] : [];
+  return submit({ findings, coverage: { [axis]: "Scripted." }, limitations: [] });
+};
+
 for (const protocol of ["completions", "codex"] as const) {
   test.concurrent(
     `#442 preview (${protocol}): the coordinator previews an unowned citation collision without source text and the canonical candidate still succeeds`,
@@ -5053,6 +5211,104 @@ for (const protocol of ["completions", "codex"] as const) {
       expect(result.snapshot.adjudicationDetail).toEqual({ titleOnly: false, citationOnly: true, mixed: false });
       expectPreviewAdvertising(result);
       expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: true });
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): a mixed collision reports zero-based draft key positions without draft text and stays rejected`,
+    async () => {
+      const conflicting = analysis(previewMixedDraft);
+      const result = await runPreviewReview(conflicting, protocol, previewMixedCall);
+      expectFailed(result, "Review candidate adjudication is incomplete or invalid", steered());
+      expect(result.snapshot.adjudication).toEqual({
+        overflow: false,
+        exact: false,
+        logical: false,
+        multiKey: true,
+        sameTitle: false,
+        missing: 0,
+        restoration: null,
+      });
+      expect(result.snapshot.adjudicationDetail).toEqual({ titleOnly: false, citationOnly: false, mixed: true });
+      const coordinator = expectPreviewAvailability(result);
+      const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+      expect(previewResponse).toBe(
+        ["Review preview only; final validation required.", "A2:1 conflict=mixed title=[0] citation=[0,1]"].join("\n"),
+      );
+      for (const forbidden of [
+        previewMixedDraft[0]!.title,
+        previewMixedDraft[0]!.explanation,
+        previewMixedDraft[0]!.action,
+        previewMixedDraft[1]!.title,
+        previewMixedDraft[1]!.explanation,
+        previewMixedDraft[1]!.action,
+        "src/app.ts",
+        "return a - b",
+      ])
+        expect(previewResponse).not.toContain(forbidden);
+      expect(previewResponse).not.toContain("add subtracts");
+      expect(/[a-f0-9]{64}/i.test(previewResponse)).toBe(false);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: true });
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): a single synthetic union draft is omitted and rejected by required counterchecks, not mixed`,
+    async () => {
+      const result = await runRealReview(
+        [initialTask, awaitCritics, previewUnionCall, { text: previewUnionAnalysis }, { text: previewUnionAnalysis }],
+        previewUnionCritic,
+        undefined,
+        undefined,
+        { protocol },
+      );
+      expectFailed(
+        result,
+        "Review candidate adjudication is incomplete or invalid",
+        steered({ adjudication: 1 }, "adjudication"),
+      );
+      expect(result.snapshot.adjudication).toEqual({
+        overflow: false,
+        exact: false,
+        logical: false,
+        multiKey: false,
+        sameTitle: false,
+        missing: 2,
+        restoration: null,
+      });
+      expect(Object.hasOwn(result.snapshot, "adjudicationDetail")).toBeFalse();
+      const coordinator = result.requests.filter((request) => !request.critic);
+      expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3, 3]);
+      const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+      expect(previewResponse).toBe(
+        ["Review preview only; final validation required.", "A1:1 omitted", "A2:1 omitted"].join("\n"),
+      );
+      for (const forbidden of [
+        previewUnionDraft.title,
+        previewUnionDraft.explanation,
+        previewUnionDraft.action,
+        previewUnionCandidateA.title,
+        previewUnionCandidateB.title,
+        "src/app.ts",
+        "return a - b",
+        "export function add",
+      ])
+        expect(previewResponse).not.toContain(forbidden);
+      const [message] = steeringSent(result);
+      expect(message).toContain(
+        "Consequential critic candidate(s) A1:1, A2:1 were dismissed or downgraded without a completed independent countercheck.",
+      );
+      expect(message).toContain(
+        "Host ledger: A1:1 axes=A1 severity=P1 blocking=true ADD; A2:1 axes=A2 severity=P1 blocking=true ADD.",
+      );
+      expect(message).toContain(
+        "Only a refuted countercheck permits dismissal or downgrade; unresolved permits neither dismissal nor restoration.",
+      );
+      expect(message).not.toContain("mixed");
+      expect(message).not.toContain("conflict=");
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: false });
     },
     RUN_TIMEOUT,
   );
@@ -5928,6 +6184,657 @@ test.concurrent(
     expect(retained.findings).toHaveLength(REPRESENTATIVE_FINDING_COUNT);
     expect(retained.findings).toEqual(findings);
     expect(retained.findings[0]?.attribution.causalPath).toContain(HIGH_FINDING_RECEIPT_SENTINEL);
+  },
+  RUN_TIMEOUT,
+);
+
+// Optional equivalence-v1 work: the host freezes the accepted original result, asks the coordinator
+// to run at most one fresh pair batch, and replaces a group only when every pair proof confirms the
+// exact frozen snapshot and the coordinator resubmits the model's original response unchanged.
+const EQUIVALENCE_QUOTE = "  return a - b;";
+const EQUIVALENCE_CITATION = {
+  revision: "head",
+  path: "src/app.ts",
+  startLine: 2,
+  endLine: 2,
+  quote: EQUIVALENCE_QUOTE,
+} as const;
+type EquivalenceSubmission = { readonly axis: "A1" | "A2" | "A3"; readonly finding: Finding };
+
+function axisDistinctFinding(axis: "A1" | "A2" | "A3", label: string, overrides: Partial<Finding> = {}): Finding {
+  return finding(EQUIVALENCE_QUOTE, {
+    title: `add returns the wrong result (${label})`,
+    explanation: `The ${label} critic observes that add returns the difference of its arguments.`,
+    action: `Restore addition in add (${label}).`,
+    axes: [axis],
+    ...overrides,
+  });
+}
+
+function threeAxisEquivalentGroup(severity: "P1" | "P2") {
+  const blocking = severity === "P1";
+  const f1 = axisDistinctFinding("A1", "first", { severity, blocking });
+  const f2 = axisDistinctFinding("A2", "second", { severity, blocking });
+  const f3 = axisDistinctFinding("A3", "third", { severity, blocking });
+  const findings = [f1, f2, f3];
+  const submissions: readonly EquivalenceSubmission[] = [
+    { axis: "A1", finding: f1 },
+    { axis: "A2", finding: f2 },
+    { axis: "A3", finding: f3 },
+  ];
+  return { f1, f2, f3, findings, submissions, original: analysis(findings) };
+}
+
+function submittedFindingsCritic(submissions: readonly EquivalenceSubmission[]): Critic {
+  const byAxis = new Map<Axis, Finding>();
+  for (const submission of submissions) byAxis.set(submission.axis, submission.finding);
+  return (axis, toolResults, call, user) => {
+    const candidate = byAxis.get(axis);
+    if (!candidate) return yieldingCritic(axis, toolResults, call, user);
+    return toolResults.length === 0
+      ? submit({ findings: [candidate], coverage: { [axis]: "Scripted." }, limitations: [] })
+      : submitted;
+  };
+}
+
+function equivalenceSnapshotFor(
+  commits: { readonly head: string; readonly base: string },
+  findings: readonly Finding[],
+  submissions: readonly EquivalenceSubmission[],
+  original: string,
+): EquivalenceSnapshot {
+  const origins = collectEquivalenceOrigins(
+    submissions.map((submission) => ({
+      axis: submission.axis as EquivalenceAcceptedSubmission["axis"],
+      findings: [submission.finding as unknown as EquivalenceFinding],
+    })),
+  );
+  const hostFindings = findings as unknown as readonly EquivalenceFinding[];
+  const match = matchEquivalenceOrigins(origins, hostFindings);
+  const grouping = buildEquivalenceGroups(match.candidates);
+  const plan = selectEquivalencePlan(grouping.groups, { remainingSteeringTurns: REVIEW_STEERING_TURN_LIMIT });
+  return freezeEquivalenceSnapshot({
+    headSha: commits.head,
+    baseSha: commits.base,
+    hostFindings,
+    origins,
+    groups: grouping.groups,
+    plan,
+    modelText: original.replaceAll(HEAD, commits.head).replaceAll(BASE, commits.base),
+  });
+}
+
+function equivalenceBatchTurn(assignments: readonly string[]): Turn {
+  return {
+    tools: [
+      {
+        name: "task",
+        arguments: {
+          agent: "critic",
+          tasks: assignments.map((assignment, index) => ({
+            id: `EQ${index + 1}`,
+            description: `EQ${index + 1}`,
+            assignment,
+            inheritContext: "none",
+          })),
+        },
+      },
+    ],
+  };
+}
+
+type EquivalenceChildIdentifiers = {
+  readonly snapshotDigest: string;
+  readonly pairId: string;
+  readonly assignment: string;
+};
+
+function steeringAssignments(message: string): string[] {
+  return [...message.matchAll(/\bassignment=([0-9a-f]{64})\b/g)].map((match) => match[1]!);
+}
+
+function equivalenceChildIdentifiers(user: string): EquivalenceChildIdentifiers | undefined {
+  for (const line of user.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start < 0 || end <= start) continue;
+    try {
+      const value = JSON.parse(trimmed.slice(start, end + 1)) as Record<string, unknown>;
+      if (
+        typeof value.snapshotDigest === "string" &&
+        typeof value.pairId === "string" &&
+        typeof value.assignment === "string"
+      ) {
+        return { snapshotDigest: value.snapshotDigest, pairId: value.pairId, assignment: value.assignment };
+      }
+    } catch {}
+  }
+  return undefined;
+}
+
+function equivalenceProof(identifiers: EquivalenceChildIdentifiers): EquivalenceFreshProof {
+  return {
+    snapshotDigest: identifiers.snapshotDigest,
+    pairId: identifiers.pairId,
+    assignment: identifiers.assignment,
+    sameRootCause: true,
+    sameImpact: true,
+    sameFix: true,
+    preservesClaims: true,
+    evidence: [EQUIVALENCE_CITATION],
+  };
+}
+
+type EquivalenceGroupRun = {
+  readonly result: RealReview;
+  readonly snapshot: EquivalenceSnapshot;
+  readonly sentAssignments: readonly string[];
+  readonly childIdentifiers: readonly EquivalenceChildIdentifiers[];
+};
+
+type EquivalenceGroupRunInput = {
+  readonly findings: readonly Finding[];
+  readonly submissions: readonly EquivalenceSubmission[];
+  readonly original: string;
+  readonly resubmission?: string;
+  /** null omits PARANG_REVIEW_DEADLINE_AT_MS; undefined uses a valid real future deadline. */
+  readonly deadlineAt?: number | null;
+  /** Host deadline in milliseconds from process spawn after slot wait; overrides deadlineAt. */
+  readonly deadlineInMs?: number;
+  /** SIGTERM guard after the host deadline so a failed cutoff cannot hang the test. */
+  readonly deadlineGuardMs?: number;
+  /** Holds a selected equivalence child or the coordinator follow-up response silent past the local cutoff. */
+  readonly stall?: "child" | "coordinator-followup";
+  readonly proofFor: (identifiers: EquivalenceChildIdentifiers) => EquivalenceFreshProof | null;
+};
+
+const EQUIVALENCE_RUN_DEADLINE_MS = 600_000;
+const EQUIVALENCE_CUTOFF_DEADLINE_MS = 30_000;
+const EQUIVALENCE_CUTOFF_GUARD_MS = 3_000;
+const EQUIVALENCE_LATE_RESPONSE_MS = 1_500;
+
+/** Holds a scripted answer silent through the local cutoff, then releases it late. */
+function holdPastLocalCutoff(deadlineAt: number) {
+  const cutoffAt = deadlineAt - EQUIVALENCE_CUTOFF_RESERVE_MS;
+  let release!: () => void;
+  let released = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const finish = () => {
+    if (released) return;
+    released = true;
+    if (timer !== undefined) clearTimeout(timer);
+    release();
+  };
+  return {
+    release: finish,
+    async wait(): Promise<void> {
+      if (!released && timer === undefined) {
+        timer = setTimeout(finish, Math.max(0, cutoffAt + EQUIVALENCE_LATE_RESPONSE_MS - Date.now()));
+      }
+      await held;
+    },
+  };
+}
+
+async function runEquivalenceGroup(input: EquivalenceGroupRunInput): Promise<EquivalenceGroupRun> {
+  let sentAssignments: string[] = [];
+  const childIdentifiers: EquivalenceChildIdentifiers[] = [];
+  let runDeadlineAt: number | null = null;
+  let cutoffHold: ReturnType<typeof holdPastLocalCutoff> | undefined;
+  const stallPastCutoff = () => {
+    if (runDeadlineAt === null) throw new Error("A stalled equivalence run requires a host deadline");
+    cutoffHold ??= holdPastLocalCutoff(runDeadlineAt);
+    return cutoffHold;
+  };
+  const coordinator: CoordinatorTurn[] = [
+    initialTask,
+    awaitCritics,
+    { text: input.original },
+    ({ steering }) => {
+      sentAssignments = steeringAssignments(steering.at(-1) ?? "");
+      if (sentAssignments.length !== 2) return { text: input.original };
+      return equivalenceBatchTurn(sentAssignments);
+    },
+    awaitCritics,
+    async () => {
+      if (input.stall === "coordinator-followup") await stallPastCutoff().wait();
+      return { text: input.resubmission ?? input.original };
+    },
+  ];
+  const equivalenceCritic: EquivalenceCritic = (toolResults, _call, user) => {
+    if (toolResults.length > 0) return submitted;
+    const identifiers = equivalenceChildIdentifiers(user);
+    if (!identifiers) {
+      return submit({
+        findings: [],
+        coverage: { equivalence: "Missing equivalence identifiers." },
+        limitations: [],
+      });
+    }
+    childIdentifiers.push(identifiers);
+    const reply = () => {
+      const proof = input.proofFor(identifiers);
+      if (proof === null) {
+        return submit({
+          findings: [],
+          coverage: { equivalence: "No equivalence proof was submitted." },
+          limitations: [],
+        });
+      }
+      return submit({
+        findings: [],
+        coverage: { equivalence: "Verified the frozen equivalence pair." },
+        limitations: [],
+        equivalence: proof,
+      });
+    };
+    if (input.stall === "child" && identifiers.pairId.endsWith(":1")) return stallPastCutoff().wait().then(reply);
+    return reply();
+  };
+  const result = await runRealReview(coordinator, submittedFindingsCritic(input.submissions), undefined, undefined, {
+    policyMode: "v4/equivalence-v1",
+    ...(input.deadlineInMs === undefined
+      ? { deadlineAt: input.deadlineAt === undefined ? Date.now() + EQUIVALENCE_RUN_DEADLINE_MS : input.deadlineAt }
+      : { deadlineInMs: input.deadlineInMs }),
+    ...(input.deadlineGuardMs === undefined ? {} : { deadlineGuardMs: input.deadlineGuardMs }),
+    onDeadline: (value) => {
+      runDeadlineAt = value;
+    },
+    equivalenceCritic,
+  }).finally(() => cutoffHold?.release());
+  const commits = { head: result.resolve(HEAD), base: result.resolve(BASE) };
+  const snapshot = equivalenceSnapshotFor(commits, input.findings, input.submissions, result.resolve(input.original));
+  return { result, snapshot, sentAssignments, childIdentifiers };
+}
+
+function equivalenceSteered(turns = 1): ReviewSteeringSummary {
+  const base = emptySteeringSummary();
+  return {
+    turns,
+    byReason: { ...base.byReason, equivalence: turns } as ReviewSteeringSummary["byReason"],
+    unresolved: null,
+  };
+}
+
+function expectEquivalenceSteering(run: EquivalenceGroupRun): void {
+  const { result, snapshot, sentAssignments } = run;
+  const messages = steeringSent(result);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toContain("equivalence-v1");
+  expect(sentAssignments).toHaveLength(2);
+  expect(new Set(sentAssignments).size).toBe(2);
+  expect([...sentAssignments].sort()).toEqual(snapshot.pairs.map((pair) => pair.assignment).sort());
+  for (const pair of snapshot.pairs) {
+    expect(messages[0]).toContain(`assignment=${pair.assignment}`);
+  }
+}
+
+function expectFreshEquivalenceChildren(run: EquivalenceGroupRun): void {
+  const { result, snapshot, sentAssignments, childIdentifiers } = run;
+  expect(childIdentifiers).toHaveLength(2);
+  const expectedPairs = new Map(snapshot.pairs.map((pair) => [pair.pairId, pair] as const));
+  const seenPairs = new Set<string>();
+  for (const identifiers of childIdentifiers) {
+    expect(identifiers.snapshotDigest).toBe(snapshot.snapshotDigest);
+    const pair = expectedPairs.get(identifiers.pairId);
+    expect(pair).toBeDefined();
+    expect(identifiers.assignment).toBe(pair!.assignment);
+    expect(sentAssignments).toContain(identifiers.assignment);
+    seenPairs.add(identifiers.pairId);
+  }
+  expect([...seenPairs].sort()).toEqual(snapshot.pairs.map((pair) => pair.pairId).sort());
+  const children = result.requests.filter((request) => request.equivalence);
+  expect(children).toHaveLength(2);
+  for (const request of children) {
+    expectNoInheritedContext(request);
+    expect(request.system).toContain("You are Critic");
+    const user = request.users.join("\n");
+    expect(user).toContain("equivalence-v1");
+    const identifiers = equivalenceChildIdentifiers(user);
+    expect(identifiers).toBeDefined();
+    expect(user).toContain(identifiers!.snapshotDigest);
+    expect(user).toContain(identifiers!.pairId);
+    expect(user).toContain(identifiers!.assignment);
+  }
+}
+
+function synthesizedEquivalenceFinding(findings: readonly Finding[]): Finding {
+  const first = findings[0]!;
+  const unique = (values: readonly string[]) => [...new Set(values)];
+  return {
+    severity: first.severity,
+    title: unique(findings.map((finding) => finding.title)).join(" / "),
+    explanation: unique(findings.map((finding) => finding.explanation)).join("\n\n"),
+    action: unique(findings.map((finding) => finding.action)).join("\n"),
+    blocking: first.blocking,
+    axes: [...new Set(findings.flatMap((finding) => finding.axes))].sort(),
+    evidence: first.evidence,
+    attribution: first.attribution,
+  };
+}
+
+function expectEquivalenceReplacement(
+  run: EquivalenceGroupRun,
+  synthesized: Finding,
+  verdict: "APPROVED" | "CHANGES_REQUESTED",
+  changedAxes: readonly string[],
+): void {
+  const { result } = run;
+  expect(result.stderr).toBe("");
+  expect(result.exitCode).toBe(0);
+  expect(result.terminalResults).toHaveLength(1);
+  expect(result.terminalResults[0]).toBe(result.stdout);
+  const output = JSON.parse(result.stdout) as {
+    schemaVersion: number;
+    headSha: string;
+    baseSha: string;
+    verdict: string;
+    findings: Finding[];
+    axes: Record<string, { readonly verdict: string; readonly coverage: string }>;
+  };
+  expect(output.schemaVersion).toBe(2);
+  expect(output.headSha).toBe(result.resolve(HEAD));
+  expect(output.baseSha).toBe(result.resolve(BASE));
+  expect(output.verdict).toBe(verdict);
+  expect(output.findings).toEqual([synthesized]);
+  expect(Object.hasOwn(output.findings[0]!, "hostConfirmation")).toBeFalse();
+  for (const axis of AXES) {
+    const entry = output.axes[axis];
+    expect(entry?.verdict).toBe(changedAxes.includes(axis) ? "CHANGES_REQUESTED" : "APPROVED");
+    expect(entry?.coverage.trim().length ?? 0).toBeGreaterThan(0);
+  }
+  expect(result.snapshot.outcome).toBe("completed");
+  expect(result.snapshot.steering).toEqual(equivalenceSteered());
+  expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+  expect(result.requests.filter((request) => request.critic)).toHaveLength(8);
+  expect(result.requests.filter((request) => request.equivalence)).toHaveLength(2);
+  expectEquivalenceSteering(run);
+  expectFreshEquivalenceChildren(run);
+}
+
+function expectEquivalenceSkipped(run: EquivalenceGroupRun, original: string): void {
+  const { result } = run;
+  expect(result.stderr).toBe("");
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toBe(result.resolve(original));
+  expect(result.terminalResults).toEqual([result.resolve(original)]);
+  expect(result.snapshot.outcome).toBe("completed");
+  expect(result.snapshot.steering).toEqual(steered());
+  expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+  expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
+  expect(result.requests.filter((request) => request.equivalence)).toHaveLength(0);
+  expect(steeringSent(result)).toEqual([]);
+  expect(run.sentAssignments).toEqual([]);
+  expect(run.childIdentifiers).toEqual([]);
+}
+
+function expectEquivalenceOriginalFallback(run: EquivalenceGroupRun, original: string, changed?: string): void {
+  const { result } = run;
+  expect(result.stderr).toBe("");
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toBe(result.resolve(original));
+  if (changed !== undefined) expect(result.stdout).not.toBe(result.resolve(changed));
+  expect(result.terminalResults).toEqual([result.resolve(original)]);
+  expect(result.snapshot.outcome).toBe("completed");
+  expect(result.snapshot.steering).toEqual(equivalenceSteered());
+  expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+  expect(result.requests.filter((request) => request.critic)).toHaveLength(8);
+  expect(result.requests.filter((request) => request.equivalence)).toHaveLength(2);
+  expectEquivalenceSteering(run);
+  expectFreshEquivalenceChildren(run);
+}
+
+function expectEquivalenceCutoff(run: EquivalenceGroupRun, original: string): void {
+  expectEquivalenceOriginalFallback(run, original);
+  expect(run.result.guardTripped).toBeFalse();
+  expect(run.result.deadlineAt).not.toBeNull();
+  expect(run.result.handedOffAtWall).toBeDefined();
+  expect(run.result.handedOffAtWall!).toBeLessThan(run.result.deadlineAt!);
+  expect(run.result.exitedAtWall).toBeLessThan(run.result.deadlineAt!);
+  expect(run.result.snapshot.equivalence).toMatchObject({
+    requested: 2,
+    cutoff: 1,
+    fallback: 1,
+    unintegrated: 1,
+    confirmed: 0,
+    integrated: 0,
+    rejected: 0,
+  });
+}
+
+test.concurrent(
+  "#equiv-sdk: v4/equivalence-v1 confirms two fresh pairs and replaces a 3-axis group with the axis union",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    const synthesized = synthesizedEquivalenceFinding(findings);
+    expectEquivalenceReplacement(run, synthesized, "CHANGES_REQUESTED", ["A1", "A2", "A3"]);
+    const children = run.result.requests.filter((request) => request.equivalence);
+    for (const request of children) {
+      const user = request.users.join("\n");
+      const identifiers = equivalenceChildIdentifiers(user);
+      expect(identifiers).toBeDefined();
+      const pair = run.snapshot.pairs.find((entry) => entry.pairId === identifiers!.pairId);
+      expect(pair).toBeDefined();
+      const member = findings[pair!.pairIndex]!;
+      expect(user).toContain(findings[0]!.title);
+      expect(user).toContain(member.title);
+      expect(user).toContain(synthesized.title);
+      expect(user).toContain(findings[0]!.explanation);
+      expect(user).toContain(member.explanation);
+      expect(user).toContain(findings[0]!.action);
+      expect(user).toContain(member.action);
+    }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk: v4/equivalence-v1 merges a non-blocking P2 3-axis group without expanding the mandatory ledger",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P2");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectEquivalenceReplacement(run, synthesizedEquivalenceFinding(findings), "APPROVED", []);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk: one rejected fresh pair proof keeps the frozen 3-axis originals",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      proofFor: (identifiers) => ({
+        ...equivalenceProof(identifiers),
+        ...(identifiers.pairId.endsWith(":1") ? { sameRootCause: false } : {}),
+      }),
+    });
+    expectEquivalenceOriginalFallback(run, original);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk: a resubmitted explanation change invalidates the proofs and returns the frozen originals",
+  async () => {
+    const { f1, f2, f3, findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const resubmission = analysis([{ ...f1, explanation: `${f1.explanation} Reworded.` }, f2, f3]);
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      resubmission,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectEquivalenceOriginalFallback(run, original, resubmission);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk: a resubmitted finding-order change invalidates the proofs and returns the frozen originals",
+  async () => {
+    const { f1, f2, f3, findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const resubmission = analysis([f2, f1, f3]);
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      resubmission,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectEquivalenceOriginalFallback(run, original, resubmission);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk: a fresh pair child that yields no proof keeps the frozen 3-axis originals",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      proofFor: (identifiers) => (identifiers.pairId.endsWith(":1") ? null : equivalenceProof(identifiers)),
+    });
+    expectEquivalenceOriginalFallback(run, original);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk: a missing host deadline keeps the original 3-axis findings",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      deadlineAt: null,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectEquivalenceSkipped(run, original);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk: an imminent host deadline keeps the original 3-axis findings",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      deadlineAt: Date.now() + 1_000,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectEquivalenceSkipped(run, original);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk: a non-integer host deadline keeps the original 3-axis findings",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      deadlineAt: Date.now() + 600_000.5,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+    });
+    expectEquivalenceSkipped(run, original);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-sdk: v4/off performs no optional equivalence work and returns the original 3-axis findings",
+  async () => {
+    const { f1, f2, f3, submissions, original } = threeAxisEquivalentGroup("P1");
+    const result = await runRealReview(
+      [initialTask, awaitCritics, { text: original }],
+      submittedFindingsCritic(submissions),
+      undefined,
+      undefined,
+      { policyMode: "v4/off" },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(original));
+    expect(result.terminalResults).toEqual([result.resolve(original)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    expect(result.snapshot.steering).toEqual(steered());
+    expect(result.snapshot.criticEvidence?.rejection).toBeNull();
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(6);
+    expect(result.requests.filter((request) => request.equivalence)).toHaveLength(0);
+    for (const request of result.requests) {
+      expect(request.system).not.toContain("Optional equivalence work (v4/equivalence-v1)");
+    }
+    const parsed = JSON.parse(result.stdout) as { findings: Finding[] };
+    expect(parsed.findings).toEqual([f1, f2, f3]);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-cutoff: a stalled optional equivalence child preserves the original stdout before the outer deadline",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+      stall: "child",
+      deadlineInMs: EQUIVALENCE_CUTOFF_DEADLINE_MS,
+      deadlineGuardMs: EQUIVALENCE_CUTOFF_GUARD_MS,
+    });
+    expectEquivalenceCutoff(run, original);
+    const coordinator = run.result.requests.filter((request) => !request.critic);
+    expect(coordinator).toHaveLength(5);
+    expect(coordinator.at(-1)?.toolResults).toHaveLength(3);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#equiv-cutoff: a stalled coordinator follow-up response preserves the original stdout before the outer deadline",
+  async () => {
+    const { findings, submissions, original } = threeAxisEquivalentGroup("P1");
+    const run = await runEquivalenceGroup({
+      findings,
+      submissions,
+      original,
+      proofFor: (identifiers) => equivalenceProof(identifiers),
+      stall: "coordinator-followup",
+      deadlineInMs: EQUIVALENCE_CUTOFF_DEADLINE_MS,
+      deadlineGuardMs: EQUIVALENCE_CUTOFF_GUARD_MS,
+    });
+    expectEquivalenceCutoff(run, original);
+    const coordinator = run.result.requests.filter((request) => !request.critic);
+    expect(coordinator).toHaveLength(6);
+    expect(coordinator.at(-1)?.toolResults).toHaveLength(4);
   },
   RUN_TIMEOUT,
 );

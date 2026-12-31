@@ -7,7 +7,12 @@ import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
 import { clearComputeSourceCache, prepareDirectComputeSource } from "./compute-source-cache.js";
-import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
+import {
+  CheckoutPolicyBlockedError,
+  DEFAULT_GJC_REVIEW_POLICY_MODE,
+  GjcReviewSessionExitError,
+  runGjcReviewSession,
+} from "./gjc-review-session.js";
 import {
   CommandExecutionError,
   CommandNotStartedError,
@@ -41,6 +46,8 @@ import { observeSourceEvent, observeSourcePhase, type SourceObservation } from "
 export interface AgentReviewExecutionInput {
   readonly descriptor: ReviewAttemptDescriptor;
   readonly signal: AbortSignal;
+  /** Absolute host execution deadline in Unix milliseconds when the caller owns it. */
+  readonly deadlineAt?: number;
   /** Synchronously journal the classified result before return or diagnostic cleanup. */
   readonly retainResult?: (result: ReviewAgentResult) => void;
   /** Commit attributable operator cancellation after native custody has drained. */
@@ -976,6 +983,7 @@ export function createAgentReviewExecutor(options: {
     execute: async ({
       descriptor,
       signal: callerSignal,
+      deadlineAt,
       retainResult,
       retainOperatorStopped,
       registerProgressCheck,
@@ -1054,11 +1062,13 @@ export function createAgentReviewExecutor(options: {
             cwd: checkout,
             agentDir: options.agentDir,
             preset: descriptor.preset,
+            policyMode: DEFAULT_GJC_REVIEW_POLICY_MODE,
             pullRequestUrl: descriptor.pullRequestUrl,
             repositoryId: descriptor.repositoryId,
             headSha: descriptor.headSha,
             baseSha: descriptor.baseSha,
             mergeBaseSha: source.evidence.graph.mergeBaseSha,
+            ...(deadlineAt === undefined ? {} : { deadlineAt }),
             readonlyContext: descriptor.admittedContext,
             environment: cleanEnvironment,
             signal,

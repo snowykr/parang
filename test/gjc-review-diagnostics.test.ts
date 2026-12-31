@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { bindDispatchedToolIdentity, markNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-identity";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
+import * as diagnosticsModule from "../src/runtime/gjc-review-diagnostics.js";
 import {
   parseReviewExecutionDiagnostics,
   REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT,
@@ -23,6 +24,7 @@ import {
   type ReviewCriticFailureCause,
   type ReviewCriticFailures,
 } from "../src/runtime/gjc-review-evidence.js";
+import * as steeringModule from "../src/runtime/gjc-review-steering.js";
 import { emptySteeringSummary, REVIEW_STEERING_TURN_LIMIT } from "../src/runtime/gjc-review-steering.js";
 import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 
@@ -45,6 +47,55 @@ function failures(
 
 const secret = "credential-secret-prose-DO-NOT-RETAIN";
 const sessionId = "df5311b2-3a0e-4e3b-bc34-a1d2e3f45678";
+const EQUIVALENCE_COUNTERS = [
+  "originUnique",
+  "originAmbiguous",
+  "premergeMultiKey",
+  "premergeSameTitle",
+  "premergeSyntheticUnion",
+  "requested",
+  "confirmed",
+  "rejected",
+  "integrated",
+  "fallback",
+  "cutoff",
+  "unintegrated",
+  "confirmationNotRequired",
+  "confirmationMissing",
+] as const;
+type EquivalenceCounter = (typeof EQUIVALENCE_COUNTERS)[number];
+
+/** Proposed fixed counters for the optional `equivalence` diagnostics field. */
+function equivalenceCounts(overrides: Partial<Record<EquivalenceCounter, number>> = {}) {
+  return {
+    ...Object.fromEntries(EQUIVALENCE_COUNTERS.map((key) => [key, 0])),
+    ...overrides,
+  } as Record<EquivalenceCounter, number>;
+}
+
+function proposedDiagnosticsExport<T>(name: string): T {
+  const value = (diagnosticsModule as unknown as Record<string, unknown>)[name];
+  if (value === undefined) throw new Error(`Missing proposed diagnostics export ${name}`);
+  return value as T;
+}
+
+function proposedSteeringReasons(): readonly string[] {
+  const reasons = (steeringModule as unknown as { readonly REVIEW_STEERING_REASONS?: readonly string[] })
+    .REVIEW_STEERING_REASONS;
+  if (reasons === undefined) throw new Error("Missing REVIEW_STEERING_REASONS");
+  return reasons;
+}
+
+/** Proposed observer method: increment one fixed counter, ignoring unknown strings. */
+function observeEquivalence(observer: ReviewDiagnosticsObserver, counter: string): void {
+  const method = (observer as unknown as { readonly observeEquivalence?: (value: string) => void }).observeEquivalence;
+  if (typeof method !== "function") throw new Error("Missing ReviewDiagnosticsObserver.observeEquivalence");
+  method.call(observer, counter);
+}
+
+function equivalenceOf(snapshot: unknown): unknown {
+  return (snapshot as { readonly equivalence?: unknown }).equivalence;
+}
 // The bounded pre-cohort control recovery shape pinned for #397.
 const CONTROL_RECOVERY_LIMIT = 16;
 function emptyControlRecovery(): ReviewCriticControlRecovery {
@@ -1336,6 +1387,128 @@ test("preview observations only change memory and are persisted by the next exis
     rejected: false,
     conflictReturned: false,
   });
+});
+
+test("records optional fixed equivalence counters and still parses artifacts written before the field existed", () => {
+  expect(proposedDiagnosticsExport<readonly string[]>("REVIEW_EQUIVALENCE_COUNTERS")).toEqual(EQUIVALENCE_COUNTERS);
+  const parseEquivalence = proposedDiagnosticsExport<(value: unknown) => unknown>("parseReviewEquivalenceDiagnostics");
+  const { observer, advance, saved, writes } = fixture();
+  const initial = observer.snapshot();
+  expect(Object.hasOwn(initial, "equivalence")).toBe(false);
+  expect(equivalenceOf(initial)).toBeUndefined();
+  expect(equivalenceOf(parseReviewExecutionDiagnostics(initial))).toBeUndefined();
+
+  observeEquivalence(observer, secret);
+  expect(Object.hasOwn(observer.snapshot(), "equivalence")).toBe(false);
+
+  observer.checkpoint(true);
+  expect(writes()).toBe(1);
+  advance(1_000);
+  observeEquivalence(observer, "requested");
+  expect(writes()).toBe(1);
+  expect(equivalenceOf(saved())).toBeUndefined();
+  const expected = equivalenceCounts({ requested: 1 });
+  expect(equivalenceOf(observer.snapshot())).toEqual(expected);
+  observeEquivalence(observer, "cutoff");
+  expect(equivalenceOf(observer.snapshot())).toEqual(equivalenceCounts({ requested: 1, cutoff: 1 }));
+  const raw = "raw-equivalence-observation-secret-494";
+  observeEquivalence(observer, raw);
+  observeEquivalence(observer, `../${raw}`);
+  const snapshot = observer.snapshot();
+  expect(equivalenceOf(snapshot)).toEqual(equivalenceCounts({ requested: 1, cutoff: 1 }));
+  expect(JSON.stringify(snapshot)).not.toContain(raw);
+  observer.checkpoint();
+  expect(writes()).toBe(2);
+  expect(equivalenceOf(parseReviewExecutionDiagnostics(saved()))).toEqual(
+    equivalenceCounts({ requested: 1, cutoff: 1 }),
+  );
+
+  const base = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  const counted = Object.fromEntries(EQUIVALENCE_COUNTERS.map((key, index) => [key, index + 1])) as Record<
+    EquivalenceCounter,
+    number
+  >;
+  expect(equivalenceOf(parseReviewExecutionDiagnostics({ ...base, equivalence: counted }))).toEqual(counted);
+  expect(parseEquivalence(equivalenceCounts())).toEqual(equivalenceCounts());
+  expect(equivalenceOf(parseReviewExecutionDiagnostics({ ...base, equivalence: equivalenceCounts() }))).toEqual(
+    equivalenceCounts(),
+  );
+  const maximal = equivalenceCounts({ requested: Number.MAX_SAFE_INTEGER });
+  expect(equivalenceOf(parseReviewExecutionDiagnostics({ ...base, equivalence: maximal }))).toEqual(maximal);
+
+  const rejectEquivalence = (equivalence: unknown) =>
+    expect(() => parseEquivalence(equivalence)).toThrow("Invalid review equivalence diagnostics");
+  for (const equivalence of [undefined, null, [], {}, secret, 1, true]) rejectEquivalence(equivalence);
+  rejectEquivalence({ ...counted, extra: 0 });
+  rejectEquivalence({ ...counted, [secret]: 0 });
+  for (const key of EQUIVALENCE_COUNTERS) {
+    const missing = { ...counted } as Record<string, unknown>;
+    delete missing[key];
+    rejectEquivalence(missing);
+    for (const value of [
+      -1,
+      1.5,
+      "1",
+      null,
+      [],
+      secret,
+      Number.MAX_SAFE_INTEGER + 1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ])
+      rejectEquivalence({ ...counted, [key]: value });
+  }
+  const rejectRoot = (equivalence: unknown) =>
+    expect(() => parseReviewExecutionDiagnostics({ ...base, equivalence })).toThrow(
+      "Invalid review execution diagnostics",
+    );
+  for (const equivalence of [undefined, null, [], {}, secret, 1, true]) rejectRoot(equivalence);
+  const missingRequested = { ...counted } as Record<string, unknown>;
+  delete missingRequested.requested;
+  rejectRoot(missingRequested);
+  rejectRoot({ ...counted, requested: -1 });
+  rejectRoot({ ...counted, requested: 1.5 });
+  rejectRoot({ ...counted, requested: "1" });
+  rejectRoot({ ...counted, requested: Number.MAX_SAFE_INTEGER + 1 });
+  rejectRoot({ ...counted, requested: secret });
+  rejectRoot({ ...counted, extra: 0 });
+  rejectRoot({ ...counted, [secret]: 0 });
+});
+
+test("adds equivalence to the fixed steering reasons and parses it as a bounded count", () => {
+  const reasons = proposedSteeringReasons();
+  expect(reasons).toContain("equivalence");
+  const empty = emptySteeringSummary();
+  const emptyByReason = empty.byReason as unknown as Record<string, number>;
+  expect(emptyByReason.equivalence).toBe(0);
+  expect(Object.keys(emptyByReason).sort()).toEqual([...reasons].sort());
+
+  const { observer } = fixture();
+  const summary = emptySteeringSummary();
+  const byReason = summary.byReason as unknown as Record<string, number>;
+  byReason.equivalence = 1;
+  summary.turns = 1;
+  (summary as unknown as { unresolved: string | null }).unresolved = "equivalence";
+  observer.setSteering(summary);
+  const snapshot = observer.snapshot();
+  expect((snapshot.steering!.byReason as unknown as Record<string, number>).equivalence).toBe(1);
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).steering).toEqual(snapshot.steering);
+
+  const missing = JSON.parse(JSON.stringify(snapshot)) as Record<string, any>;
+  delete missing.steering.byReason.equivalence;
+  expect(() => parseReviewExecutionDiagnostics(missing)).toThrow("Invalid review execution diagnostics");
+  const steering = snapshot.steering!;
+  const byReasonMap = steering.byReason as unknown as Record<string, number>;
+  for (const invalid of [
+    { ...steering, byReason: { ...byReasonMap, equivalence: 1, other: 0 } },
+    { ...steering, byReason: { ...byReasonMap, equivalence: 2 } },
+    { ...steering, unresolved: "equivalence-raw" },
+    { ...steering, byReason: { ...byReasonMap, equivalence: -1 } },
+    { ...steering, byReason: { ...byReasonMap, equivalence: secret } },
+  ])
+    expect(() => parseReviewExecutionDiagnostics({ ...snapshot, steering: invalid })).toThrow(
+      "Invalid review execution diagnostics",
+    );
 });
 
 test("records steering counts and still parses artifacts written before the field existed", () => {

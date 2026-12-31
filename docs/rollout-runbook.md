@@ -2042,6 +2042,85 @@ environment ID and review policy, and every required capability. Upgrade the
 controller, worker and every SSH or WSL-mode resident together to the same
 0.6.0 build.
 
+0. **Pre-switch activation check — required before steps 1–5 and any switch
+   action.** This is the single mandatory entry point for every production
+   switch: the manual SSH/WSL resident replacement (step 3), the controller and
+   worker switch (step 5), and scheduling `parang update --to v0.6.0 --yes` in
+   step 5 all require it first. Run it from the exact build being switched to,
+   before the backup in step 1 and before any lane drain, file replacement or
+   update scheduling:
+
+   ```sh
+   bun scripts/release/activation.ts \
+     --mode <v4/off|v4/equivalence-v1> \
+     --commit <40-hex> --tree <40-hex> --runtime-digest <64-hex> \
+     --record <QualificationActivationRecord.json> \
+     --report <qualification-report.json> \
+     --approval <activation-approval.json>
+   ```
+
+   The target flags are the actual build; the files are the qualification
+   evidence. The record binds the mode, evaluated commit and tree, the build's
+   runtime policy digest, the passing report's raw-byte SHA-256 and a separate
+   `activationApprovalId`. The report must be for the same mode, commit, tree
+   and digest, qualified on the fixed `review-luna` model, and carry `evaluation`:
+   the exact scoring input (`policyVersions`, `fixtures`, `runs`, `adjudications`)
+   passed to `scoreEvaluation()`. Preflight never trusts `qualified: true`
+   alone. Its fixtures must match the built-in `EVALUATION_FIXTURES` specs and
+   include every qualification-required fixture (`qualification: "required"`,
+   `requiresCoverageExplanation`, or `qualificationAudit`); every run and
+   adjudication must carry the report commit as `policySha`; and the single
+   `v2-candidate` policy must be non-evaluation-only with
+   `qualification.passed === true`. Preflight recomputes `scoreEvaluation()` with
+   the standard minimum of 3 repeats (a report cannot lower it) and refuses a
+   missing, empty, malformed, unadjudicated, duplicate, failed, incomplete,
+   missing-fixture/repeat, wrong-label, wrong-policy-SHA or below-qualification
+   evaluation; scoring configuration errors are refusals, not crashes. The
+   approval file is a separate `approved` decision bound to the same report hash
+   and build; an `activationApprovalId` string in the record alone is not
+   approval. The command exits nonzero with no receipt when the report or
+   approval is missing (even if the runtime digest matches), when the approval
+   decision is not approved, when evidence is reused from another mode, commit,
+   tree or digest, or when any binding differs; it changes nothing and does not
+   echo raw rejection details. Exit 0 prints one JSON activation receipt bound
+   to those exact values; retain it with the switch record. Do not start step 1,
+   drain lanes, replace files, or schedule `parang update --to` without it. The
+   default deployment is qualified `v4/off`; enabling `v4/equivalence-v1`
+   requires its own qualification, separate approval and this preflight. Neither
+   `scripts/release/promotion.ts` nor `scripts/release/backmerge.ts` performs or
+   carries activation: the publication fence checks only current
+   `policyDigest` equality and is not qualification or activation, so an
+   unapproved candidate with the same digest is blocked by this preflight;
+   backmerge never propagates activation decisions or policy mode. The common
+   release gate is not redesigned.
+
+   **Generating the activation evidence.** These files are operator records
+   produced from real runs, not something the preflight generates or proves by
+   itself. As the trusted operator, create them outside the repository in
+   private storage (for example an owner-only `0700` directory with `0600`
+   files); do not commit them to a shared repository or leave them
+   world-readable. Starting from the exact candidate commit, run the
+   non-publishing evaluation harness against the materialized built-in
+   fixtures for every qualification-required fixture for repeats 1–3, then
+   collect the actual completed `RunRecord` results and explicit
+   `RunAdjudication` entries into the report's `evaluation` object with
+   `policyVersions: [{ policySha: <commit>, version: "v2-candidate" }]`. Do not
+   invent labels, drop repeats, or copy results from another commit: the
+   fixtures and labels are checked against the built-in specs and the runs are
+   re-scored at 3 repeats. Set the report's `mode`, `commit`, `tree`,
+   `runtimeDigest`, `model: "review-luna"`, `qualified: true` and the exact
+   `evaluation` above, write it as `qualification-report.json`, then compute
+   the raw-byte hash over the final file (for example
+   `shasum -a 256 qualification-report.json`). Put that hex digest in
+   `reportSha256` in both the activation record and the separate approval file,
+   and give the approval file its own `approvalId` (matching the record's
+   `activationApprovalId`) and `decision: "approved"` for the same mode, commit,
+   tree and runtime digest. The approval is an independent operator decision,
+   not a field in the record alone. This preflight checks file content and
+   bindings; no new signature scheme is required or enforced here, and the
+   private ownership/access control of the operator's evidence is the trust
+   boundary.
+
 1. Before switching, retain a consistent backup of the database with its
    `-wal`/`-shm` files (and GJC state, configuration and environment on system
    units). On each SSH worker, as the resident account, verify

@@ -130,6 +130,26 @@ export interface ReviewPreviewDiagnostics {
   conflictReturned: boolean;
 }
 
+/** Fixed counters for optional post-verification equivalence work. */
+export const REVIEW_EQUIVALENCE_COUNTERS = [
+  "originUnique",
+  "originAmbiguous",
+  "premergeMultiKey",
+  "premergeSameTitle",
+  "premergeSyntheticUnion",
+  "requested",
+  "confirmed",
+  "rejected",
+  "integrated",
+  "fallback",
+  "cutoff",
+  "unintegrated",
+  "confirmationNotRequired",
+  "confirmationMissing",
+] as const;
+export type ReviewEquivalenceCounter = (typeof REVIEW_EQUIVALENCE_COUNTERS)[number];
+export type ReviewEquivalenceDiagnostics = Record<ReviewEquivalenceCounter, number>;
+
 export interface ReviewExecutionDiagnostics {
   schema: "parang.review-execution-diagnostics.v2";
   sessionId: string | null;
@@ -178,6 +198,11 @@ export interface ReviewExecutionDiagnostics {
    * outcome is observed, and in files written before the field existed.
    */
   preview?: ReviewPreviewDiagnostics;
+  /**
+   * Fixed equivalence work counters. Absent until one is observed, and in files
+   * written before the field existed.
+   */
+  equivalence?: ReviewEquivalenceDiagnostics;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -455,6 +480,19 @@ export class ReviewDiagnosticsObserver {
     this.dirty = true;
   }
 
+  /** Records one fixed equivalence counter; unknown values and raw text are ignored. */
+  observeEquivalence(counter: string): void {
+    if (!(REVIEW_EQUIVALENCE_COUNTERS as readonly string[]).includes(counter)) return;
+    if (!this.data.equivalence) {
+      this.data.equivalence = Object.fromEntries(
+        REVIEW_EQUIVALENCE_COUNTERS.map((name) => [name, 0]),
+      ) as ReviewEquivalenceDiagnostics;
+    }
+    const key = counter as ReviewEquivalenceCounter;
+    this.data.equivalence[key] = increment(this.data.equivalence[key]);
+    this.dirty = true;
+  }
+
   private elapsed(): number {
     return Math.min(MAX_MS, Math.max(0, Math.floor(this.now() - this.startedAt)));
   }
@@ -708,6 +746,24 @@ export class ReviewDiagnosticsObserver {
   }
 }
 
+export function parseReviewEquivalenceDiagnostics(value: unknown): ReviewEquivalenceDiagnostics {
+  const raw = record(value);
+  if (
+    !raw ||
+    Object.keys(raw).length !== REVIEW_EQUIVALENCE_COUNTERS.length ||
+    REVIEW_EQUIVALENCE_COUNTERS.some((key) => !Object.hasOwn(raw, key))
+  )
+    throw new TypeError("Invalid review equivalence diagnostics");
+  const result = {} as ReviewEquivalenceDiagnostics;
+  for (const key of REVIEW_EQUIVALENCE_COUNTERS) {
+    const count = raw[key];
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count > MAX_NUMBER)
+      throw new TypeError("Invalid review equivalence diagnostics");
+    result[key] = count;
+  }
+  return result;
+}
+
 /** Strict parent-side boundary: reject unknown keys, arbitrary strings, non-finite values and oversized JSON. */
 export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecutionDiagnostics {
   const invalid = (): never => {
@@ -783,10 +839,18 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "adjudication",
     "adjudicationDetail",
     "preview",
+    "equivalence",
   ]);
   if (Object.hasOwn(root, "preview")) {
     try {
       parseReviewPreviewDiagnostics(root.preview);
+    } catch {
+      invalid();
+    }
+  }
+  if (Object.hasOwn(root, "equivalence")) {
+    try {
+      parseReviewEquivalenceDiagnostics(root.equivalence);
     } catch {
       invalid();
     }

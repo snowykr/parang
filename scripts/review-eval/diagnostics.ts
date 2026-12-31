@@ -27,9 +27,11 @@ import type { ReviewAdjudicationDetail, ReviewAdjudicationReceipt } from "../../
 import {
   parseReviewAdjudicationDetail,
   parseReviewAdjudicationReceipt,
+  parseReviewEquivalenceDiagnostics,
   parseReviewExecutionDiagnostics,
   parseReviewPreviewDiagnostics,
   REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT,
+  type ReviewEquivalenceDiagnostics,
   type ReviewExecutionDiagnostics,
   type ReviewPreviewDiagnostics,
 } from "../../src/runtime/gjc-review-diagnostics.js";
@@ -156,6 +158,8 @@ export interface EvaluationRunDiagnostics {
   readonly adjudicationDetail?: ReviewAdjudicationDetail;
   /** Coordinator-only preview outcomes; absent when unobserved. */
   readonly preview?: ReviewPreviewDiagnostics;
+  /** Fixed equivalence work counters; absent when unobserved or in artifacts predating the field. */
+  readonly equivalence?: ReviewEquivalenceDiagnostics;
   readonly criticWatchdog: { readonly stall: number; readonly runtime: number } | Unknown;
   readonly aggregates: readonly EvaluationDiagnosticsAggregate[] | Unknown;
   readonly childLifecycle: EvaluationDiagnosticsChildLifecycle | Unknown;
@@ -347,6 +351,7 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
   const hasAdjudication = isRecord(value) && Object.hasOwn(value, "adjudication");
   const hasDetail = isRecord(value) && Object.hasOwn(value, "adjudicationDetail");
   const hasPreview = isRecord(value) && Object.hasOwn(value, "preview");
+  const hasEquivalence = isRecord(value) && Object.hasOwn(value, "equivalence");
   const raw = exactObject(value, [
     "schema",
     "stage",
@@ -360,6 +365,7 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
     ...(hasAdjudication ? ["adjudication"] : []),
     ...(hasDetail ? ["adjudicationDetail"] : []),
     ...(hasPreview ? ["preview"] : []),
+    ...(hasEquivalence ? ["equivalence"] : []),
     "criticWatchdog",
     "aggregates",
     "childLifecycle",
@@ -375,10 +381,12 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
   let adjudication: ReviewAdjudicationReceipt | undefined;
   let adjudicationDetail: ReviewAdjudicationDetail | undefined;
   let preview: ReviewPreviewDiagnostics | undefined;
+  let equivalence: ReviewEquivalenceDiagnostics | undefined;
   try {
     if (hasAdjudication) adjudication = parseReviewAdjudicationReceipt(raw.adjudication);
     if (hasDetail) adjudicationDetail = parseReviewAdjudicationDetail(raw.adjudicationDetail, adjudication);
     if (hasPreview) preview = parseReviewPreviewDiagnostics(raw.preview);
+    if (hasEquivalence) equivalence = parseReviewEquivalenceDiagnostics(raw.equivalence);
   } catch {
     invalid();
   }
@@ -436,6 +444,7 @@ export function parseEvaluationDiagnostics(value: unknown): EvaluationRunDiagnos
     ...(adjudication ? { adjudication } : {}),
     ...(adjudicationDetail ? { adjudicationDetail } : {}),
     ...(preview === undefined ? {} : { preview }),
+    ...(equivalence === undefined ? {} : { equivalence }),
     criticWatchdog,
     aggregates,
     childLifecycle,
@@ -485,7 +494,14 @@ function normalizeLegacyV2ExecutionDiagnostics(value: unknown): unknown {
   const missing = REVIEW_STEERING_REASONS.filter((reason) => !Object.hasOwn(byReason, reason));
   if (missing.length === 0) return value;
   const legacyMissing = missing.join(",");
-  if (legacyMissing !== "adjudication" && legacyMissing !== "adjudication,attribution") return value;
+  if (
+    legacyMissing !== "adjudication" &&
+    legacyMissing !== "adjudication,attribution" &&
+    legacyMissing !== "equivalence" &&
+    legacyMissing !== "adjudication,equivalence" &&
+    legacyMissing !== "adjudication,attribution,equivalence"
+  )
+    return value;
   const filled: Record<string, unknown> = { ...byReason };
   for (const reason of missing) filled[reason] = 0;
   return { ...value, steering: { ...steering, byReason: filled } };
@@ -656,6 +672,9 @@ export function projectReviewExecutionDiagnostics(value: unknown): EvaluationRun
     ...(parsed.adjudicationDetail ? { adjudicationDetail: parsed.adjudicationDetail } : {}),
     ...(Object.hasOwn(parsed, "preview")
       ? { preview: parseReviewPreviewDiagnostics(parsed.preview) }
+      : {}),
+    ...(Object.hasOwn(parsed, "equivalence")
+      ? { equivalence: parseReviewEquivalenceDiagnostics(parsed.equivalence) }
       : {}),
     criticWatchdog:
       parsed.criticWatchdog === undefined
