@@ -4,6 +4,7 @@ import "./review-process-hardening.js";
 import { closeSync, ftruncateSync, openSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore, type Tool } from "@gajae-code/ai/core";
+import type { CustomTool } from "@gajae-code/coding-agent/sdk";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { setProjectDir } from "@gajae-code/utils/dirs";
@@ -50,6 +51,7 @@ import {
   GJC_REVIEW_EXECUTION_POLICY,
   INITIAL_CRITIC_TASK_POLICY,
   REVIEW_CONFIG_EXIT_CODE,
+  REVIEW_PREVIEW_POLICY,
 } from "./gjc-review-policy.js";
 import {
   REVIEW_CREDENTIAL_HEADER,
@@ -296,6 +298,111 @@ function advertiseIndependentCritics(tool: Tool): Tool {
   };
 }
 
+const REVIEW_PREVIEW_UNAVAILABLE = "Review preview unavailable.";
+const REVIEW_PREVIEW_LABEL = "Review Preview";
+const REVIEW_PREVIEW_INVENTORY_ROW = `- ${REVIEW_PREVIEW_LABEL}: \`${REVIEW_PREVIEW_POLICY.name}\``;
+const REVIEW_PREVIEW_TOOL_BLOCK_OPEN = `<tool name="${REVIEW_PREVIEW_POLICY.name}" internal-name="${REVIEW_PREVIEW_POLICY.name}" label="${REVIEW_PREVIEW_LABEL}">`;
+const REVIEW_PREVIEW_INTENT_FIELD = "_i";
+
+const REVIEW_PREVIEW_PARAMETERS = {
+  type: "object",
+  properties: {
+    findingsJson: {
+      type: "string",
+      description: "JSON string of the actual v2 draft findings array.",
+    },
+  },
+  required: ["findingsJson"],
+  additionalProperties: false,
+};
+
+function reviewPreviewFindingsJson(params: unknown): string | undefined {
+  if (params === null || typeof params !== "object" || Array.isArray(params)) return undefined;
+  const keys = Object.keys(params);
+  if (keys.length !== 1 || keys[0] !== "findingsJson") return undefined;
+  const findingsJson = (params as Record<string, unknown>).findingsJson;
+  return typeof findingsJson === "string" ? findingsJson : undefined;
+}
+
+function reviewPreviewRawArgumentsValid(rawArgs: unknown, hasIntent: boolean): boolean {
+  if (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return false;
+  const args = rawArgs as Record<string, unknown>;
+  if (typeof args.findingsJson !== "string") return false;
+  const extraKeys = Object.keys(args).filter((key) => key !== "findingsJson");
+  if (extraKeys.length === 0) return true;
+  if (extraKeys.length !== 1 || extraKeys[0] !== REVIEW_PREVIEW_INTENT_FIELD) return false;
+  const intent = args[REVIEW_PREVIEW_INTENT_FIELD];
+  // Strict OpenAI schemas advertise `_i` as a required nullable omission marker;
+  // the SDK strips it before schema validation and derives no intent from null.
+  return intent === null || (hasIntent && typeof intent === "string");
+}
+
+// The SDK generates one inventory row, or one detailed tool block when
+// repeatToolDescriptions is enabled, from the registered custom tool; remove
+// only that row or block while the tool is gated off, leaving every other
+// system block and user prompt untouched.
+function withoutReviewPreviewInventory(systemPrompt: readonly string[]): string[] {
+  return systemPrompt.map((block) => {
+    let inInventory = false;
+    let inReviewPreviewToolBlock = false;
+    return block
+      .split("\n")
+      .filter((line) => {
+        if (line === "<inventory>") {
+          inInventory = true;
+          return true;
+        }
+        if (line === "</inventory>") {
+          inInventory = false;
+          inReviewPreviewToolBlock = false;
+          return true;
+        }
+        if (!inInventory) return true;
+        if (inReviewPreviewToolBlock) {
+          if (line === "</tool>") inReviewPreviewToolBlock = false;
+          return false;
+        }
+        if (line === REVIEW_PREVIEW_INVENTORY_ROW) return false;
+        if (line === REVIEW_PREVIEW_TOOL_BLOCK_OPEN) {
+          inReviewPreviewToolBlock = true;
+          return false;
+        }
+        return true;
+      })
+      .join("\n");
+  });
+}
+
+function createReviewPreviewTool(
+  criticEvidence: () => ReviewCriticEvidence | undefined,
+  calls: { count: number },
+): CustomTool {
+  const unavailable = () => ({
+    content: [{ type: "text" as const, text: REVIEW_PREVIEW_UNAVAILABLE }],
+  });
+  return {
+    name: REVIEW_PREVIEW_POLICY.name,
+    label: REVIEW_PREVIEW_LABEL,
+    description: REVIEW_PREVIEW_POLICY.description,
+    parameters: REVIEW_PREVIEW_PARAMETERS,
+    async execute(_toolCallId, params) {
+      const evidence = criticEvidence();
+      if (!evidence || evidence.initialCohortPending() || evidence.state().kind === "rejected") return unavailable();
+      if (calls.count >= REVIEW_PREVIEW_POLICY.limit) return unavailable();
+      calls.count += 1;
+      const findingsJson = reviewPreviewFindingsJson(params);
+      if (findingsJson === undefined) return unavailable();
+      let preview: string | undefined;
+      try {
+        preview = evidence.previewFindings(findingsJson);
+      } catch {
+        return unavailable();
+      }
+      return preview === undefined ? unavailable() : { content: [{ type: "text" as const, text: preview }] };
+    },
+  };
+}
+
 export async function runReviewProcess(
   preset: string,
   prompt: string,
@@ -338,6 +445,8 @@ export async function runReviewProcess(
   diagnostics?.setHardening(hardened);
   diagnostics?.stage("startup");
   let credentialState: ReviewCredentialState | undefined;
+  let criticEvidence!: ReviewCriticEvidence;
+  const reviewPreviewCalls = { count: 0 };
   const { session, eventBus } = await (async () => {
     const agentDir = process.env.GJC_CODING_AGENT_DIR;
     if (!agentDir) throw new ReviewConfigurationError("Review SDK requires its dedicated provider state directory");
@@ -348,6 +457,8 @@ export async function runReviewProcess(
     credentialState = credentials === undefined ? undefined : await createReviewCredentialState(credentials);
     return createAgentSession({
       ...GJC_REVIEW_EXECUTION_POLICY,
+      // Coordinator-only: child critic sessions are created without these custom tools.
+      customTools: [createReviewPreviewTool(() => criticEvidence, reviewPreviewCalls)],
       cwd: process.cwd(),
       agentDir,
       ...(credentialState === undefined
@@ -382,15 +493,27 @@ export async function runReviewProcess(
   session.formatCompactContext = () => frozenContext;
   const watchdogLimits = { ...REVIEW_CRITIC_WATCHDOG_LIMITS, ...options.watchdog };
   let observationFailure: Error | undefined;
-  const criticEvidence = new ReviewCriticEvidence(
+  criticEvidence = new ReviewCriticEvidence(
     () => session.getSubagentLifecycleStatuses(),
     (axes) => diagnostics?.observeAcceptedAxes(axes),
   );
   const priorStream = session.agent.streamFn;
   const reviewStream: typeof priorStream = (model, context, options) => {
-    if (criticEvidence.initialCohortPending()) {
-      if (!context.tools) return priorStream(model, context, options);
-      return priorStream(model, { ...context, tools: context.tools.map(advertiseIndependentCritics) }, options);
+    const initialCohortPending = criticEvidence.initialCohortPending();
+    if (initialCohortPending || criticEvidence.state().kind === "rejected") {
+      // SDK custom tools are always included; do not advertise preview without an accepted cohort.
+      const tools = context.tools?.filter((tool) => tool.name !== REVIEW_PREVIEW_POLICY.name);
+      return priorStream(
+        model,
+        {
+          ...context,
+          ...(tools === undefined
+            ? {}
+            : { tools: initialCohortPending ? tools.map(advertiseIndependentCritics) : tools }),
+          systemPrompt: withoutReviewPreviewInventory(context.systemPrompt ?? []),
+        },
+        options,
+      );
     }
     // Keep the ledger on this coordinator request, never in shared history or the SDK's prompt array.
     const ledger = criticEvidence.candidateLedger();
@@ -410,6 +533,19 @@ export async function runReviewProcess(
     // Compose the SDK's existing guard (lineage binding and TTSR) instead of replacing it.
     const guarded = priorBeforeToolCall ? await priorBeforeToolCall(context, signal) : undefined;
     if (guarded?.block) return guarded;
+    if (context.toolCall.name === REVIEW_PREVIEW_POLICY.name) {
+      if (criticEvidence.initialCohortPending() || criticEvidence.state().kind === "rejected")
+        return {
+          block: true,
+          reason:
+            "Review preview is available only to the post-cohort coordinator after the initial critic cohort completes successfully.",
+        };
+      // The SDK validates a coerced copy and can strip unrecognized root keys
+      // before execute; reject the original raw arguments instead.
+      if (reviewPreviewRawArgumentsValid(context.toolCall.arguments, context.toolCall.intent !== undefined))
+        return guarded;
+      return { block: true, reason: REVIEW_PREVIEW_UNAVAILABLE };
+    }
     if (context.toolCall.name === "task") {
       stripTaskDuplicatePolicy(context.args);
       const denied = criticEvidence.canonicalizeTaskArgs(context.toolCall.id, context.args);

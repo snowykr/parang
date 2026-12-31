@@ -323,6 +323,56 @@ function taskWire(tools: unknown) {
   };
 }
 
+function wireToolName(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const tool = value as Record<string, unknown>;
+  const fn = tool.function;
+  if (typeof tool.name === "string") return tool.name;
+  if (fn && typeof fn === "object" && typeof (fn as Record<string, unknown>).name === "string")
+    return (fn as Record<string, unknown>).name as string;
+  return undefined;
+}
+
+/** Tool names advertised in either protocol's request body. */
+function advertisedTools(tools: unknown): string[] {
+  const list = Array.isArray(tools) ? tools : [];
+  const names: string[] = [];
+  for (const value of list) {
+    const name = wireToolName(value);
+    if (name !== undefined) names.push(name);
+  }
+  return names;
+}
+
+function acceptsNull(schema: WireSchema | undefined): boolean {
+  if (!schema) return false;
+  if (schema.type === "null") return true;
+  if (Array.isArray(schema.type) && schema.type.includes("null")) return true;
+  return (schema.anyOf ?? []).some(acceptsNull);
+}
+
+/** Fixed wire observations of the coordinator-only preview tool, never its full definition. */
+function previewWire(tools: unknown) {
+  const list = Array.isArray(tools) ? tools : [];
+  const matches = list.filter((value) => wireToolName(value) === "review_preview");
+  if (matches.length === 0) return undefined;
+  const matched = matches.length === 1 ? matches[0] : undefined;
+  const tool = matched && typeof matched === "object" ? (matched as Record<string, unknown>) : undefined;
+  const fn =
+    tool?.function && typeof tool.function === "object" ? (tool.function as Record<string, unknown>) : undefined;
+  const root = (fn?.parameters ?? tool?.parameters) as WireSchema | undefined;
+  const properties = root?.properties ?? {};
+  const required = root?.required ?? [];
+  return {
+    count: matches.length,
+    intent: properties._i !== undefined,
+    intentNullable: acceptsNull(properties._i),
+    intentRequired: required.includes("_i"),
+    findingsJson: properties.findingsJson !== undefined,
+    findingsJsonRequired: required.includes("findingsJson"),
+  };
+}
+
 /** The parts of a request the script reads, from either protocol's body. */
 function scriptedRequest(protocol: Protocol, body: Record<string, unknown>) {
   if (protocol === "codex") {
@@ -363,7 +413,9 @@ function startScriptedModel(
   const requests: Array<{
     critic: boolean;
     task?: ReturnType<typeof taskWire>;
+    preview?: ReturnType<typeof previewWire>;
     axis?: Axis;
+    tools: string[];
     system: string;
     users: string[];
     toolResults: string[];
@@ -387,10 +439,13 @@ function startScriptedModel(
       // Follow-up user messages the review process sent this coordinator.
       const steering = isCritic ? [] : users.filter((value) => value.startsWith("[Parang review host]"));
       const task = !isCritic && protocol === "codex" ? taskWire(body.tools) : undefined;
+      const preview = previewWire(body.tools);
       requests.push({
         critic: isCritic,
         ...(axis && { axis }),
         ...(task && { task }),
+        ...(preview && { preview }),
+        tools: advertisedTools(body.tools),
         system,
         users,
         toolResults,
@@ -472,6 +527,8 @@ async function runSlot(): Promise<() => void> {
 
 interface RunOptions {
   readonly protocol?: Protocol;
+  /** Advertise OpenAI strict tool schemas on the scripted completions provider. */
+  readonly strictToolSchemas?: boolean;
   /** Critic watchdog limits for this run; `Infinity` disables one. Unset: the production entrypoint and limits. */
   readonly watchdog?: Partial<ReviewCriticWatchdogLimits>;
   /** Called once for each newly persisted checkpoint while the review runs. */
@@ -575,6 +632,7 @@ async function runRealReviewInSlot(
               "    api: openai-completions",
               `    baseUrl: http://127.0.0.1:${server.port}/v1`,
               "    apiKey: scripted-local-key",
+              ...(options.strictToolSchemas ? ["    compat:", "      supportsStrictMode: true"] : []),
               "    models:",
               "      - id: scripted-model",
               "        contextWindow: 200000",
@@ -599,10 +657,17 @@ async function runRealReviewInSlot(
         import.meta.url,
       ),
     );
+    const childEnv = { ...process.env };
+    if (options.strictToolSchemas) {
+      delete childEnv.PI_NO_INTENT;
+      delete childEnv.GJC_NO_INTENT;
+      delete childEnv.GJC_NO_STRICT;
+      delete childEnv.PI_NO_STRICT;
+    }
     const child = Bun.spawn([process.execPath, processModule, preset, checkout, attributionMetadata], {
       cwd: checkout,
       env: {
-        ...process.env,
+        ...childEnv,
         HOME: root,
         GJC_CODING_AGENT_DIR: agentDir,
         GIT_CONFIG_NOSYSTEM: "1",
@@ -4801,6 +4866,334 @@ test.concurrent(
   },
   RUN_TIMEOUT,
 );
+
+// #442 preview: a read-only coordinator check of a draft findings array against
+// the candidate ledger. Both draft findings share only the sole A2 candidate's
+// citation, and neither is an exact draft finding owning that collision.
+const previewDraft = [
+  finding("  return a - b;", {
+    title: "draft reports a first defect at the shared citation",
+    explanation: "The draft reports one distinct defect at the shared citation.",
+    action: "Fix the first draft defect.",
+  }),
+  finding("  return a - b;", {
+    title: "draft reports a second defect at the shared citation",
+    explanation: "The draft reports another distinct defect at the shared citation.",
+    action: "Fix the second draft defect.",
+  }),
+];
+const previewCall: Turn = {
+  tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify(previewDraft) } }],
+};
+const previewRetainedCall: Turn = {
+  tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify([ledgerCandidate]) } }],
+};
+const previewThirdCall: Turn = {
+  tools: [
+    {
+      name: "review_preview",
+      arguments: {
+        findingsJson: JSON.stringify([
+          finding("  return a - b;", {
+            title: "draft reports a third defect at the shared citation",
+            explanation: "The third valid draft reports another distinct defect at the shared citation.",
+            action: "Fix the third draft defect.",
+          }),
+        ]),
+      },
+    },
+  ],
+};
+
+function previewCritic(hold: ReturnType<typeof safetyHold>): Critic {
+  return async (axis, toolResults) => {
+    if (axis === "A5") await hold.wait();
+    if (toolResults.length > 0) return submitted;
+    return submit({
+      findings: axis === "A2" ? [ledgerCandidate] : [],
+      coverage: { [axis]: "Scripted." },
+      limitations: [],
+    });
+  };
+}
+
+async function runPreviewReview(
+  finalText: string,
+  protocol: Protocol,
+  preview: Turn = previewCall,
+  options: Pick<RunOptions, "fixtureFiles"> = {},
+) {
+  const hold = safetyHold();
+  try {
+    return await runRealReview(
+      [initialTask, awaitCritics, preview, { text: finalText }],
+      previewCritic(hold),
+      (requests) => {
+        if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
+        return false;
+      },
+      undefined,
+      { protocol, ...options },
+    );
+  } finally {
+    hold.release();
+  }
+}
+
+// The checkout's `.cursor/settings.json` is merged into the project settings
+// layer, where repeatToolDescriptions makes the SDK render each tool as a
+// `<tool>` block in the coordinator system prompt.
+const REPEATED_TOOL_DESCRIPTIONS_SETTINGS = '{"repeatToolDescriptions": true}\n';
+const REPEATED_TOOL_DESCRIPTIONS_FIXTURE: NonNullable<RunOptions["fixtureFiles"]> = {
+  base: { ".cursor/settings.json": REPEATED_TOOL_DESCRIPTIONS_SETTINGS },
+};
+
+/** Only the post-cohort coordinator advertises the read-only preview tool. */
+function expectPreviewAvailability(result: RealReview) {
+  const coordinator = result.requests.filter((request) => !request.critic);
+  expect(coordinator).toHaveLength(4);
+  expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3]);
+  for (const request of result.requests) {
+    const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 2;
+    if (lateCoordinator) expect(request.tools).toContain("review_preview");
+    else {
+      expect(request.tools).not.toContain("review_preview");
+      expect(request.system).not.toContain("review_preview");
+    }
+  }
+  return coordinator;
+}
+
+function expectPreviewAdvertising(result: RealReview) {
+  const coordinator = expectPreviewAvailability(result);
+  const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+  expect(previewResponse).toContain("Review preview only; final validation required.");
+  expect(previewResponse).toContain("A2:1 conflict=citationOnly");
+  expect(previewResponse).not.toContain("return a - b");
+  return coordinator;
+}
+
+for (const protocol of ["completions", "codex"] as const) {
+  test.concurrent(
+    `#442 preview (${protocol}): the coordinator previews an unowned citation collision without source text and the canonical candidate still succeeds`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const result = await runPreviewReview(canonical, protocol);
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      expectPreviewAdvertising(result);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): an unresolved citation collision is still rejected after its preview`,
+    async () => {
+      const conflicting = analysis(previewDraft);
+      const result = await runPreviewReview(conflicting, protocol);
+      expectFailed(result, "Review candidate adjudication is incomplete or invalid", steered());
+      expect(result.snapshot.adjudication).toEqual({
+        overflow: false,
+        exact: false,
+        logical: false,
+        multiKey: true,
+        sameTitle: false,
+        missing: 0,
+        restoration: null,
+      });
+      expect(result.snapshot.adjudicationDetail).toEqual({ titleOnly: false, citationOnly: true, mixed: false });
+      expectPreviewAdvertising(result);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): a late call with an unknown extra argument is refused without leaking argument or source text`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const unexpected = `unexpected preview argument ${ledgerCandidate.evidence.quote}`;
+      const result = await runPreviewReview(canonical, protocol, {
+        tools: [
+          {
+            name: "review_preview",
+            arguments: {
+              findingsJson: JSON.stringify([ledgerCandidate]),
+              unexpected,
+            },
+          },
+        ],
+      });
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = expectPreviewAvailability(result);
+      const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+      expect(previewResponse).toBe("Review preview unavailable.");
+      expect(previewResponse).not.toContain(ledgerCandidate.evidence.quote);
+      expect(previewResponse).not.toContain(unexpected);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): the SDK advertises _i and accepts its null omission only for a valid findingsJson request`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const unexpected = `unexpected null-intent preview argument ${ledgerCandidate.evidence.quote}`;
+      const nullIntentPreview: Turn = {
+        tools: [
+          {
+            name: "review_preview",
+            arguments: { _i: null, findingsJson: JSON.stringify(previewDraft) },
+          },
+        ],
+      };
+      const nullIntentExtra: Turn = {
+        tools: [
+          {
+            name: "review_preview",
+            arguments: {
+              _i: null,
+              findingsJson: JSON.stringify([ledgerCandidate]),
+              unexpected,
+            },
+          },
+        ],
+      };
+      const hold = safetyHold();
+      try {
+        const result = await runRealReview(
+          [initialTask, awaitCritics, nullIntentPreview, nullIntentExtra, { text: canonical }],
+          previewCritic(hold),
+          (requests) => {
+            if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
+            return false;
+          },
+          undefined,
+          { protocol, strictToolSchemas: true },
+        );
+        expectAdmitted(result, 0, null, failures(), steered(), canonical);
+        expectNoAdjudicationReceipt(result);
+        const coordinator = result.requests.filter((request) => !request.critic);
+        expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3, 4]);
+        for (const request of result.requests) {
+          const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 2;
+          expect(request.tools.includes("review_preview")).toBe(lateCoordinator);
+          if (!lateCoordinator) {
+            expect(request.preview).toBeUndefined();
+            continue;
+          }
+          expect(request.preview?.count).toBe(1);
+          expect(request.preview?.intent).toBe(true);
+          expect(request.preview?.findingsJson).toBe(true);
+          expect(request.preview?.findingsJsonRequired).toBe(true);
+          if (protocol === "completions") {
+            expect(request.preview?.intentNullable).toBe(true);
+            expect(request.preview?.intentRequired).toBe(true);
+          }
+        }
+        const toolResults = coordinator.at(-1)?.toolResults ?? [];
+        expect(toolResults.length).toBe(4);
+        const previewResponse = toolResults[2] ?? "";
+        expect(previewResponse).toContain("Review preview only; final validation required.");
+        expect(previewResponse).toContain("A2:1 conflict=citationOnly");
+        expect(previewResponse).not.toContain("return a - b");
+        const refusedResponse = toolResults[3] ?? "";
+        expect(refusedResponse).toBe("Review preview unavailable.");
+        expect(refusedResponse).not.toContain(ledgerCandidate.evidence.quote);
+        expect(refusedResponse).not.toContain(unexpected);
+      } finally {
+        hold.release();
+      }
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): a guessed pre-cohort call and a third post-cohort call return fixed refusals without leaking ledger or draft text`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const hold = safetyHold();
+      try {
+        const result = await runRealReview(
+          [
+            initialTask,
+            previewCall,
+            awaitCritics,
+            previewCall,
+            previewRetainedCall,
+            previewThirdCall,
+            { text: canonical },
+          ],
+          previewCritic(hold),
+          (requests) => {
+            if (requests.some((request) => !request.critic && request.toolResults.length === 2)) hold.release();
+            return false;
+          },
+          undefined,
+          { protocol },
+        );
+        expectAdmitted(result, 0, null, failures(), steered(), canonical);
+        expectNoAdjudicationReceipt(result);
+        const coordinator = result.requests.filter((request) => !request.critic);
+        expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+        for (const request of result.requests) {
+          const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 3;
+          expect(request.tools.includes("review_preview")).toBe(lateCoordinator);
+          if (lateCoordinator)
+            expectCandidateLedger(request.system, ["A2:1 axes=A2 severity=P1 blocking=true title=T1 citation=C1"]);
+          else {
+            expectCandidateLedger(request.system);
+            expect(request.system).not.toContain("review_preview");
+          }
+        }
+        const toolResults = coordinator.at(-1)?.toolResults ?? [];
+        expect(toolResults.length === 6).toBe(true);
+        expect(
+          toolResults[1] ===
+            "Review preview is available only to the post-cohort coordinator after the initial critic cohort completes successfully.",
+        ).toBe(true);
+        expect(
+          toolResults[3] ===
+            ["Review preview only; final validation required.", "A2:1 conflict=citationOnly"].join("\n"),
+        ).toBe(true);
+        expect(
+          toolResults[4] ===
+            ["Review preview only; final validation required.", "A2:1 retained findingIndex=0"].join("\n"),
+        ).toBe(true);
+        expect(toolResults[5] === "Review preview unavailable.").toBe(true);
+      } finally {
+        hold.release();
+      }
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): checkout repeatToolDescriptions hides preview instructions from the initial coordinator and renders them after the cohort`,
+    async () => {
+      const canonical = analysis([ledgerCandidate]);
+      const result = await runPreviewReview(canonical, protocol, previewCall, {
+        fixtureFiles: REPEATED_TOOL_DESCRIPTIONS_FIXTURE,
+      });
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = expectPreviewAdvertising(result);
+      for (const early of coordinator.slice(0, 2)) {
+        // The setting reached the SDK: other tools keep their repeated descriptions.
+        expect(early.system).toContain("<tool name=");
+        expect(early.system).not.toContain("review_preview");
+        expect(early.system).not.toContain("Read-only diagnostic for the coordinator");
+      }
+      for (const late of coordinator.slice(2)) {
+        expect(late.system).toContain(
+          '<tool name="review_preview" internal-name="review_preview" label="Review Preview">',
+        );
+        expect(late.system).toContain("Read-only diagnostic for the coordinator after the initial critic cohort.");
+      }
+    },
+    RUN_TIMEOUT,
+  );
+}
 
 // #272-sdk: the fixture changes a caller that reaches an untouched failure site.
 const UNTOUCHED_SITE = "export function read(value: string | null): string {\n  return value!.trim();\n}\n";

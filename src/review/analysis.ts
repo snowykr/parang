@@ -249,20 +249,16 @@ export function parseNativeReviewAnalysis(stdout: string, headSha: string, baseS
   return parseNativeReviewAnalysisValue(stdout, headSha, baseSha, true);
 }
 
-function parseNativeReviewAnalysisValue(
-  stdout: string,
-  headSha: string,
-  baseSha: string,
+/**
+ * Normalizes a model-authored findings list with the final result parser's
+ * field rules and 30-finding cap; host-only citations are accepted only when
+ * the host may attach them (`allowHostConfirmation`).
+ */
+export function parseNativeReviewFindings(
+  value: unknown,
   allowHostConfirmation: boolean,
-): NativeReviewAnalysis {
-  if (Buffer.byteLength(stdout, "utf8") > 65_536) throw new ReviewResultError("byte_budget");
-  const result = object(parseResultJson(stdout), []);
-  // A result about other commits is never repaired, so binding is checked first.
-  if (result.headSha !== headSha) throw new ReviewResultError("commit_binding", "headSha");
-  if (result.baseSha !== baseSha) throw new ReviewResultError("commit_binding", "baseSha");
-  if (result.schemaVersion !== 2) throw new ReviewResultError("schema_version", "schemaVersion");
-  object(result, ["summary", "findings", "verification", "limitations", "axes"]);
-  const findings = list(result.findings, 30, "findings").map((value, index) => {
+): NativeReviewAnalysis["findings"] {
+  return list(value, 30, "findings").map((value, index) => {
     const at = `findings[${index}]`;
     const finding = object(
       value,
@@ -347,6 +343,22 @@ function parseNativeReviewAnalysisValue(
       ...(hostConfirmation === undefined ? {} : { hostConfirmation }),
     };
   });
+}
+
+function parseNativeReviewAnalysisValue(
+  stdout: string,
+  headSha: string,
+  baseSha: string,
+  allowHostConfirmation: boolean,
+): NativeReviewAnalysis {
+  if (Buffer.byteLength(stdout, "utf8") > 65_536) throw new ReviewResultError("byte_budget");
+  const result = object(parseResultJson(stdout), []);
+  // A result about other commits is never repaired, so binding is checked first.
+  if (result.headSha !== headSha) throw new ReviewResultError("commit_binding", "headSha");
+  if (result.baseSha !== baseSha) throw new ReviewResultError("commit_binding", "baseSha");
+  if (result.schemaVersion !== 2) throw new ReviewResultError("schema_version", "schemaVersion");
+  object(result, ["summary", "findings", "verification", "limitations", "axes"]);
+  const findings = parseNativeReviewFindings(result.findings, allowHostConfirmation);
   /** A verdict the findings approve must not say otherwise; one they reject is corrected. */
   const derive = (owner: Record<string, unknown>, blocked: boolean, path: string): Verdict => {
     if (blocked) return "CHANGES_REQUESTED";

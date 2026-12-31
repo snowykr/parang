@@ -1,7 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
 import { isValidAllocatedTaskId } from "@gajae-code/coding-agent/task/id";
 import { sha256Hex } from "../contracts/canonical.js";
-import { type NativeReviewAnalysis, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
+import {
+  type NativeReviewAnalysis,
+  parseNativeReviewAnalysis,
+  parseNativeReviewFindings,
+  ReviewResultError,
+} from "../review/analysis.js";
 import type { AttributionIndependentEvidence } from "../review/attribution.js";
 import { CANDIDATE_LEDGER_POLICY } from "./gjc-review-policy.js";
 
@@ -717,6 +722,9 @@ const SYNTHETIC_AXES = {
   A6: { coverage: "Checked." },
 };
 const PARSER_FINDING_BATCH = 30;
+const MAX_PREVIEW_INPUT_BYTES = 65_536;
+const REVIEW_PREVIEW_HEADER = "Review preview only; final validation required.";
+const REVIEW_PREVIEW_FAILURE = "Review preview unavailable.";
 
 /** Reuses the final analysis parser's v2 structure and finding validation. */
 function parserAccepts(findings: readonly unknown[], limitations: readonly unknown[]): boolean {
@@ -735,6 +743,24 @@ function parserAccepts(findings: readonly unknown[], limitations: readonly unkno
     return true;
   } catch (error) {
     if (error instanceof ReviewResultError) return false;
+    throw error;
+  }
+}
+
+function parsePreviewFindings(findingsJson: string): NativeReviewAnalysis["findings"] | undefined {
+  if (typeof findingsJson !== "string") return undefined;
+  const bytes = Buffer.byteLength(findingsJson, "utf8");
+  if (bytes < 1 || bytes > MAX_PREVIEW_INPUT_BYTES) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(findingsJson) as unknown;
+  } catch {
+    return undefined;
+  }
+  try {
+    return parseNativeReviewFindings(parsed, false);
+  } catch (error) {
+    if (error instanceof ReviewResultError) return undefined;
     throw error;
   }
 }
@@ -1411,7 +1437,7 @@ export class ReviewAdjudicationLedger {
     request.completed = outcome === "refuted";
   }
 
-  private finalFindings(analysis: NativeReviewAnalysis): readonly MutableFinding[] {
+  private finalFindings(analysis: Pick<NativeReviewAnalysis, "findings">): readonly MutableFinding[] {
     return analysis.findings.map((value) => {
       const item = record(value);
       const identities = findingIdentities(item);
@@ -1438,7 +1464,7 @@ export class ReviewAdjudicationLedger {
     return confirmed;
   }
 
-  private resolveMatches(analysis: NativeReviewAnalysis): {
+  private resolveMatches(analysis: Pick<NativeReviewAnalysis, "findings">): {
     readonly findings: readonly MutableFinding[];
     readonly matches: readonly CandidateMatch[];
   } {
@@ -1544,6 +1570,39 @@ export class ReviewAdjudicationLedger {
     if (outcomes.size !== 1) return undefined;
     const [outcome] = outcomes;
     return outcome === "refuted" || outcome === "confirmed" ? outcome : undefined;
+  }
+
+  /**
+   * Read-only preview of draft findings against admitted candidates. It reuses
+   * the same match resolution but never adjudicates, registers or mutates state.
+   */
+  previewFindings(findingsJson: string): string {
+    if (this.overflow) return REVIEW_PREVIEW_FAILURE;
+    const draftFindings = parsePreviewFindings(findingsJson);
+    if (draftFindings === undefined) return REVIEW_PREVIEW_FAILURE;
+    const { findings, matches } = this.resolveMatches({ findings: draftFindings });
+    const lines: string[] = [REVIEW_PREVIEW_HEADER];
+    for (const [candidateIndex, candidate] of this.candidates.entries()) {
+      if (!/^A[1-6]:[1-9][0-9]*$/.test(candidate.candidate)) return REVIEW_PREVIEW_FAILURE;
+      const match = matches[candidateIndex];
+      if (match === undefined) return REVIEW_PREVIEW_FAILURE;
+      if (match.kind === "retained") {
+        const finding = findings[match.findingIndex];
+        if (finding === undefined) return REVIEW_PREVIEW_FAILURE;
+        lines.push(
+          dispositionDowngraded(candidate, finding)
+            ? `${candidate.candidate} downgraded findingIndex=${match.findingIndex}`
+            : `${candidate.candidate} retained findingIndex=${match.findingIndex}`,
+        );
+      } else if (match.kind === "conflicted") {
+        const reason = match.reason === "multiKey" ? match.collision : match.reason;
+        lines.push(`${candidate.candidate} conflict=${reason}`);
+      } else {
+        lines.push(`${candidate.candidate} omitted`);
+      }
+    }
+    const preview = lines.join("\n");
+    return Buffer.byteLength(preview, "utf8") <= CANDIDATE_LEDGER_POLICY.maxBytes ? preview : REVIEW_PREVIEW_FAILURE;
   }
 
   /** Render the entire merged ledger or nothing. Group numbers are local to this view. */
