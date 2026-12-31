@@ -389,7 +389,7 @@ function createReviewPreviewTool(
   criticEvidence: () => ReviewCriticEvidence | undefined,
   calls: { count: number },
   observePreview?: (outcome: ReviewPreviewObservation) => void,
-  rememberConflict?: (toolCallId: string) => void,
+  rememberConflict?: (details: object) => void,
 ): CustomTool {
   const unavailable = () => {
     observePreview?.("rejected");
@@ -402,7 +402,7 @@ function createReviewPreviewTool(
     label: REVIEW_PREVIEW_LABEL,
     description: REVIEW_PREVIEW_POLICY.description,
     parameters: REVIEW_PREVIEW_PARAMETERS,
-    async execute(toolCallId, params) {
+    async execute(_toolCallId, params) {
       observePreview?.("attempted");
       const evidence = criticEvidence();
       if (!evidence || evidence.initialCohortPending() || evidence.state().kind === "rejected") return unavailable();
@@ -426,7 +426,11 @@ function createReviewPreviewTool(
         observePreview?.("rejected");
         return { content: [{ type: "text" as const, text: preview }] };
       }
-      if (previewConflictReturned) rememberConflict?.(toolCallId);
+      if (previewConflictReturned) {
+        const details = {};
+        rememberConflict?.(details);
+        return { content: [{ type: "text" as const, text: preview }], details };
+      }
       return { content: [{ type: "text" as const, text: preview }] };
     },
   };
@@ -476,22 +480,18 @@ export async function runReviewProcess(
   let credentialState: ReviewCredentialState | undefined;
   let criticEvidence!: ReviewCriticEvidence;
   const reviewPreviewCalls = { count: 0 };
-  // Structured conflict outcomes await the SDK's own end event for the same
-  // coordinator tool call. Only in memory, bounded by the preview call limit;
-  // call ids are matched verbatim and never parsed or copied into diagnostics.
-  const previewConflictCandidates: string[] = [];
-  const rememberPreviewConflict = (toolCallId: string): void => {
-    const existing = previewConflictCandidates.indexOf(toolCallId);
-    if (existing !== -1) previewConflictCandidates.splice(existing, 1);
-    previewConflictCandidates.push(toolCallId);
-    if (previewConflictCandidates.length > REVIEW_PREVIEW_POLICY.limit)
-      previewConflictCandidates.splice(0, previewConflictCandidates.length - REVIEW_PREVIEW_POLICY.limit);
+  // The SDK rebuilds each result and copies its text content blocks before
+  // `tool_execution_end`, but preserves the returned `details` object reference.
+  // Track that private response object in memory only, so duplicate wire call ids
+  // cannot consume another call's conflict outcome; nothing enters diagnostics.
+  const previewConflictResults = new WeakSet<object>();
+  const rememberPreviewConflict = (details: object): void => {
+    previewConflictResults.add(details);
   };
-  const takePreviewConflict = (toolCallId: string): boolean => {
-    const index = previewConflictCandidates.indexOf(toolCallId);
-    if (index === -1) return false;
-    previewConflictCandidates.splice(index, 1);
-    return true;
+  const isPreviewConflict = (result: unknown): boolean => {
+    if (result === null || typeof result !== "object") return false;
+    const details = (result as { details?: unknown }).details;
+    return details !== null && typeof details === "object" && previewConflictResults.has(details);
   };
   const observePreview = (outcome: ReviewPreviewObservation): void => {
     observe(() => diagnostics?.observePreview(outcome));
@@ -695,7 +695,7 @@ export async function runReviewProcess(
       session.subscribe((event) => {
         if (event.type === "message_end" && event.message.role === "assistant") lastAssistant = event.message;
         if (event.type === "tool_execution_end" && event.toolName === REVIEW_PREVIEW_POLICY.name) {
-          const conflict = takePreviewConflict(event.toolCallId);
+          const conflict = isPreviewConflict(event.result);
           if (event.isError === true) {
             if (conflict || reviewPreviewArgumentValidationFailure(event.result)) {
               observePreview("attempted");

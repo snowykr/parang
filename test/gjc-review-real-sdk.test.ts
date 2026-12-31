@@ -101,7 +101,7 @@ const finding = (quote: string, overrides: Partial<Finding> = {}): Finding => ({
 });
 
 type ChatMessage = { role: string; content?: unknown };
-type ToolCall = { name: string; arguments: Record<string, unknown> };
+type ToolCall = { name: string; arguments: Record<string, unknown>; id?: string };
 type Turn = { text: string } | { tools: ToolCall[] };
 
 function text(content: unknown): string {
@@ -474,7 +474,7 @@ function startScriptedModel(
               role: "assistant",
               tool_calls: turn.tools.map((tool, index) => ({
                 index,
-                id: `call_${++calls}`,
+                id: tool.id ?? `call_${++calls}`,
                 type: "function",
                 function: { name: tool.name, arguments: JSON.stringify(tool.arguments) },
               })),
@@ -4909,6 +4909,26 @@ const previewThirdCall: Turn = {
   ],
 };
 
+// The completions protocol preserves non-consecutive duplicate tool call ids
+// (A/B/A) as separate blocks. One turn carries a rejected first A, a valid
+// non-conflicting B, and a valid conflicting second A so a missing conflict
+// tally can be attributed only after all three real results are visible.
+const previewDuplicateIdCall: Turn = {
+  tools: [
+    { id: "call_preview_a", name: "review_preview", arguments: {} },
+    {
+      id: "call_preview_b",
+      name: "review_preview",
+      arguments: { findingsJson: JSON.stringify([ledgerCandidate]) },
+    },
+    {
+      id: "call_preview_a",
+      name: "review_preview",
+      arguments: { findingsJson: JSON.stringify(previewDraft) },
+    },
+  ],
+};
+
 function previewCritic(hold: ReturnType<typeof safetyHold>): Critic {
   return async (axis, toolResults) => {
     if (axis === "A5") await hold.wait();
@@ -5292,6 +5312,72 @@ for (const protocol of ["completions", "codex"] as const) {
     RUN_TIMEOUT,
   );
 }
+
+// The single A/B/A turn produces three tool results at once, so the scripted
+// model's next coordinator request arrives with toolResults.length 5; indexes
+// 3 and 4 are unreachable placeholders.
+test.concurrent(
+  "#442 preview (completions): a rejected first A call does not consume a later duplicate A call's conflict return",
+  async () => {
+    const canonical = analysis([ledgerCandidate]);
+    const hold = safetyHold();
+    try {
+      const result = await runRealReview(
+        [
+          initialTask,
+          awaitCritics,
+          previewDuplicateIdCall,
+          { text: canonical },
+          { text: canonical },
+          { text: canonical },
+        ],
+        previewCritic(hold),
+        (requests) => {
+          if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
+          return false;
+        },
+        undefined,
+        { protocol: "completions" },
+      );
+      expectAdmitted(result, 0, null, failures(), steered(), canonical);
+      expectNoAdjudicationReceipt(result);
+      const coordinator = result.requests.filter((request) => !request.critic);
+      expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 5]);
+      for (const request of result.requests) {
+        const lateCoordinator = !request.critic && coordinator.indexOf(request) >= 2;
+        expect(request.tools.includes("review_preview")).toBe(lateCoordinator);
+        if (lateCoordinator) expect(request.preview?.count).toBe(1);
+        else expect(request.preview).toBeUndefined();
+      }
+      const toolResults = coordinator.at(-1)?.toolResults ?? [];
+      expect(toolResults).toHaveLength(5);
+      const previewResults = toolResults.slice(2);
+      const validationResponse =
+        previewResults.find((response) => response.includes('Validation failed for tool "review_preview"')) ?? "";
+      expect(validationResponse).toContain('Validation failed for tool "review_preview"');
+      expect(validationResponse).toContain("findingsJson");
+      expect(validationResponse).toContain("is required");
+      expect(validationResponse).not.toContain("Review preview only; final validation required.");
+      expect(validationResponse).not.toContain(ledgerCandidate.evidence.quote);
+      expect(
+        previewResults.filter(
+          (response) =>
+            response === ["Review preview only; final validation required.", "A2:1 retained findingIndex=0"].join("\n"),
+        ),
+      ).toHaveLength(1);
+      expect(
+        previewResults.filter(
+          (response) =>
+            response === ["Review preview only; final validation required.", "A2:1 conflict=citationOnly"].join("\n"),
+        ),
+      ).toHaveLength(1);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: true, conflictReturned: true });
+    } finally {
+      hold.release();
+    }
+  },
+  RUN_TIMEOUT,
+);
 
 // #272-sdk: the fixture changes a caller that reaches an untouched failure site.
 const UNTOUCHED_SITE = "export function read(value: string | null): string {\n  return value!.trim();\n}\n";
