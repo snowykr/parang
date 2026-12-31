@@ -30,7 +30,7 @@ const OFF = "v4/off" as const;
 const EQUIVALENCE = "v4/equivalence-v1" as const;
 const MISSING_RECEIPT = /--activation-receipt|activation receipt/i;
 const BINDING_REFUSAL =
-  /commit|tree|revision|mode|runtime|digest|binding|mismatch|does not match|not match|no longer match|changed|approved|dirty|clean|working tree|source identity|activation target|policy activation/i;
+  /commit|tree|revision|mode|runtime|digest|binding|mismatch|does not match|not match|no longer match|changed|approved|dirty|clean|working tree|source identity|activation target|policy activation|index|flag|hidden|assume-unchanged|skip-worktree/i;
 
 type Mode = typeof OFF | typeof EQUIVALENCE;
 interface ReceiptIdentity {
@@ -366,6 +366,34 @@ test(
 );
 
 test(
+  "#f866-red: a tracked change hidden by an assume-unchanged index flag does not approve the target checkout",
+  async () => {
+    const d = await realPolicyDeployment();
+    try {
+      const approved = prepareRelease(d);
+      useRealTargetCode(d);
+      const policyFile = join(d.newRoot, "src", "runtime", "gjc-review-policy.ts");
+      writeFileSync(
+        policyFile,
+        `// hidden tracked change with the same policy binding\n${readFileSync(policyFile, "utf8")}`,
+      );
+      gitAt(d.newRoot, "update-index", "--assume-unchanged", "src/runtime/gjc-review-policy.ts");
+      expect(releaseIdentity(d.newRoot)).toEqual(approved);
+      expect(gitAt(d.newRoot, "status", "--porcelain", "--untracked-files=normal")).toBe("");
+      const receipt = writeReceipt(d, "receipt-hidden-flag.json", receiptFor(approved));
+      const refused = await foregroundUpdate(d, ["--to", NEW_TAG, "--activation-receipt", receipt]);
+      expect(refused.exit).toBe(1);
+      expect(refused.stderr).not.toContain("Unknown option");
+      expect(refused.stderr).toMatch(BINDING_REFUSAL);
+      expectUntouched(d);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
   "#494-update: a receipt whose mode or runtime digest differs from the target build is refused before reservation",
   async () => {
     const d = await realPolicyDeployment();
@@ -519,24 +547,35 @@ for (const change of ["mode", "runtime"] as const)
       try {
         const approved = prepareRelease(d);
         useRealTargetCode(d);
+        let alterFinalPolicyQuery = false;
+        const realTargetExec = d.execOverride;
+        if (realTargetExec === undefined) throw new Error("test setup expected the real target code override");
+        d.execOverride = async (argv, options) => {
+          if (
+            alterFinalPolicyQuery &&
+            argv[0] === FAKE_BUN &&
+            argv[1] === "-e" &&
+            (argv[2] ?? "").includes("gjc-review-policy.ts")
+          ) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify(
+                change === "mode"
+                  ? { mode: EQUIVALENCE, runtimeDigest: gjcReviewPolicyDigest(OFF) }
+                  : { mode: OFF, runtimeDigest: gjcReviewPolicyDigest(EQUIVALENCE) },
+              ),
+              stderr: "",
+            };
+          }
+          return realTargetExec(argv, options);
+        };
         const receipt = writeReceipt(d, "receipt-policy.json", receiptFor(approved));
         const { paused, resume, running } = await schedulePausedAtBackup(d, receipt);
         expect(paused).toBe(true);
-        const policyFile = join(d.newRoot, "src", "runtime", "gjc-review-policy.ts");
-        if (change === "mode") {
-          editFile(
-            policyFile,
-            'export const DEFAULT_GJC_REVIEW_POLICY_MODE: GjcReviewPolicyMode = "v4/off";',
-            'export const DEFAULT_GJC_REVIEW_POLICY_MODE: GjcReviewPolicyMode = "v4/equivalence-v1";',
-          );
-        } else {
-          editFile(policyFile, "  maxExtraTasks: 0,\n", "  maxExtraTasks: 1,\n");
-        }
-        // Keep the checkout clean and its HEAD/tree unchanged so the last policy query,
-        // not the dirty-working-tree check, rejects the switched binding.
-        gitAt(d.newRoot, "update-index", "--assume-unchanged", "src/runtime/gjc-review-policy.ts");
+        // Keep the checkout clean, unchanged and unflagged; only the final policy query differs.
         expect(releaseIdentity(d.newRoot)).toEqual(approved);
         expect(gitAt(d.newRoot, "status", "--porcelain", "--untracked-files=normal")).toBe("");
+        alterFinalPolicyQuery = true;
         resume();
         const final = await running;
         expectStoppedOnOld(d, final);
@@ -574,14 +613,41 @@ test(
 );
 
 test(
-  "#494-update: an existing reservation without the activation binding keeps running",
+  "#494-update: an existing reservation without the activation binding keeps running on a legacy 0.5.x target",
+  async () => {
+    const d = await makeDeployment({ versions: [OLD_VERSION, "0.5.10"], postCutover: true });
+    try {
+      let legacy: UpdateState | undefined;
+      const result = await cli(["update", "--to", "v0.5.10", "--yes", "--foreground"], {
+        ...d.deps(),
+        runAttached: async (argv) => {
+          const id = argv.at(-1)!;
+          legacy = await readState(d.stateDir, id);
+          await runUpdateCommand({ run: id }, d.deps());
+          return 0;
+        },
+      });
+      expect(result).toMatchObject({ exit: 0, stderr: "" });
+      expect(legacy?.phase).toBe("scheduled");
+      expect(activationOf(legacy)).toBeUndefined();
+      expectSettled(d, "new");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "#f866-red: an existing v4 reservation without an activation receipt is refused before the drain",
   async () => {
     const d = await realPolicyDeployment();
     try {
       const approved = prepareRelease(d);
       useRealTargetCode(d);
-      const receipt = writeReceipt(d, "receipt-legacy.json", receiptFor(approved));
+      const receipt = writeReceipt(d, "receipt-legacy-v4.json", receiptFor(approved));
       let legacy: UpdateState | undefined;
+      let final: UpdateState | undefined;
       const result = await cli(["update", "--to", NEW_TAG, "--activation-receipt", receipt, "--yes", "--foreground"], {
         ...d.deps(),
         runAttached: async (argv) => {
@@ -591,13 +657,22 @@ test(
           delete (legacyTarget as { activation?: unknown }).activation;
           await writeState(d.stateDir, { ...state, target: legacyTarget });
           legacy = await readState(d.stateDir, id);
-          await runUpdateCommand({ run: id }, d.deps());
+          await runUpdateCommand({ run: id }, d.deps()).catch(() => {});
+          final = await readState(d.stateDir, id);
           return 0;
         },
       });
-      expect(result).toMatchObject({ exit: 0, stderr: "" });
+      expect(result.exit).toBe(1);
+      expect(result.stderr).toMatch(/activation|receipt/i);
+      expect(legacy?.phase).toBe("scheduled");
       expect(activationOf(legacy)).toBeUndefined();
-      expectSettled(d, "new");
+      if (final === undefined) throw new Error("the runner did not record its state");
+      expect(final.phase).toBe("done");
+      expect(final.outcome).toBe("failed");
+      expect(final.error ?? "").toMatch(/activation|receipt/i);
+      expect(final.history.map((entry) => entry.phase)).not.toContain("draining");
+      expect(d.services.events).toEqual([]);
+      expectSettled(d, "old");
     } finally {
       d.cleanup();
     }

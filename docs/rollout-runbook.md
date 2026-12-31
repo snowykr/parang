@@ -2136,11 +2136,32 @@ controller, worker and every SSH or WSL-mode resident together to the same
    SHA, tree, clean status, policy mode and runtime digest immediately before
    the switch. A receipt for another build with the same runtime digest does not
    authorize the switch because its commit and tree must also match.
+   The runner also refuses a scheduled update whose target introduces the v4
+   review policy when the reservation stored no activation receipt: it fails
+   at startup before the holding, draining or stopping phases, so no service is
+   stopped and no rollback starts; the state ends `failed` with that error
+   (visible with `parang update --status <id>`). Earlier
+   reservations for legacy 0.5.x targets without the binding still run, and
+   `--rollback` never needs an activation receipt. When the receipt is present,
+   the runner re-verifies the approved checkout and policy binding before
+   draining as well as immediately before the switch, so a target changed after
+   reservation fails before any stop or, when changed after the backup, rolls
+   back instead of switching.
+   Clean status is stricter than an empty `git status --porcelain`: before
+   reservation and before the switch the updater also runs
+   `git ls-files -v -z` in the target checkout and refuses any tracked entry
+   marked assume-unchanged (a lowercase tag such as `h`) or skip-worktree
+   (`S`). Those index flags hide modified tracked content from ordinary status
+   checks, so such a checkout is not verifiably clean; clear the flag with
+   `git update-index --no-assume-unchanged <path>` or
+   `--no-skip-worktree <path>` only after ensuring the file really matches the
+   approved commit and tree.
    Because 0.5.9 has no `--activation-receipt` option, do not use its
    `parang update --to v0.6.0` for this first switch: use [Manual shared-database
    upgrades](#manual-shared-database-upgrades) on the same approved v0.6.0
    checkout. Before each controller or worker transition, verify in that
-   checkout that `git status --porcelain` is clean, `git rev-parse HEAD` equals
+   checkout that `git status --porcelain` is clean, `git ls-files -v -z` lists
+   no assume-unchanged or skip-worktree entry, `git rev-parse HEAD` equals
    the receipt commit, `git rev-parse HEAD^{tree}` equals the receipt tree, and
    the build's runtime policy digest and policy mode equal the receipt's
    `runtimeDigest` and `mode`; switch only when all match. The
@@ -2209,11 +2230,12 @@ controller, worker and every SSH or WSL-mode resident together to the same
    journal before switching.
 3. Switch every SSH/WSL resident manually; `parang update` never moves an SSH
    resident. Before each resident switch, verify in the approved v0.6.0 checkout
-   that `git status --porcelain` is clean, `git rev-parse HEAD` matches the
+   that `git status --porcelain` is clean, `git ls-files -v -z` lists no
+   assume-unchanged or skip-worktree entry, `git rev-parse HEAD` matches the
    receipt commit, `git rev-parse HEAD^{tree}` matches the receipt tree, and its
    runtime policy digest and policy mode match the receipt's `runtimeDigest`
    and `mode`; do not install or start a resident from another commit or a dirty
-   checkout. Install 0.6.0 next to 0.5.9 (for example `bun run install:local
+   or flag-hidden checkout. Install 0.6.0 next to 0.5.9 (for example `bun run install:local
    --prefix <new prefix>` from that same approved `v0.6.0` checkout), move away the
    file the SSH connection runs (its `entrypoint`, or in WSL mode every `parang`
    on the account's noninteractive PATH), end the old `review-agent serve`
@@ -2234,7 +2256,8 @@ controller, worker and every SSH or WSL-mode resident together to the same
    `parang update --to v0.6.0`. Follow [Manual shared-database
    upgrades](#manual-shared-database-upgrades) for both user and system units.
    Before switching each role, re-verify in the approved checkout that
-   `HEAD`, `HEAD^{tree}`, clean status, runtime policy digest and policy mode
+   `HEAD`, `HEAD^{tree}`, clean status (including no assume-unchanged or
+   skip-worktree index entry), runtime policy digest and policy mode
    match the receipt. Stop the worker, then the control plane; back up the
    database with its `-wal`/`-shm` files, GJC state, configuration and
    environment; put both roles on the same approved 0.6.0 build; start only the
@@ -2616,7 +2639,8 @@ what a plain `--rollback` restores; a failed `--rollback` records only the
 restore error. The runner,
 and `update --foreground`, exit 1 unless the outcome is `completed`; a
 scheduled `parang update` whose runner ends at its start checks (a changed
-deployment, a cancel) fails with that error too. `--status` shows the last
+deployment, a cancel, or an activation-receipt refusal) fails with that error
+too. `--status` shows the last
 step, also within a phase (for example, the worker stopped or was killed and
 the control plane is stopping).
 
@@ -2640,8 +2664,17 @@ update as `(runner active)`, and `--cancel` only asks the runner to stop: it is
 refused once the update is past the drain. When the
 runner starts it also checks that `PARANG_SOURCE_ROOT`, that tree's commit and
 the database schema are still what the preflight saw; if not, it ends `failed`
-before changing anything, and you run `parang update` again. The backup records
-the schema of the copy it took.
+before changing anything, and you run `parang update` again. For a scheduled
+update to a target carrying the v4 review policy, it also requires the
+activation receipt stored in the reservation and re-verifies the target
+checkout's commit, tree, clean status (including no assume-unchanged or
+skip-worktree entry in `git ls-files -v -z`), policy mode and runtime digest
+before holding or draining, then again immediately before the switch. A v4
+target reservation without that receipt ends `failed` at startup before any
+hold, drain or service stop; legacy 0.5.x reservations without the binding
+still run, and `--rollback` needs no activation receipt. A target change found
+at startup fails before anything stops; one found at the final check rolls
+back instead of switching. The backup records the schema of the copy it took.
 
 `--cancel` works while the update is scheduled, holding or draining: the runner
 starts both units again on the old version, restores concurrency and ends

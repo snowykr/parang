@@ -115,7 +115,25 @@ async function checkoutIdentity(exec: Exec, root: string): Promise<CheckoutIdent
     ["git", "-C", root, "status", "--porcelain", "--untracked-files=normal"],
     `git status in ${root}`,
   );
+  await rejectHiddenIndexFlags(exec, root);
   return { commit, tree, clean: status.trim() === "" };
+}
+
+/** Files marked assume-unchanged or skip-worktree are invisible to git status, so the checkout is unverifiable. */
+async function rejectHiddenIndexFlags(exec: Exec, root: string): Promise<void> {
+  const listed = await runChecked(exec, ["git", "-C", root, "ls-files", "-v", "-z"], `git ls-files in ${root}`);
+  const hidden = listed.split("\0").filter((entry) => {
+    const tag = entry[0] ?? "";
+    return tag === "S" || (tag >= "a" && tag <= "z");
+  });
+  if (hidden.length === 0) return;
+  const shown = hidden
+    .slice(0, 3)
+    .map((entry) => entry.slice(2))
+    .join(", ");
+  throw new UpdateError(
+    `The activation target checkout ${root} has tracked files marked assume-unchanged or skip-worktree in its index (${shown}${hidden.length > 3 ? ", …" : ""}); git status cannot verify that its working tree is clean`,
+  );
 }
 
 /** The approved receipt binds the exact clean checkout; this must pass before its code is queried. */

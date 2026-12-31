@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { chmod, copyFile, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parangRevision } from "../../version.js";
-import { verifyActivationBinding } from "./activation.js";
+import { targetIntroducesReviewPolicy, verifyActivationBinding } from "./activation.js";
 import {
   BACKUP_DATABASE,
   BACKUP_STAGER,
@@ -288,6 +288,20 @@ function assertSupportedRun(state: UpdateState): void {
   }
 }
 
+/** A scheduled v4 target keeps its receipt and approved checkout before anything stops; legacy and rollback skip. */
+async function checkScheduledActivation(run: Run): Promise<void> {
+  if (run.state.kind !== "update") return;
+  const { target } = run.state;
+  if (target.activation !== undefined) {
+    await verifyScheduledActivation(run);
+    return;
+  }
+  if (!targetIntroducesReviewPolicy(target.sourceRoot, target.version)) return;
+  throw new UpdateError(
+    `The scheduled target ${target.sourceRoot} introduces the v4 review policy, but the reservation has no activation receipt; nothing was changed. Reschedule with --activation-receipt <path>`,
+  );
+}
+
 /** Before anything changes: a cancel request, a changed deployment or a failed check ends the runner at once. */
 async function startChecks(run: Run): Promise<UpdateState | undefined> {
   if (existsSync(cancelPath(run.deps.stateDir, run.state.id)))
@@ -295,6 +309,7 @@ async function startChecks(run: Run): Promise<UpdateState | undefined> {
   let changed: string | undefined;
   try {
     changed = await deploymentChanged(run);
+    if (changed === undefined) await checkScheduledActivation(run);
   } catch (error) {
     return run.finish("failed", message(error));
   }
