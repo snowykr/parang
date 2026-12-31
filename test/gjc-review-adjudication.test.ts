@@ -4067,3 +4067,94 @@ test("#a9-red: independently confirmed same-axis P1 and P2 originals restore to 
   });
   expect(() => f.gate.assertAdjudicated(restored)).not.toThrow();
 });
+
+function changedLineReport(startLine: number, title: string): Finding {
+  return finding({
+    title,
+    axes: ["A2"],
+    evidence: { ...baseFinding.evidence, startLine, endLine: startLine },
+    attribution: {
+      ...baseFinding.attribution,
+      anchors: [{ ...baseFinding.attribution.anchors[0]!, startLine, endLine: startLine }],
+    },
+  });
+}
+
+function anchorCorrectionOnly(value: Finding): Finding {
+  return finding({
+    ...value,
+    attribution: {
+      ...value.attribution,
+      anchors: value.attribution.anchors.map((anchor) => ({ ...anchor, revision: "mergeBase" as const })),
+    },
+  });
+}
+
+test("#anchor-red: two changed lines with case-distinct normalized wording retain their own sites after only attribution anchors change", () => {
+  const first = changedLineReport(2, "Add subtracts");
+  const second = changedLineReport(10, "add subtracts");
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+
+  const unchanged = parseNativeReviewAnalysis(
+    JSON.stringify(analysis([first, second])),
+    "a".repeat(40),
+    "b".repeat(40),
+  );
+  expect(f.gate.candidateMatches(unchanged)).toEqual([
+    { candidate: "A2:1", findingIndex: 0 },
+    { candidate: "A2:2", findingIndex: 1 },
+  ]);
+
+  const corrected = [anchorCorrectionOnly(first), anchorCorrectionOnly(second)] as const;
+  const final = parseNativeReviewAnalysis(JSON.stringify(analysis(corrected)), "a".repeat(40), "b".repeat(40));
+  expect(
+    final.findings.map((item) => [item.title, item.evidence.startLine, item.attribution.anchors[0]?.revision]),
+  ).toEqual([
+    ["Add subtracts", 2, "mergeBase"],
+    ["add subtracts", 10, "mergeBase"],
+  ]);
+  expect(f.gate.candidateMatches(final)).toEqual([
+    { candidate: "A2:1", findingIndex: 0 },
+    { candidate: "A2:2", findingIndex: 1 },
+  ]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+
+  const reversed = parseNativeReviewAnalysis(
+    JSON.stringify(analysis([corrected[1], corrected[0]])),
+    "a".repeat(40),
+    "b".repeat(40),
+  );
+  expect(f.gate.candidateMatches(reversed)).toEqual([
+    { candidate: "A2:1", findingIndex: 1 },
+    { candidate: "A2:2", findingIndex: 0 },
+  ]);
+});
+
+test("#anchor-red: indistinguishable same-location candidates stay rejected after attribution anchor correction", () => {
+  const first = changedLineReport(2, "Add subtracts");
+  const second = changedLineReport(2, "add subtracts");
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([anchorCorrectionOnly(first), anchorCorrectionOnly(second)]);
+  expect(f.gate.candidateMatches(final)).toEqual([]);
+  expect(f.gate.adjudicationStatus(final)).toMatchObject({ satisfied: false, conflicted: true });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});
+
+test("#anchor-red: one finding claimed by multiple legacy owners stays rejected after anchor correction", () => {
+  const first = changedLineReport(2, "Add subtracts");
+  const second = changedLineReport(2, "add subtracts");
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([anchorCorrectionOnly(first)]);
+  expect(f.gate.candidateMatches(final)).toEqual([]);
+  expect(f.gate.adjudicationStatus(final)).toMatchObject({ satisfied: false, conflicted: true });
+  expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
+});

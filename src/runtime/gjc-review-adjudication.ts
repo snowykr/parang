@@ -682,7 +682,7 @@ function matchCandidates(
     !confirmed.has(candidateIndex) ||
     (candidate.confirmationSite !== undefined && finding.site === candidate.confirmationSite);
 
-  // Exact ownership and confirmed legacy matches are settled for every
+  // Exact ownership and legacy identity matches are settled for every
   // candidate before any pure disposition downgrade is considered, so an
   // exact original never shadows a separately preserved downgraded original.
   // Disposition-exact ownership always outranks the disposition-free legacy
@@ -719,12 +719,23 @@ function matchCandidates(
   }
   for (const [candidateIndex, candidate] of candidates.entries()) {
     if (resolved[candidateIndex] !== null || ownershipCandidateIndexes.has(candidateIndex)) continue;
-    if (!confirmed.has(candidateIndex)) continue;
+    const confirmedCandidate = confirmed.has(candidateIndex);
     const identity = candidateIdentity(candidate);
     const legacyMatches: number[] = [];
     for (const [findingIndex, finding] of findings.entries()) {
       if (!siteBoundMatch(candidateIndex, candidate, finding)) continue;
-      if (finding.identity !== undefined && finding.identity === identity) legacyMatches.push(findingIndex);
+      if (finding.identity === undefined || finding.identity !== identity) continue;
+      // Unconfirmed candidates fall back only to the identical normalized
+      // claim at the same site, axes and disposition; exact ownership above
+      // stays authoritative and downgrades stay in their own stage.
+      if (
+        !confirmedCandidate &&
+        (finding.site !== candidate.confirmationSite ||
+          finding.severity !== candidate.severity ||
+          finding.blocking !== candidate.blocking)
+      )
+        continue;
+      legacyMatches.push(findingIndex);
     }
     if (legacyMatches.length === 0) continue;
     for (const findingIndex of legacyMatches) exactFindings.add(findingIndex);
