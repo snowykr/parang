@@ -730,7 +730,8 @@ function matchCandidates(
       // stays authoritative and downgrades stay in their own stage.
       if (
         !confirmedCandidate &&
-        (finding.site !== candidate.confirmationSite ||
+        (ownershipFindings.has(findingIndex) ||
+          finding.site !== candidate.confirmationSite ||
           finding.severity !== candidate.severity ||
           finding.blocking !== candidate.blocking)
       )

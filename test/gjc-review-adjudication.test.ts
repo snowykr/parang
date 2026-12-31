@@ -4158,3 +4158,48 @@ test("#anchor-red: one finding claimed by multiple legacy owners stays rejected 
   expect(f.gate.adjudicationStatus(final)).toMatchObject({ satisfied: false, conflicted: true });
   expect(() => f.gate.assertAdjudicated(final)).toThrow(REVIEW_ADJUDICATION_ERROR);
 });
+
+test("#604-red: exact-owned original and same-site case-distinct anchor-corrected original retain their own matches", () => {
+  const first = changedLineReport(2, "Add subtracts");
+  const second = changedLineReport(2, "add subtracts");
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([first, anchorCorrectionOnly(second)]);
+  expect(f.gate.candidateMatches(final)).toEqual([
+    { candidate: "A2:1", findingIndex: 0 },
+    { candidate: "A2:2", findingIndex: 1 },
+  ]);
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
+
+test("#604-red: independently refuted same-site case-distinct original is dismissed without an exact conflict", () => {
+  const first = changedLineReport(2, "Add subtracts");
+  const second = changedLineReport(2, "add subtracts");
+  const f = fixture({ A2: [first, second] });
+  f.complete();
+  const final = analysis([first]);
+  expect(f.gate.candidateMatches(final)).toEqual([{ candidate: "A2:1", findingIndex: 0 }]);
+  expect(f.gate.adjudicationStatus(final)).toMatchObject({
+    satisfied: false,
+    reason: "countercheck_incomplete",
+    missingCounterchecks: ["A2:2"],
+  });
+  countercheck(f, {
+    id: "C2",
+    assignment: "countercheck A2:2 strongest unresolved hypothesis.",
+    data: countercheckSubmission("A2:2", "refuted"),
+  });
+  expect(f.gate.adjudicationStatus(final)).toEqual({
+    satisfied: true,
+    reason: null,
+    conflicted: false,
+    missingCounterchecks: [],
+  });
+  expect(() => f.gate.assertAdjudicated(final)).not.toThrow();
+});
