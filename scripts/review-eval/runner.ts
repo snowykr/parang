@@ -47,6 +47,7 @@ import {
   isUndrainedEvaluationError,
   type EvaluationEnvironment,
   type EvaluationModelInput,
+  type EvaluationPolicyMode,
   type EvaluationPolicyTarget,
   type EvaluationPreflightRequest,
   type EvaluationPreflightResponse,
@@ -190,6 +191,12 @@ export interface EvaluationPolicyResult {
   readonly policySha: string;
   readonly checkout: string;
   readonly headSha?: string;
+  /** Git tree digest of the actual checkout; never the runtime policy binding digest. */
+  readonly policyDigest?: string;
+  /** Runtime policy binding digest reported by the actual checkout worker response. */
+  readonly runtimeDigest?: string;
+  /** Fixed build-time review policy mode reported by a mode-capable checkout. */
+  readonly policyMode?: EvaluationPolicyMode;
 }
 
 export interface EvaluationComparisonResult {
@@ -211,6 +218,9 @@ export interface EvaluationPilotResult {
   readonly pilot: true;
   readonly policySha: string;
   readonly policyHeadSha?: string;
+  readonly policyDigest?: string;
+  readonly runtimeDigest?: string;
+  readonly policyMode?: EvaluationPolicyMode;
   readonly fixtureId: string;
   readonly repositoryId: string;
   readonly mergeBaseSha: string;
@@ -360,6 +370,11 @@ function gitStatus(checkout: string): string {
   return gitOutput(checkout, ["status", "--porcelain=v1", "--untracked-files=all"]);
 }
 
+interface PolicyRuntimeIdentity {
+  runtimeDigest?: string;
+  policyMode?: EvaluationPolicyMode;
+}
+
 interface PreparedPolicy {
   readonly policySha: string;
   readonly checkout: string;
@@ -367,6 +382,7 @@ interface PreparedPolicy {
   readonly executionCheckout: string;
   readonly headSha?: string;
   readonly policyDigest?: string;
+  readonly identity: PolicyRuntimeIdentity;
   readonly cleanup?: () => void;
   readonly preserve?: () => void;
 }
@@ -550,6 +566,7 @@ async function preparePolicy(policy: EvaluationPolicyCheckout, label: string): P
     executionCheckout: pinned?.path ?? checkout.path,
     ...(headSha === undefined ? {} : { headSha }),
     ...(policyDigest === undefined ? {} : { policyDigest }),
+    identity: {},
     ...(pinned === undefined
       ? {}
       : {
@@ -967,7 +984,45 @@ function policyTarget(policy: PreparedPolicy): EvaluationPolicyTarget {
   };
 }
 
-function preflightRequestFor(prepared: PreparedEvaluation, policy: PreparedPolicy): EvaluationPreflightRequest {
+function mergeResponsePolicyIdentity(
+  identity: PolicyRuntimeIdentity,
+  response: EvaluationPreflightResponse | EvaluationReviewWorkerResponse,
+): boolean {
+  if (
+    response.runtimeDigest !== undefined &&
+    identity.runtimeDigest !== undefined &&
+    response.runtimeDigest !== identity.runtimeDigest
+  )
+    return false;
+  if (
+    response.policyMode !== undefined &&
+    identity.policyMode !== undefined &&
+    response.policyMode !== identity.policyMode
+  )
+    return false;
+  if (response.runtimeDigest !== undefined) identity.runtimeDigest = response.runtimeDigest;
+  if (response.policyMode !== undefined) identity.policyMode = response.policyMode;
+  return true;
+}
+
+function policyResultOf(policy: PreparedPolicy): EvaluationPolicyResult {
+  return {
+    policySha: policy.policySha,
+    checkout: policy.checkout,
+    ...(policy.headSha === undefined ? {} : { headSha: policy.headSha }),
+    ...(policy.policyDigest === undefined ? {} : { policyDigest: policy.policyDigest }),
+    ...(policy.identity.runtimeDigest === undefined
+      ? {}
+      : { runtimeDigest: policy.identity.runtimeDigest }),
+    ...(policy.identity.policyMode === undefined ? {} : { policyMode: policy.identity.policyMode }),
+  };
+}
+
+function preflightRequestFor(
+  prepared: PreparedEvaluation,
+  policy: PreparedPolicy,
+  deadlineAt: number,
+): EvaluationPreflightRequest {
   return {
     protocol: REVIEW_EVAL_WORKER_PROTOCOL,
     action: "preflight",
@@ -978,7 +1033,7 @@ function preflightRequestFor(prepared: PreparedEvaluation, policy: PreparedPolic
     temporaryRoot: prepared.temporaryRoot,
     environment: prepared.environment,
     requiresCredential: prepared.requiresCredential,
-    ...(prepared.deadlineAt === undefined ? {} : { deadlineAt: prepared.deadlineAt }),
+    deadlineAt,
   };
 }
 
@@ -986,6 +1041,7 @@ function reviewRequestFor(
   prepared: PreparedEvaluation,
   policy: PreparedPolicy,
   modelInput: EvaluationModelInput,
+  deadlineAt: number,
 ): EvaluationReviewRequest {
   return {
     protocol: REVIEW_EVAL_WORKER_PROTOCOL,
@@ -999,7 +1055,7 @@ function reviewRequestFor(
     requiresCredential: prepared.requiresCredential,
     credentialChecked: true,
     modelInput,
-    ...(prepared.deadlineAt === undefined ? {} : { deadlineAt: prepared.deadlineAt }),
+    deadlineAt,
   };
 }
 
@@ -1012,9 +1068,28 @@ function effectiveTimeout(
   return Math.max(1, Math.min(prepared.runTimeoutMs, Math.floor(remaining)));
 }
 
+/** Per-execution deadline: the earlier of the global deadline and this run's timeout. */
+function effectiveDeadlineAt(prepared: PreparedEvaluation, nowValue: number): number {
+  const perRunDeadline = nowValue + prepared.runTimeoutMs;
+  const deadline = prepared.deadlineAt === undefined
+    ? perRunDeadline
+    : Math.min(prepared.deadlineAt, perRunDeadline);
+  return Math.floor(deadline);
+}
+
+/**
+ * Whether the global deadline (not the per-run timeout) bounds the request deadline.
+ * Decided from the request deadline computation rather than the local clock so clock skew
+ * cannot misattribute a per-run expiry to the global deadline or vice versa.
+ */
+function globalDeadlineBoundsRun(prepared: PreparedEvaluation, nowValue: number): boolean {
+  return prepared.deadlineAt !== undefined && prepared.deadlineAt <= nowValue + prepared.runTimeoutMs;
+}
+
 function transportContext(
   prepared: PreparedEvaluation,
   timeoutMs: number,
+  deadlineAt: number,
   signal: AbortSignal | undefined,
 ): EvaluationWorkerTransportContext {
   return {
@@ -1022,7 +1097,7 @@ function transportContext(
     temporaryRoot: prepared.temporaryRoot,
     environment: prepared.environment,
     timeoutMs,
-    ...(prepared.deadlineAt === undefined ? {} : { deadlineAt: prepared.deadlineAt }),
+    deadlineAt,
     ...(signal === undefined ? {} : { signal }),
   };
 }
@@ -1104,11 +1179,12 @@ async function runPreflight(
     const nowValue = now();
     const timeoutMs = effectiveTimeout(prepared, nowValue);
     if (timeoutMs === "deadline") throw new EvaluationStoppedError("deadline");
+    const deadlineAt = effectiveDeadlineAt(prepared, nowValue);
     let response: EvaluationWorkerResponse;
     try {
       response = await transport(
-        preflightRequestFor(prepared, policy),
-        transportContext(prepared, timeoutMs, signal),
+        preflightRequestFor(prepared, policy, deadlineAt),
+        transportContext(prepared, timeoutMs, deadlineAt, signal),
       );
     } catch (error) {
       if (
@@ -1148,6 +1224,10 @@ async function runPreflight(
         throw new EvaluationCredentialError(`Evaluation policy ${policy.policySha} preflight failed: ${message}`);
       throw new EvaluationConfigurationError(`Evaluation policy ${policy.policySha} preflight failed: ${message}`);
     }
+    if (!mergeResponsePolicyIdentity(policy.identity, parsed))
+      throw new EvaluationConfigurationError(
+        `Evaluation preflight response runtime policy identity is inconsistent for policy ${policy.policySha}`,
+      );
   }
 }
 
@@ -1155,11 +1235,36 @@ interface PlannedRun {
   readonly policy: PreparedPolicy;
   readonly fixture: PreparedFixtureTarget;
   readonly repeat: number;
+  readonly preset: string;
 }
+
+interface ObservedRunBinding {
+  readonly policyHeadSha?: string;
+  readonly policyDigest?: string;
+  readonly runtimeDigest?: string;
+  readonly policyMode?: EvaluationPolicyMode;
+  readonly preset: string;
+}
+
+/** Local additive extension; scoring owns the RunRecord contract and ignores these fields. */
+type EvaluationRunRecord = RunRecord & ObservedRunBinding;
 
 interface PlannedResult {
   readonly record: RunRecord;
   readonly run: EvaluationRunResult;
+}
+
+function observedRunBinding(
+  job: PlannedRun,
+  observed: Readonly<PolicyRuntimeIdentity> = {},
+): ObservedRunBinding {
+  return {
+    ...(job.policy.headSha === undefined ? {} : { policyHeadSha: job.policy.headSha }),
+    ...(job.policy.policyDigest === undefined ? {} : { policyDigest: job.policy.policyDigest }),
+    ...(observed.runtimeDigest === undefined ? {} : { runtimeDigest: observed.runtimeDigest }),
+    ...(observed.policyMode === undefined ? {} : { policyMode: observed.policyMode }),
+    preset: job.preset,
+  };
 }
 
 function terminalResult(job: PlannedRun, status: RunStatus, errorCode: string, durationMs = 0): PlannedResult {
@@ -1169,8 +1274,16 @@ function terminalResult(job: PlannedRun, status: RunStatus, errorCode: string, d
     repeat: job.repeat,
   };
   const diagnostics = unknownEvaluationDiagnostics();
+  const record: EvaluationRunRecord = {
+    ...base,
+    ...observedRunBinding(job),
+    status,
+    result: null,
+    errorCode,
+    diagnostics,
+  };
   return {
-    record: { ...base, status, result: null, errorCode, diagnostics },
+    record,
     run: {
       ...base,
       ...(job.policy.headSha === undefined ? {} : { policyHeadSha: job.policy.headSha }),
@@ -1215,15 +1328,17 @@ function mapReviewResponse(job: PlannedRun, response: EvaluationReviewWorkerResp
   const analysis = response.status === "completed" ? response.analysis : null;
   const renderedReview = response.status === "completed" ? response.renderedReview : null;
   const diagnostics = response.diagnostics ?? unknownEvaluationDiagnostics();
+  const record: EvaluationRunRecord = {
+    ...base,
+    ...observedRunBinding(job, response),
+    status: response.status,
+    result: analysis,
+    ...(errorCode === undefined ? {} : { errorCode }),
+    ...(failureKind === undefined ? {} : { failureKind }),
+    diagnostics,
+  };
   return {
-    record: {
-      ...base,
-      status: response.status,
-      result: analysis,
-      ...(errorCode === undefined ? {} : { errorCode }),
-      ...(failureKind === undefined ? {} : { failureKind }),
-      diagnostics,
-    },
+    record,
     run: {
       ...base,
       ...(job.policy.headSha === undefined ? {} : { policyHeadSha: job.policy.headSha }),
@@ -1298,6 +1413,8 @@ async function executePlan(
       results[index] = stoppedResult(job, "deadline");
       return;
     }
+    const deadlineAt = effectiveDeadlineAt(prepared, startedAt);
+    const globalDeadlineBound = globalDeadlineBoundsRun(prepared, startedAt);
     let isolated: ReturnType<typeof createRunFixture> | undefined;
     let preserveOwned = false;
     let responseConfirmed = false;
@@ -1309,8 +1426,8 @@ async function executePlan(
         prepared.policies,
       );
       const response = await transport(
-        reviewRequestFor(prepared, job.policy, isolated.modelInput),
-        transportContext(prepared, timeoutMs, signal),
+        reviewRequestFor(prepared, job.policy, isolated.modelInput, deadlineAt),
+        transportContext(prepared, timeoutMs, deadlineAt, signal),
       );
       const finishedAt = now();
       let parsed: EvaluationWorkerResponse;
@@ -1324,20 +1441,26 @@ async function executePlan(
         results[index] = failedResult(job, "worker_output_invalid", finishedAt - startedAt);
         return;
       }
-      responseConfirmed =
+      const responseMatches =
         parsed.policySha === job.policy.policySha &&
         parsed.fixtureId === job.fixture.modelInput.fixtureId &&
         parsed.repositoryId === job.fixture.repositoryId &&
         parsed.mergeBaseSha === job.fixture.mergeBaseSha;
-      results[index] = responseConfirmed
-        ? mapReviewResponse(job, parsed)
-        : failedResult(job, "worker_response_mismatch", parsed.durationMs);
+      responseConfirmed = responseMatches;
+      const identityMatches =
+        responseMatches && mergeResponsePolicyIdentity(job.policy.identity, parsed);
+      results[index] =
+        responseMatches && identityMatches
+          ? mapReviewResponse(job, parsed)
+          : failedResult(job, "worker_response_mismatch", parsed.durationMs);
       if (parsed.errorCode === EVALUATION_UNDRAINED_ERROR_CODE) {
         preserveOwned = true;
         stop = "undrained";
       }
       if (parsed.status === "cancelled") stop = stop ?? "aborted";
-      if (parsed.errorCode === "deadline_exceeded") stop = stop ?? "deadline";
+      // A drained per-run deadline expiry matches run_timeout: only the remaining plan continues.
+      if (parsed.errorCode === "deadline_exceeded" && (!responseMatches || globalDeadlineBound))
+        stop = stop ?? "deadline";
     } catch (error) {
       const failedAt = now();
       const failure = classifyTransportFailure(error, signal, failedAt, prepared.deadlineAt);
@@ -1409,7 +1532,8 @@ function buildPlan(
   const plan: PlannedRun[] = [];
   for (let repeat = 1; repeat <= repeats; repeat += 1)
     for (const fixture of prepared.fixtures)
-      for (const policy of policies) plan.push({ policy, fixture, repeat });
+      for (const policy of policies)
+        plan.push({ policy, fixture, repeat, preset: prepared.preset });
   return plan;
 }
 
@@ -1482,16 +1606,8 @@ export async function runReviewEvaluationComparison(
     return {
       schemaVersion: REVIEW_EVAL_RESULT_SCHEMA_VERSION,
       pilot: false,
-      baseline: {
-        policySha: baselinePolicy.policySha,
-        checkout: baselinePolicy.checkout,
-        ...(baselinePolicy.headSha === undefined ? {} : { headSha: baselinePolicy.headSha }),
-      },
-      candidate: {
-        policySha: candidatePolicy.policySha,
-        checkout: candidatePolicy.checkout,
-        ...(candidatePolicy.headSha === undefined ? {} : { headSha: candidatePolicy.headSha }),
-      },
+      baseline: policyResultOf(baselinePolicy),
+      candidate: policyResultOf(candidatePolicy),
       repeats,
       records: recordsOf(results),
       runs: runsOf(results),
@@ -1523,7 +1639,7 @@ export async function runReviewEvaluationPilot(
     const transport = resolveTransport(options);
     const policy = prepared.policies[0]!;
     const fixture = prepared.fixtures[0]!;
-    const job: PlannedRun = { policy, fixture, repeat: 1 };
+    const job: PlannedRun = { policy, fixture, repeat: 1, preset: prepared.preset };
     let result: PlannedResult;
     let aborted = false;
     if (options.signal?.aborted) {
@@ -1556,6 +1672,11 @@ export async function runReviewEvaluationPilot(
       pilot: true,
       policySha: policy.policySha,
       ...(policy.headSha === undefined ? {} : { policyHeadSha: policy.headSha }),
+      ...(policy.policyDigest === undefined ? {} : { policyDigest: policy.policyDigest }),
+      ...(policy.identity.runtimeDigest === undefined
+        ? {}
+        : { runtimeDigest: policy.identity.runtimeDigest }),
+      ...(policy.identity.policyMode === undefined ? {} : { policyMode: policy.identity.policyMode }),
       fixtureId: fixture.fixtureId,
       repositoryId: fixture.repositoryId,
       mergeBaseSha: fixture.mergeBaseSha,

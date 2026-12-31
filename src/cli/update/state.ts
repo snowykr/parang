@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { ActivationReceipt } from "./activation.js";
 import { writeFileAtomic } from "./env-file.js";
 import type { CancelledJob, PublishedHead, StoppedJob } from "./live-db.js";
 import type { SourceInfo } from "./source-tree.js";
@@ -68,7 +69,12 @@ export interface UpdateState {
   /** The tree the runner runs from: the target of an update, never the code being replaced. */
   readonly runnerRoot: string;
   readonly current: SourceInfo & { readonly schemaVersion: number };
-  readonly target: SourceInfo & { readonly tag: string | null; readonly schemaVersion: number };
+  readonly target: SourceInfo & {
+    readonly tag: string | null;
+    readonly schemaVersion: number;
+    /** The verified activation receipt when the target introduces the v4 review policy. */
+    readonly activation?: ActivationReceipt;
+  };
   /** Set once the target has been reached through a backup: the backup this update took, or the one a rollback restores. */
   readonly backupId?: string;
   /** Bootstrap-only recovery target, persisted before legacy zero. null: no target was saved. */

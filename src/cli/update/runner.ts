@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { chmod, copyFile, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parangRevision } from "../../version.js";
+import { targetIntroducesReviewPolicy, verifyActivationBinding } from "./activation.js";
 import {
   BACKUP_DATABASE,
   BACKUP_STAGER,
@@ -60,6 +61,8 @@ export interface RunnerDeps {
   readonly exec: Exec;
   readonly services: ServiceManager;
   readonly stateDir: string;
+  /** Environment of the process that scheduled or runs this update; locates the target's Bun. */
+  readonly environment?: NodeJS.ProcessEnv;
   readonly log: (line: string) => void;
   readonly sleep: (milliseconds: number) => Promise<void>;
   /** Takes an exclusive flock without waiting and returns its release; throws when it is held. */
@@ -113,9 +116,17 @@ class Run {
   }
 
   async finish(outcome: UpdateOutcome, error?: string): Promise<UpdateState> {
-    // The launcher runs whichever version the environment file names, so every ending (re)writes it.
+    // The launcher runs whichever version the environment file names. An update to an
+    // approval-required (0.6.0+) target installs or refreshes it only on successful completion;
+    // refusals, failures, cancellations and rollbacks leave it untouched, including recovery.
+    const writeLauncher =
+      this.state.kind === "rollback" ||
+      outcome === "completed" ||
+      !targetIntroducesReviewPolicy(this.state.target.version);
     const launcher =
-      this.settings.launcherPath === undefined ? undefined : await launcherNote(this.settings.launcherPath);
+      !writeLauncher || this.settings.launcherPath === undefined
+        ? undefined
+        : await launcherNote(this.settings.launcherPath);
     if (launcher !== undefined) this.deps.log(launcher);
     this.deps.log(`${outcome}${error === undefined ? "" : `: ${error}`}`);
     await this.save({
@@ -285,6 +296,20 @@ function assertSupportedRun(state: UpdateState): void {
   }
 }
 
+/** A scheduled v4 target keeps its receipt and approved checkout before anything stops; legacy and rollback skip. */
+async function checkScheduledActivation(run: Run): Promise<void> {
+  if (run.state.kind !== "update") return;
+  const { target } = run.state;
+  if (target.activation !== undefined) {
+    await verifyScheduledActivation(run);
+    return;
+  }
+  if (!targetIntroducesReviewPolicy(target.version)) return;
+  throw new UpdateError(
+    `The scheduled target ${target.sourceRoot} introduces the v4 review policy, but the reservation has no activation receipt; nothing was changed. Reschedule with --activation-receipt <path>`,
+  );
+}
+
 /** Before anything changes: a cancel request, a changed deployment or a failed check ends the runner at once. */
 async function startChecks(run: Run): Promise<UpdateState | undefined> {
   if (existsSync(cancelPath(run.deps.stateDir, run.state.id)))
@@ -295,7 +320,13 @@ async function startChecks(run: Run): Promise<UpdateState | undefined> {
   } catch (error) {
     return run.finish("failed", message(error));
   }
-  return changed === undefined ? undefined : run.finish("failed", changed);
+  if (changed !== undefined) return run.finish("failed", changed);
+  try {
+    await checkScheduledActivation(run);
+  } catch (error) {
+    return run.finish("failed", message(error));
+  }
+  return undefined;
 }
 
 async function stopBoth(run: Run): Promise<void> {
@@ -604,6 +635,11 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
     await run.step("backup:written");
     await run.save({ backupId: backup.id });
     await run.step("backup");
+    try {
+      await verifyScheduledActivation(run);
+    } catch (error) {
+      return rollBack(run, message(error));
+    }
     await run.enter("switching");
     await setSourceRoot(settings.envFile, run.state.target.sourceRoot);
     await run.step("switch:env");
@@ -624,6 +660,20 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
     return rollBack(run, message(error));
   }
   return complete(run);
+}
+
+async function verifyScheduledActivation(run: Run): Promise<void> {
+  const activation = run.state.target.activation;
+  if (activation === undefined) return;
+  const environment = run.deps.environment ?? process.env;
+  const { values } = await readEnvFile(run.settings.envFile);
+  const bun = values.get("PARANG_BUN_SOURCE") || join(environment.HOME ?? "", ".bun", "bin", "bun");
+  await verifyActivationBinding({
+    exec: run.deps.exec,
+    targetRoot: run.state.target.sourceRoot,
+    bun,
+    receipt: activation,
+  });
 }
 
 async function complete(run: Run): Promise<UpdateState> {

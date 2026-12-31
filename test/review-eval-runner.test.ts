@@ -2393,6 +2393,175 @@ test("rejects malformed review preview diagnostics at projection and parse bound
   }
 });
 
+const EQUIVALENCE_COUNTER_KEYS = [
+  "originUnique",
+  "originAmbiguous",
+  "premergeMultiKey",
+  "premergeSameTitle",
+  "premergeSyntheticUnion",
+  "requested",
+  "confirmed",
+  "rejected",
+  "integrated",
+  "fallback",
+  "cutoff",
+  "unintegrated",
+  "confirmationNotRequired",
+  "confirmationMissing",
+] as const;
+type EquivalenceCounterKey = (typeof EQUIVALENCE_COUNTER_KEYS)[number];
+
+/** Proposed fixed counters for the optional `equivalence` diagnostics field. */
+function equivalenceDiagnosticCounts(overrides: Partial<Record<EquivalenceCounterKey, number>> = {}) {
+  return {
+    ...Object.fromEntries(EQUIVALENCE_COUNTER_KEYS.map((key) => [key, 0])),
+    ...overrides,
+  } as Record<EquivalenceCounterKey, number>;
+}
+
+function equivalenceDiagnosticSnapshot(counts: Record<string, number>): Record<string, unknown> {
+  const snapshot = JSON.parse(JSON.stringify(diagnosticFailureSnapshot())) as Record<string, unknown>;
+  snapshot.equivalence = counts;
+  return snapshot;
+}
+
+test("preserves optional equivalence counters across private checkpoints and evaluation projection", () => {
+  const legacy = JSON.parse(JSON.stringify(diagnosticFailureSnapshot())) as Record<string, unknown>;
+  expect(Object.hasOwn(legacy, "equivalence")).toBe(false);
+  const legacyProjected = projectionRecord(projectReviewExecutionDiagnostics(legacy));
+  expect(Object.hasOwn(legacyProjected, "equivalence")).toBe(false);
+  expect(Object.hasOwn(projectionRecord(parseEvaluationDiagnostics(legacyProjected)), "equivalence")).toBe(false);
+
+  const cases = [
+    equivalenceDiagnosticCounts(),
+    equivalenceDiagnosticCounts({ originUnique: 1, requested: 1 }),
+    Object.fromEntries(EQUIVALENCE_COUNTER_KEYS.map((key, index) => [key, index])),
+    equivalenceDiagnosticCounts({ confirmationMissing: Number.MAX_SAFE_INTEGER }),
+  ];
+  for (const counts of cases) {
+    const projected = projectionRecord(projectReviewExecutionDiagnostics({ ...legacy, equivalence: counts }));
+    expect(projected.equivalence).toEqual(counts);
+    const parsed = projectionRecord(parseEvaluationDiagnostics(projected));
+    expect(parsed.equivalence).toEqual(counts);
+    expect(Buffer.byteLength(JSON.stringify(parsed), "utf8")).toBeLessThanOrEqual(
+      REVIEW_EVALUATION_DIAGNOSTIC_MAX_BYTES,
+    );
+  }
+
+  const workspace = privateDirectory(join(scratch, "diag-equivalence-private"));
+  const checkpoint = createEvaluationDiagnosticCheckpoint(workspace);
+  const counts = equivalenceDiagnosticCounts({ originUnique: 2, confirmed: 1, integrated: 1 });
+  writeReviewExecutionDiagnostics(checkpoint.executionPath, equivalenceDiagnosticSnapshot(counts));
+  const finalized = projectionRecord(checkpoint.finalize());
+  expect(finalized.equivalence).toEqual(counts);
+  expect(existsSync(checkpoint.executionPath)).toBe(false);
+});
+
+test("rejects malformed equivalence diagnostics at evaluation projection and parse boundaries", () => {
+  const legacy = JSON.parse(JSON.stringify(diagnosticFailureSnapshot())) as Record<string, unknown>;
+  const valid = equivalenceDiagnosticCounts({ originUnique: 1, requested: 1, confirmed: 1 });
+  const projected = projectionRecord(projectReviewExecutionDiagnostics({ ...legacy, equivalence: valid }));
+  expect(projected.equivalence).toEqual(valid);
+  const canary = "raw-equivalence-secret-494";
+  const mutations: { readonly name: string; readonly equivalence: unknown }[] = [
+    { name: "undefined", equivalence: undefined },
+    { name: "null", equivalence: null },
+    { name: "array", equivalence: [] },
+    { name: "empty object", equivalence: {} },
+    { name: "free-form field", equivalence: canary },
+    { name: "boolean", equivalence: true },
+    { name: "number", equivalence: 1 },
+    { name: "extra key", equivalence: { ...valid, detail: canary } },
+    { name: "raw canary key", equivalence: { ...valid, [canary]: 1 } },
+  ];
+  for (const key of EQUIVALENCE_COUNTER_KEYS) {
+    const missing = { ...valid } as Record<string, unknown>;
+    delete missing[key];
+    mutations.push({ name: `missing ${key}`, equivalence: missing });
+    for (const value of [-1, 1.5, "1", null, canary, true, Number.MAX_SAFE_INTEGER + 1, Number.NaN])
+      mutations.push({ name: `invalid ${key} ${String(value)}`, equivalence: { ...valid, [key]: value } });
+  }
+  for (const mutation of mutations) {
+    const rejected = projectReviewExecutionDiagnostics({ ...legacy, equivalence: mutation.equivalence });
+    expect(projectionRecord(rejected), mutation.name).toEqual({ ...unknownEvaluationDiagnostics() });
+    expect(JSON.stringify(rejected), mutation.name).not.toContain(canary);
+    const forged = { ...projectionRecord(projected), equivalence: mutation.equivalence };
+    expect(() => parseEvaluationDiagnostics(forged), mutation.name).toThrow();
+  }
+});
+
+test("projects the equivalence steering reason and keeps legacy v2 steering omissions compatible", () => {
+  const snapshot = JSON.parse(JSON.stringify(diagnosticFailureSnapshot())) as Record<string, any>;
+  const projected = projectionRecord(projectReviewExecutionDiagnostics(snapshot));
+  const steering = projected.steering as { readonly turns: number; readonly byReason: Record<string, number> };
+  expect(steering.turns).toBe(1);
+  expect(steering.byReason.equivalence).toBe(0);
+
+  for (const missing of [
+    ["equivalence"],
+    ["adjudication", "equivalence"],
+    ["adjudication", "attribution", "equivalence"],
+  ] as const) {
+    const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, any>;
+    const legacyByReason = legacy.steering.byReason as Record<string, number>;
+    for (const reason of missing) delete legacyByReason[reason];
+    const projectedLegacy = projectionRecord(projectReviewExecutionDiagnostics(legacy));
+    const legacySteering = projectedLegacy.steering as { readonly byReason: Record<string, number> };
+    for (const reason of missing) expect(legacySteering.byReason[reason], reason).toBe(0);
+    expect(legacySteering.byReason.evidence).toBe(0);
+    expect(legacySteering.byReason.critic_launch).toBe(1);
+  }
+
+  const forged = JSON.parse(JSON.stringify(snapshot)) as Record<string, any>;
+  delete forged.steering.byReason.evidence;
+  const rejected = projectionRecord(projectReviewExecutionDiagnostics(forged));
+  expect(rejected.stage).toBe("unknown");
+  expect(rejected.steering).toBe("unknown");
+});
+
+test("preserves equivalence counters across bounded worker failure outputs without leaking raw diagnostics", async () => {
+  const counts = equivalenceDiagnosticCounts({
+    originUnique: 1,
+    originAmbiguous: 1,
+    requested: 1,
+    rejected: 1,
+    fallback: 1,
+    confirmationNotRequired: 1,
+    confirmationMissing: 1,
+  });
+  const modules = diagnosticSessionModules({
+    snapshot: equivalenceDiagnosticSnapshot(counts),
+    outcome: "failed",
+    failureKind: "review_adjudication_error",
+  });
+  let workerResponse: EvaluationReviewWorkerResponse | undefined;
+  const transport: EvaluationWorkerTransport = async (request) => {
+    if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+    workerResponse = (await executeEvaluationWorkerRequest(
+      request,
+      workerDependencies(modules),
+    )) as EvaluationReviewWorkerResponse;
+    return workerResponse;
+  };
+  const result = await runReviewEvaluationPilot(diagnosticPilotOptions(transport));
+
+  expect(workerResponse).toBeDefined();
+  expect(result.record.status).toBe("failed");
+  expect(result.record.failureKind).toBe("review_adjudication_error");
+  for (const output of [workerResponse, result.run, result.record]) {
+    const diagnostics = projectionRecord(diagnosticsOf(output));
+    assertBoundedFailureDiagnostics(diagnostics);
+    expect(diagnostics.equivalence).toEqual(counts);
+    const equivalence = projectionRecord(diagnostics.equivalence);
+    expect(Object.keys(equivalence).sort()).toEqual([...EQUIVALENCE_COUNTER_KEYS].sort());
+    walkDiagnosticValue(equivalence, "diagnostics.equivalence");
+    expect(Buffer.byteLength(JSON.stringify(diagnostics), "utf8")).toBeLessThanOrEqual(
+      REVIEW_EVALUATION_DIAGNOSTIC_MAX_BYTES,
+    );
+  }
+  for (const canary of DIAGNOSTIC_RAW_CANARIES) expect(JSON.stringify(result)).not.toContain(canary);
+});
+
 test("#461: preserves bounded completed diagnostics and removes the temporary checkpoint", async () => {
   const executionPaths: string[] = [];
   let clock = 1_000_000;
@@ -3407,4 +3576,735 @@ test("#461: undrained precedence keeps the runner workspace on synthetic externa
   expect(result.run.errorCode).toBe("timeout");
   expect(existsSync(workspacePath!)).toBe(true);
   expect(existsSync(checkoutPath!)).toBe(true);
+});
+
+test("#442-red: runner separates Git tree policyDigest from runtimeDigest and policyMode", async () => {
+  const root = privateDirectory(join(scratch, "policy-identity-results"));
+  const baseline = createFixtureRepository(regressionSpec, { root });
+  const candidate = createFixtureRepository(regressionSpec, { root });
+  writeFileSync(join(candidate.repoPath, "policy-candidate.txt"), "candidate policy tree\n");
+  const staged = spawnSync("git", ["-C", candidate.repoPath, "add", "policy-candidate.txt"], { encoding: "utf8" });
+  if (staged.status !== 0) throw new Error(`Unable to stage candidate policy tree: ${staged.stderr}`);
+  const committed = spawnSync("git", ["-C", candidate.repoPath, "commit", "-q", "-m", "candidate policy tree"], {
+    encoding: "utf8",
+  });
+  if (committed.status !== 0) throw new Error(`Unable to commit candidate policy tree: ${committed.stderr}`);
+  const resolvedHead = spawnSync("git", ["-C", candidate.repoPath, "rev-parse", "HEAD"], { encoding: "utf8" });
+  if (resolvedHead.status !== 0) throw new Error(`Unable to resolve candidate HEAD: ${resolvedHead.stderr}`);
+  const candidateHead = String(resolvedHead.stdout).trim();
+  const treeOf = (repoPath: string): string => {
+    const resolved = spawnSync("git", ["-C", repoPath, "rev-parse", "HEAD^{tree}"], { encoding: "utf8" });
+    if (resolved.status !== 0) throw new Error(`Unable to resolve tree for ${repoPath}: ${resolved.stderr}`);
+    return String(resolved.stdout).trim().toLowerCase();
+  };
+  const baselineTree = treeOf(baseline.repoPath);
+  const candidateTree = treeOf(candidate.repoPath);
+  expect(candidateTree).not.toBe(baselineTree);
+  const legacyRuntimeDigest = "a".repeat(64);
+  const v4RuntimeDigest = "b".repeat(64);
+  const nowValue = 1_700_000_000_000;
+  const globalDeadline = nowValue + 60_000;
+  const metadataFor = (policySha: string): Record<string, unknown> =>
+    policySha === "policy-baseline"
+      ? { runtimeDigest: legacyRuntimeDigest }
+      : { runtimeDigest: v4RuntimeDigest, policyMode: "v4/off" };
+  const seen: Array<{
+    readonly action: string;
+    readonly policy: Record<string, unknown>;
+    readonly deadlineAt?: number;
+    readonly contextDeadline?: number;
+  }> = [];
+  const transport: EvaluationWorkerTransport = async (request, context) => {
+    const policy = request.policy as unknown as Record<string, unknown>;
+    expect(Object.hasOwn(policy, "policyMode")).toBe(false);
+    expect(Object.hasOwn(policy, "runtimeDigest")).toBe(false);
+    if (request.deadlineAt !== undefined) {
+      expect(request.deadlineAt).toBeLessThanOrEqual(globalDeadline);
+      expect(request.deadlineAt).toBeGreaterThan(nowValue);
+    }
+    if (context.deadlineAt !== undefined) expect(context.deadlineAt).toBeLessThanOrEqual(globalDeadline);
+    seen.push({
+      action: request.action,
+      policy,
+      ...(request.deadlineAt === undefined ? {} : { deadlineAt: request.deadlineAt }),
+      ...(context.deadlineAt === undefined ? {} : { contextDeadline: context.deadlineAt }),
+    });
+    const metadata = metadataFor(request.policy.policySha);
+    if (request.action === "preflight")
+      return { ...readyPreflight(request.policy.policySha), ...metadata } as unknown as EvaluationPreflightResponse;
+    return { ...completedReview(request), ...metadata } as unknown as EvaluationReviewWorkerResponse;
+  };
+
+  const result = await runReviewEvaluationComparison({
+    evaluationRoot,
+    agentDir,
+    preset: "eval-review",
+    baseline: { policySha: "policy-baseline", checkout: baseline.repoPath, expectedHeadSha: baseline.headSha },
+    candidate: { policySha: "policy-candidate", checkout: candidate.repoPath, expectedHeadSha: candidateHead },
+    fixtures: [{ fixture: fixtureRegression, repositoryId: regressionRepositoryId }],
+    repeats: 1,
+    limits: { runTimeoutMs: 5_000, deadlineAt: globalDeadline },
+    environment: { PATH: "/usr/bin" },
+    requiresCredential: false,
+    transport,
+    now: () => nowValue,
+  });
+
+  expect(result.runs.every((run) => run.status === "completed")).toBe(true);
+  const baselinePreflight = seen.find(
+    (entry) => entry.action === "preflight" && entry.policy.policySha === "policy-baseline",
+  );
+  const candidatePreflight = seen.find(
+    (entry) => entry.action === "preflight" && entry.policy.policySha === "policy-candidate",
+  );
+  expect(baselinePreflight).toBeDefined();
+  expect(candidatePreflight).toBeDefined();
+  expect(baselinePreflight!.deadlineAt).toBeLessThanOrEqual(globalDeadline);
+  expect(candidatePreflight!.deadlineAt).toBeLessThanOrEqual(globalDeadline);
+  expect(baselinePreflight!.deadlineAt).toBeGreaterThan(nowValue);
+  expect(candidatePreflight!.deadlineAt).toBeGreaterThan(nowValue);
+  if (baselinePreflight!.contextDeadline !== undefined)
+    expect(baselinePreflight!.contextDeadline).toBeLessThanOrEqual(globalDeadline);
+  if (candidatePreflight!.contextDeadline !== undefined)
+    expect(candidatePreflight!.contextDeadline).toBeLessThanOrEqual(globalDeadline);
+
+  const baselineResult = result.baseline as unknown as Record<string, unknown>;
+  const candidateResult = result.candidate as unknown as Record<string, unknown>;
+  expect(baselineResult.policyDigest).toBe(baselineTree);
+  expect(candidateResult.policyDigest).toBe(candidateTree);
+  expect(baselineResult.runtimeDigest).toBe(legacyRuntimeDigest);
+  expect(candidateResult.runtimeDigest).toBe(v4RuntimeDigest);
+  expect(baselineResult.policyDigest).not.toBe(baselineResult.runtimeDigest);
+  expect(candidateResult.policyDigest).not.toBe(candidateResult.runtimeDigest);
+  expect(Object.hasOwn(baselineResult, "policyMode")).toBe(false);
+  expect(candidateResult.policyMode).toBe("v4/off");
+});
+
+test("#442-red: evaluation deadlines reach the session without exceeding the runner's global deadline", async () => {
+  const nowValue = 1_700_000_000_000;
+  const globalDeadline = nowValue + 60_000;
+  const captured: Record<string, unknown>[] = [];
+  const modules = policyModules({
+    runGjcReviewSession: async (input) => {
+      captured.push(input as unknown as Record<string, unknown>);
+      return { stdout: "{}", stderr: "" };
+    },
+  });
+  const dependencies = workerDependencies(modules, { now: () => nowValue });
+  const reviewRequests: EvaluationReviewRequest[] = [];
+  const transport: EvaluationWorkerTransport = async (request) => {
+    if (request.action === "review") reviewRequests.push(request);
+    return executeEvaluationWorkerRequest(request, dependencies);
+  };
+  const result = await runReviewEvaluationComparison({
+    evaluationRoot,
+    agentDir,
+    preset: "eval-review",
+    baseline: { policySha: "policy-baseline", checkout: baselineCheckout },
+    candidate: { policySha: "policy-candidate", checkout: candidateCheckout },
+    fixtures: [{ fixture: fixtureRegression, repositoryId: regressionRepositoryId }],
+    repeats: 1,
+    limits: { runTimeoutMs: 5_000, deadlineAt: globalDeadline },
+    environment: { PATH: "/usr/bin" },
+    requiresCredential: false,
+    transport,
+    now: () => nowValue,
+  });
+
+  expect(result.runs.every((run) => run.status === "completed")).toBe(true);
+  expect(reviewRequests.length).toBe(2);
+  expect(captured.length).toBe(reviewRequests.length);
+  for (let index = 0; index < reviewRequests.length; index += 1) {
+    const request = reviewRequests[index]!;
+    const sessionInput = captured[index]!;
+    expect(request.deadlineAt).toBeLessThanOrEqual(globalDeadline);
+    expect(Object.hasOwn(sessionInput, "deadlineAt")).toBe(true);
+    expect(sessionInput.deadlineAt).toBeLessThanOrEqual(globalDeadline);
+    expect(sessionInput.deadlineAt).toBeLessThanOrEqual(request.deadlineAt!);
+    expect(sessionInput.deadlineAt).toBeGreaterThan(nowValue);
+  }
+});
+
+test("#442-red: worker reports checkout runtime policy identity and preserves legacy v3 checkouts", async () => {
+  const root = privateDirectory(join(scratch, "worker-policy-identity"));
+  const legacyDigest = "c".repeat(64);
+  const v4OffDigest = "d".repeat(64);
+  const v4EquivalenceDigest = "e".repeat(64);
+  const fixedNow = 1_700_000_000_000;
+  const deadlineAt = fixedNow + 30_000;
+  type SyntheticScenario = {
+    readonly name: string;
+    readonly protocol: "v3" | "v4";
+    readonly defaultMode?: "v4/off" | "v4/equivalence-v1";
+    readonly digest?: string;
+    readonly equivalenceDigest?: string;
+    readonly expectedRuntimeDigest?: string;
+    readonly expectedPolicyMode?: "v4/off" | "v4/equivalence-v1";
+  };
+  const scenarios: readonly SyntheticScenario[] = [
+    {
+      name: "v4-default-off",
+      protocol: "v4",
+      defaultMode: "v4/off",
+      digest: v4OffDigest,
+      equivalenceDigest: v4EquivalenceDigest,
+      expectedRuntimeDigest: v4OffDigest,
+      expectedPolicyMode: "v4/off",
+    },
+    {
+      name: "v4-fixed-equivalence",
+      protocol: "v4",
+      defaultMode: "v4/equivalence-v1",
+      digest: v4OffDigest,
+      equivalenceDigest: v4EquivalenceDigest,
+      expectedRuntimeDigest: v4EquivalenceDigest,
+      expectedPolicyMode: "v4/equivalence-v1",
+    },
+    {
+      name: "v3-legacy-digest",
+      protocol: "v3",
+      digest: legacyDigest,
+      expectedRuntimeDigest: legacyDigest,
+    },
+    { name: "v3-without-digest", protocol: "v3" },
+  ];
+
+  for (const scenario of scenarios) {
+    const checkout = privateDirectory(join(root, scenario.name));
+    mkdirSync(join(checkout, "src", "runtime"), { recursive: true });
+    mkdirSync(join(checkout, "src", "review"), { recursive: true });
+    const capturePath = join(root, `${scenario.name}-session-input.json`);
+    const modeDeclarations =
+      scenario.defaultMode === undefined
+        ? []
+        : [
+            `export const DEFAULT_GJC_REVIEW_POLICY_MODE = ${JSON.stringify(scenario.defaultMode)};`,
+            `export const GJC_REVIEW_POLICY_MODES = ${JSON.stringify(["v4/off", "v4/equivalence-v1"])};`,
+          ];
+    const digestDeclaration =
+      scenario.digest === undefined
+        ? ""
+        : scenario.protocol === "v4"
+          ? [
+              `export function gjcReviewPolicyDigest(mode = DEFAULT_GJC_REVIEW_POLICY_MODE) {`,
+              `  return mode === "v4/equivalence-v1" ? ${JSON.stringify(
+                scenario.equivalenceDigest ?? scenario.digest,
+              )} : ${JSON.stringify(scenario.digest)};`,
+              `}`,
+            ].join("\n")
+          : [`export function gjcReviewPolicyDigest() {`, `  return ${JSON.stringify(scenario.digest)};`, `}`].join(
+              "\n",
+            );
+    const protocol = scenario.protocol === "v4" ? "gjc-analysis-only-v4" : "gjc-analysis-only-v3";
+    writeFileSync(
+      join(checkout, "src", "runtime", "gjc-review-session.ts"),
+      [
+        `import { writeFileSync } from "node:fs";`,
+        `export const GJC_REVIEW_PROTOCOL = ${JSON.stringify(protocol)};`,
+        `export function gjcReviewPolicyBinding() { return { protocol: GJC_REVIEW_PROTOCOL }; }`,
+        ...modeDeclarations,
+        digestDeclaration,
+        `export async function runGjcReviewSession(input) {`,
+        `  writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({`,
+        `    policyMode: input.policyMode,`,
+        `    deadlineAt: input.deadlineAt,`,
+        `    hasPolicyMode: Object.hasOwn(input, "policyMode"),`,
+        `    hasDeadlineAt: Object.hasOwn(input, "deadlineAt"),`,
+        `  }));`,
+        `  return { stdout: "{}", stderr: "" };`,
+        `}`,
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(checkout, "src", "runtime", "gjc-review-policy.ts"),
+      [
+        ...modeDeclarations,
+        ...(scenario.protocol === "v4"
+          ? [`export function resolveGjcReviewPolicyMode(mode) { return mode ?? DEFAULT_GJC_REVIEW_POLICY_MODE; }`]
+          : []),
+      ].join("\n") || "export {};\n",
+    );
+    writeFileSync(
+      join(checkout, "src", "review", "analysis.ts"),
+      [
+        `export function parseNativeReviewAnalysis() {`,
+        `  return { schemaVersion: 1, verdict: "APPROVED", findings: [] };`,
+        `}`,
+        `export async function validateNativeReviewEvidence(analysis) { return analysis; }`,
+        `export function renderNativeReview() { return "rendered synthetic review"; }`,
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(checkout, "src", "runtime", "gjc-profiles.ts"),
+      `export async function validateConfiguredGjcPreset() { return "eval-review"; }`,
+    );
+    writeFileSync(
+      join(checkout, "src", "runtime", "review-auth-broker.ts"),
+      `export async function acquireReviewAuthBroker() { throw new Error("credential broker must not be called"); }`,
+    );
+
+    const dependencies: EvaluationWorkerDependencies = {
+      validatePaths: async () => {},
+      verifyFixture: async () => {},
+      validateProfile: async () => "eval-review",
+      probeCredential: async () => true,
+      readEvidence: () => stubEvidenceReader(),
+      now: () => fixedNow,
+    };
+    const policySha = `policy-${scenario.name}`;
+    const preflightRequest: EvaluationPreflightRequest = {
+      protocol: REVIEW_EVAL_WORKER_PROTOCOL,
+      action: "preflight",
+      policy: { policySha, checkout },
+      agentDir,
+      preset: "eval-review",
+      evaluationRoot,
+      temporaryRoot,
+      environment: { PATH: "/usr/bin" },
+      requiresCredential: false,
+      deadlineAt,
+    };
+    const preflightResponse = await executeEvaluationWorkerRequest(preflightRequest, dependencies);
+    if (preflightResponse.action !== "preflight") throw new Error(`Expected preflight response for ${scenario.name}`);
+    expect(preflightResponse.status, scenario.name).toBe("ready");
+    expect(preflightResponse.policySha, scenario.name).toBe(policySha);
+
+    const reviewRequest: EvaluationReviewRequest = {
+      ...reviewWorkerRequest(fixtureRegression, regressionRepositoryId, {
+        policySha,
+        checkout,
+        credentialChecked: true,
+        requiresCredential: false,
+      }),
+      deadlineAt,
+    };
+    const reviewResponse = await executeEvaluationWorkerRequest(reviewRequest, dependencies);
+    if (reviewResponse.action !== "review") throw new Error(`Expected review response for ${scenario.name}`);
+    expect(reviewResponse.status, scenario.name).toBe("completed");
+
+    const responseRecords = [
+      preflightResponse as unknown as Record<string, unknown>,
+      reviewResponse as unknown as Record<string, unknown>,
+    ];
+    const runtimeRecords = responseRecords.filter((record) => Object.hasOwn(record, "runtimeDigest"));
+    if (scenario.expectedRuntimeDigest === undefined) {
+      expect(runtimeRecords, scenario.name).toHaveLength(0);
+    } else {
+      expect(runtimeRecords.length > 0, scenario.name).toBe(true);
+      for (const record of runtimeRecords)
+        expect(record.runtimeDigest, scenario.name).toBe(scenario.expectedRuntimeDigest);
+    }
+    const modeRecords = responseRecords.filter((record) => Object.hasOwn(record, "policyMode"));
+    if (scenario.expectedPolicyMode === undefined) {
+      expect(modeRecords, scenario.name).toHaveLength(0);
+    } else {
+      expect(modeRecords.length > 0, scenario.name).toBe(true);
+      for (const record of modeRecords) expect(record.policyMode, scenario.name).toBe(scenario.expectedPolicyMode);
+    }
+
+    const captured = JSON.parse(readFileSync(capturePath, "utf8")) as Record<string, unknown>;
+    if (scenario.expectedPolicyMode === undefined) {
+      expect(captured.hasPolicyMode, scenario.name).toBe(false);
+    } else {
+      expect(captured.hasPolicyMode, scenario.name).toBe(true);
+      expect(captured.policyMode, scenario.name).toBe(scenario.expectedPolicyMode);
+    }
+    if (scenario.protocol === "v4") {
+      expect(captured.hasDeadlineAt, scenario.name).toBe(true);
+      expect(captured.deadlineAt, scenario.name).toBeLessThanOrEqual(deadlineAt);
+      expect(captured.deadlineAt, scenario.name).toBeGreaterThan(fixedNow);
+    } else if (captured.hasDeadlineAt) {
+      expect(captured.deadlineAt, scenario.name).toBeLessThanOrEqual(deadlineAt);
+    }
+  }
+});
+
+test("#76-red: evaluation session deadlineAt is the earlier of per-run and global deadlines and finite without global", async () => {
+  const nowValue = 1_700_000_000_000;
+  const runTimeoutMs = 5_000;
+  const scenarios: readonly {
+    readonly name: string;
+    readonly limits: EvaluationLimits;
+    readonly expectedDeadlineAt: number;
+  }[] = [
+    {
+      name: "global earlier",
+      limits: { runTimeoutMs, deadlineAt: nowValue + 2_000 },
+      expectedDeadlineAt: nowValue + 2_000,
+    },
+    {
+      name: "fractional global deadline",
+      limits: { runTimeoutMs, deadlineAt: nowValue + 2_000.5 },
+      expectedDeadlineAt: nowValue + 2_000,
+    },
+    {
+      name: "per-run earlier",
+      limits: { runTimeoutMs, deadlineAt: nowValue + 60_000 },
+      expectedDeadlineAt: nowValue + runTimeoutMs,
+    },
+    {
+      name: "no global",
+      limits: { runTimeoutMs },
+      expectedDeadlineAt: nowValue + runTimeoutMs,
+    },
+  ];
+  for (const scenario of scenarios) {
+    const captured: Record<string, unknown>[] = [];
+    const modules = policyModules({
+      runGjcReviewSession: async (input) => {
+        captured.push(input as unknown as Record<string, unknown>);
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const dependencies = workerDependencies(modules, { now: () => nowValue });
+    const reviewRequests: EvaluationReviewRequest[] = [];
+    const transport: EvaluationWorkerTransport = async (request) => {
+      if (request.action === "review") reviewRequests.push(request);
+      return executeEvaluationWorkerRequest(request, dependencies);
+    };
+    const result = await runReviewEvaluationPilot({
+      ...diagnosticPilotOptions(transport, scenario.limits),
+      now: () => nowValue,
+    });
+
+    expect(result.record.status, scenario.name).toBe("completed");
+    expect(result.run.status, scenario.name).toBe("completed");
+    expect(reviewRequests.length, scenario.name).toBe(1);
+    expect(captured.length, scenario.name).toBe(1);
+    const request = reviewRequests[0]!;
+    const sessionInput = captured[0]!;
+    expect(request.deadlineAt, scenario.name).toBe(scenario.expectedDeadlineAt);
+    expect(Object.hasOwn(sessionInput, "deadlineAt"), scenario.name).toBe(true);
+    expect(typeof sessionInput.deadlineAt, scenario.name).toBe("number");
+    expect(Number.isFinite(sessionInput.deadlineAt as number), scenario.name).toBe(true);
+    expect(sessionInput.deadlineAt, scenario.name).toBe(scenario.expectedDeadlineAt);
+  }
+});
+
+test("#76-red: old worker projections missing only byReason.equivalence still complete normally", async () => {
+  const pristine = JSON.parse(
+    JSON.stringify(projectReviewExecutionDiagnostics(diagnosticCompletedSnapshot())),
+  ) as Record<string, unknown>;
+  const legacyProjection = JSON.parse(JSON.stringify(pristine)) as Record<string, unknown>;
+  const legacyByReason = (legacyProjection.steering as { readonly byReason: Record<string, unknown> }).byReason;
+  delete legacyByReason.equivalence;
+  expect(Object.hasOwn(legacyByReason, "equivalence")).toBe(false);
+
+  const transport: EvaluationWorkerTransport = async (request) => {
+    if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+    return { ...completedReview(request), diagnostics: legacyProjection } as unknown as EvaluationReviewWorkerResponse;
+  };
+  const result = await runReviewEvaluationPilot(diagnosticPilotOptions(transport));
+
+  expect(result.record.status).toBe("completed");
+  expect(Object.hasOwn(result.record, "errorCode")).toBe(false);
+  expect(result.run.status).toBe("completed");
+  const diagnostics = projectionRecord(diagnosticsOf(result.record));
+  const steering = projectionRecord(diagnostics.steering);
+  expect(steering.turns).toBe(1);
+  expect(steering.unresolved).toBeNull();
+  const byReason = projectionRecord(steering.byReason);
+  expect(byReason.result_check).toBe(1);
+  expect(byReason.equivalence).toBe(0);
+
+  const forgedProjection = JSON.parse(JSON.stringify(pristine)) as Record<string, unknown>;
+  delete (forgedProjection.steering as { readonly byReason: Record<string, unknown> }).byReason.evidence;
+  const forgedTransport: EvaluationWorkerTransport = async (request) => {
+    if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+    return { ...completedReview(request), diagnostics: forgedProjection } as unknown as EvaluationReviewWorkerResponse;
+  };
+  const rejected = await runReviewEvaluationPilot(diagnosticPilotOptions(forgedTransport));
+  expect(rejected.record.status).toBe("failed");
+  expect(rejected.record.errorCode).toBe("worker_output_invalid");
+  expect(rejected.run.status).toBe("failed");
+  expect(rejected.run.errorCode).toBe("worker_output_invalid");
+});
+
+test("#76-red: RunRecord records policyHeadSha, policyDigest tree, runtimeDigest, policyMode and preset per run", async () => {
+  const root = privateDirectory(join(scratch, "run-record-policy-identity"));
+  const baseline = createFixtureRepository(regressionSpec, { root });
+  const candidate = createFixtureRepository(regressionSpec, { root });
+  writeFileSync(join(candidate.repoPath, "run-record-candidate.txt"), "candidate policy tree\n");
+  const staged = spawnSync("git", ["-C", candidate.repoPath, "add", "run-record-candidate.txt"], { encoding: "utf8" });
+  if (staged.status !== 0) throw new Error(`Unable to stage candidate policy tree: ${staged.stderr}`);
+  const committed = spawnSync("git", ["-C", candidate.repoPath, "commit", "-q", "-m", "candidate policy tree"], {
+    encoding: "utf8",
+  });
+  if (committed.status !== 0) throw new Error(`Unable to commit candidate policy tree: ${committed.stderr}`);
+  const resolvedHead = spawnSync("git", ["-C", candidate.repoPath, "rev-parse", "HEAD"], { encoding: "utf8" });
+  if (resolvedHead.status !== 0) throw new Error(`Unable to resolve candidate HEAD: ${resolvedHead.stderr}`);
+  const candidateHead = String(resolvedHead.stdout).trim();
+  const treeOf = (repoPath: string): string => {
+    const resolved = spawnSync("git", ["-C", repoPath, "rev-parse", "HEAD^{tree}"], { encoding: "utf8" });
+    if (resolved.status !== 0) throw new Error(`Unable to resolve tree for ${repoPath}: ${resolved.stderr}`);
+    return String(resolved.stdout).trim().toLowerCase();
+  };
+  const baselineTree = treeOf(baseline.repoPath);
+  const candidateTree = treeOf(candidate.repoPath);
+  expect(candidateTree).not.toBe(baselineTree);
+
+  const baselineRuntimeDigest = "1".repeat(64);
+  const candidateRuntimeDigest = "2".repeat(64);
+  type PolicyIdentity = {
+    readonly runtimeDigest: string;
+    readonly policyMode: "v4/off" | "v4/equivalence-v1";
+  };
+  const identityFor = (policySha: string): PolicyIdentity =>
+    policySha === "policy-baseline"
+      ? { runtimeDigest: baselineRuntimeDigest, policyMode: "v4/off" }
+      : { runtimeDigest: candidateRuntimeDigest, policyMode: "v4/equivalence-v1" };
+  const transport: EvaluationWorkerTransport = async (request) => {
+    const identity = identityFor(request.policy.policySha);
+    if (request.action === "preflight")
+      return { ...readyPreflight(request.policy.policySha), ...identity } as EvaluationPreflightResponse;
+    return { ...completedReview(request), ...identity } as EvaluationReviewWorkerResponse;
+  };
+  const result = await runReviewEvaluationComparison({
+    evaluationRoot,
+    agentDir,
+    preset: "review-low",
+    baseline: { policySha: "policy-baseline", checkout: baseline.repoPath, expectedHeadSha: baseline.headSha },
+    candidate: { policySha: "policy-candidate", checkout: candidate.repoPath, expectedHeadSha: candidateHead },
+    fixtures: [{ fixture: fixtureRegression, repositoryId: regressionRepositoryId }],
+    repeats: 1,
+    limits: { runTimeoutMs: 10_000 },
+    environment: { PATH: "/usr/bin" },
+    requiresCredential: false,
+    transport,
+  });
+
+  expect(result.records).toHaveLength(2);
+  const expectedRecords = [
+    {
+      policySha: "policy-baseline",
+      policyHeadSha: baseline.headSha,
+      policyDigest: baselineTree,
+      runtimeDigest: baselineRuntimeDigest,
+      policyMode: "v4/off",
+      preset: "review-low",
+    },
+    {
+      policySha: "policy-candidate",
+      policyHeadSha: candidateHead,
+      policyDigest: candidateTree,
+      runtimeDigest: candidateRuntimeDigest,
+      policyMode: "v4/equivalence-v1",
+      preset: "review-low",
+    },
+  ] as const;
+  for (const [index, expected] of expectedRecords.entries()) {
+    const record = result.records[index] as unknown as Record<string, unknown>;
+    expect(record.status).toBe("completed");
+    for (const [field, value] of Object.entries(expected)) {
+      expect(Object.hasOwn(record, field), field).toBe(true);
+      expect(record[field], field).toBe(value);
+    }
+  }
+});
+
+test("#2257-red: a completed response missing runtimeDigest or policyMode keeps that omission without inheriting preflight or earlier run values", async () => {
+  const root = privateDirectory(join(scratch, "run-observation-omission"));
+  const baseline = createFixtureRepository(regressionSpec, { root });
+  const candidate = createFixtureRepository(regressionSpec, { root });
+  writeFileSync(join(candidate.repoPath, "run-observation-candidate.txt"), "candidate policy tree\n");
+  const staged = spawnSync("git", ["-C", candidate.repoPath, "add", "run-observation-candidate.txt"], {
+    encoding: "utf8",
+  });
+  if (staged.status !== 0) throw new Error(`Unable to stage candidate policy tree: ${staged.stderr}`);
+  const committed = spawnSync("git", ["-C", candidate.repoPath, "commit", "-q", "-m", "candidate policy tree"], {
+    encoding: "utf8",
+  });
+  if (committed.status !== 0) throw new Error(`Unable to commit candidate policy tree: ${committed.stderr}`);
+  const resolvedHead = spawnSync("git", ["-C", candidate.repoPath, "rev-parse", "HEAD"], { encoding: "utf8" });
+  if (resolvedHead.status !== 0) throw new Error(`Unable to resolve candidate HEAD: ${resolvedHead.stderr}`);
+  const candidateHead = String(resolvedHead.stdout).trim();
+
+  const baselineRuntimeDigest = "5".repeat(64);
+  const candidateRuntimeDigest = "6".repeat(64);
+  type PolicyIdentity = {
+    readonly runtimeDigest: string;
+    readonly policyMode: "v4/off" | "v4/equivalence-v1";
+  };
+  const identityFor = (policySha: string): PolicyIdentity =>
+    policySha === "policy-baseline"
+      ? { runtimeDigest: baselineRuntimeDigest, policyMode: "v4/off" }
+      : { runtimeDigest: candidateRuntimeDigest, policyMode: "v4/equivalence-v1" };
+
+  const omissionVariants: readonly {
+    readonly name: string;
+    readonly omitted: readonly ("runtimeDigest" | "policyMode")[];
+  }[] = [
+    { name: "runtimeDigest only", omitted: ["runtimeDigest"] },
+    { name: "policyMode only", omitted: ["policyMode"] },
+    { name: "both runtimeDigest and policyMode", omitted: ["runtimeDigest", "policyMode"] },
+  ];
+  const targetReviewIndex = 2;
+
+  for (const variant of omissionVariants) {
+    const preflightResponses: EvaluationPreflightResponse[] = [];
+    const reviewResponses: EvaluationReviewWorkerResponse[] = [];
+    let reviewIndex = 0;
+    const transport: EvaluationWorkerTransport = async (request) => {
+      const identity = identityFor(request.policy.policySha);
+      if (request.action === "preflight") {
+        const response = {
+          ...readyPreflight(request.policy.policySha),
+          ...identity,
+        } as EvaluationPreflightResponse;
+        preflightResponses.push(response);
+        return response;
+      }
+      const responseRecord: Record<string, unknown> = { ...completedReview(request), ...identity };
+      if (reviewIndex === targetReviewIndex) for (const field of variant.omitted) delete responseRecord[field];
+      const response = responseRecord as unknown as EvaluationReviewWorkerResponse;
+      reviewResponses.push(response);
+      reviewIndex += 1;
+      return response;
+    };
+    const result = await runReviewEvaluationComparison({
+      evaluationRoot,
+      agentDir,
+      preset: "review-low",
+      baseline: { policySha: "policy-baseline", checkout: baseline.repoPath, expectedHeadSha: baseline.headSha },
+      candidate: { policySha: "policy-candidate", checkout: candidate.repoPath, expectedHeadSha: candidateHead },
+      fixtures: [{ fixture: fixtureRegression, repositoryId: regressionRepositoryId }],
+      repeats: 2,
+      limits: { runTimeoutMs: 10_000, maxConcurrency: 1 },
+      environment: { PATH: "/usr/bin" },
+      requiresCredential: false,
+      transport,
+    });
+
+    expect(preflightResponses, variant.name).toHaveLength(2);
+    for (const preflight of preflightResponses) {
+      const record = preflight as unknown as Record<string, unknown>;
+      const expected = identityFor(preflight.policySha);
+      expect(Object.hasOwn(record, "runtimeDigest"), variant.name).toBe(true);
+      expect(record.runtimeDigest, variant.name).toBe(expected.runtimeDigest);
+      expect(Object.hasOwn(record, "policyMode"), variant.name).toBe(true);
+      expect(record.policyMode, variant.name).toBe(expected.policyMode);
+    }
+
+    expect(result.records, variant.name).toHaveLength(4);
+    expect(reviewResponses, variant.name).toHaveLength(4);
+    const targetResponse = reviewResponses[targetReviewIndex] as unknown as Record<string, unknown>;
+    expect(targetResponse.status, variant.name).toBe("completed");
+    for (const field of variant.omitted)
+      expect(Object.hasOwn(targetResponse, field), `${variant.name} ${field}`).toBe(false);
+
+    for (const priorIndex of [0, 1]) {
+      const prior = result.records[priorIndex] as unknown as Record<string, unknown>;
+      const expected = identityFor(String(prior.policySha));
+      expect(prior.status, variant.name).toBe("completed");
+      expect(Object.hasOwn(prior, "runtimeDigest"), variant.name).toBe(true);
+      expect(prior.runtimeDigest, variant.name).toBe(expected.runtimeDigest);
+      expect(Object.hasOwn(prior, "policyMode"), variant.name).toBe(true);
+      expect(prior.policyMode, variant.name).toBe(expected.policyMode);
+    }
+
+    const target = result.records[targetReviewIndex] as unknown as Record<string, unknown>;
+    const targetExpected = identityFor(String(target.policySha));
+    expect(target.policySha, variant.name).toBe("policy-baseline");
+    expect(target.repeat, variant.name).toBe(2);
+    expect(target.status, variant.name).toBe("completed");
+    expect(result.runs[targetReviewIndex]!.status, variant.name).toBe("completed");
+    for (const field of ["runtimeDigest", "policyMode"] as const) {
+      if (variant.omitted.includes(field)) {
+        expect(Object.hasOwn(target, field), `${variant.name} ${field}`).toBe(false);
+      } else {
+        expect(Object.hasOwn(target, field), `${variant.name} ${field}`).toBe(true);
+        expect(target[field], `${variant.name} ${field}`).toBe(targetExpected[field]);
+      }
+    }
+
+    const following = result.records[3] as unknown as Record<string, unknown>;
+    expect(following.status, variant.name).toBe("completed");
+    expect(Object.hasOwn(following, "runtimeDigest"), variant.name).toBe(true);
+    expect(Object.hasOwn(following, "policyMode"), variant.name).toBe(true);
+  }
+});
+
+test("#a9-red: per-run worker deadline_exceeded continues remaining runs while cancellation and global deadline still stop", async () => {
+  const nowValue = 1_700_000_000_000;
+  const runTimeoutMs = 5_000;
+  const timeoutResponse = (request: EvaluationReviewRequest): EvaluationReviewWorkerResponse => ({
+    protocol: REVIEW_EVAL_WORKER_PROTOCOL,
+    action: "review",
+    policySha: request.policy.policySha,
+    fixtureId: request.modelInput.fixtureId,
+    repositoryId: request.modelInput.repositoryId,
+    mergeBaseSha: request.modelInput.mergeBaseSha,
+    status: "timeout",
+    errorCode: "deadline_exceeded",
+    error: "Evaluation deadline exceeded",
+    analysis: null,
+    renderedReview: null,
+    stdoutBytes: 0,
+    stderrBytes: 0,
+    durationMs: 0,
+  });
+  const cancelledResponse = (request: EvaluationReviewRequest): EvaluationReviewWorkerResponse => ({
+    ...timeoutResponse(request),
+    status: "cancelled",
+    errorCode: "aborted",
+    error: "Evaluation review was cancelled",
+  });
+
+  const deadlineScenarios: readonly {
+    readonly name: string;
+    readonly deadlineAt?: number;
+    readonly continues: boolean;
+  }[] = [
+    { name: "no global deadline", continues: true },
+    { name: "per-run earlier than global deadline", deadlineAt: nowValue + 60_000, continues: true },
+    { name: "global earlier than per-run deadline", deadlineAt: nowValue + 2_000, continues: false },
+  ];
+  for (const scenario of deadlineScenarios) {
+    let clock = nowValue;
+    const reviewRequests: EvaluationReviewRequest[] = [];
+    const transport: EvaluationWorkerTransport = async (request) => {
+      if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+      reviewRequests.push(request);
+      if (reviewRequests.length === 1) {
+        clock = request.deadlineAt ?? clock;
+        return timeoutResponse(request);
+      }
+      return completedReview(request);
+    };
+    const limits: EvaluationLimits =
+      scenario.deadlineAt === undefined ? { runTimeoutMs } : { runTimeoutMs, deadlineAt: scenario.deadlineAt };
+    const result = await runReviewEvaluationComparison(baseRunOptions(transport, { limits, now: () => clock }));
+
+    const firstDeadline = Math.min(scenario.deadlineAt ?? nowValue + runTimeoutMs, nowValue + runTimeoutMs);
+    expect(reviewRequests.length > 0, scenario.name).toBe(true);
+    expect(reviewRequests[0]!.deadlineAt, scenario.name).toBe(firstDeadline);
+    expect(result.records[0]!.status, scenario.name).toBe("timeout");
+    expect(result.records[0]!.errorCode, scenario.name).toBe("deadline_exceeded");
+    expect(result.aborted, scenario.name).toBe(false);
+    if (scenario.continues) {
+      expect(reviewRequests, scenario.name).toHaveLength(2);
+      expect(reviewRequests[1]!.deadlineAt, scenario.name).toBe(firstDeadline + runTimeoutMs);
+      expect(result.records[1]!.status, scenario.name).toBe("completed");
+      expect(result.records[1]!.errorCode, scenario.name).toBeUndefined();
+      expect(result.runs[1]!.status, scenario.name).toBe("completed");
+    } else {
+      expect(reviewRequests, scenario.name).toHaveLength(1);
+      expect(result.records[1]!.status, scenario.name).toBe("timeout");
+      expect(result.records[1]!.errorCode, scenario.name).toBe("deadline_exceeded");
+    }
+  }
+
+  const cancelRequests: EvaluationReviewRequest[] = [];
+  const cancelTransport: EvaluationWorkerTransport = async (request) => {
+    if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+    cancelRequests.push(request);
+    return cancelledResponse(request);
+  };
+  const cancelled = await runReviewEvaluationComparison(
+    baseRunOptions(cancelTransport, { limits: { runTimeoutMs }, now: () => nowValue }),
+  );
+  expect(cancelRequests).toHaveLength(1);
+  expect(cancelled.aborted).toBe(true);
+  expect(cancelled.records.every((record) => record.status === "cancelled")).toBe(true);
+  expect(cancelled.records.every((record) => record.errorCode === "aborted")).toBe(true);
 });

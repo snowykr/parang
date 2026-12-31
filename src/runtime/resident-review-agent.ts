@@ -766,6 +766,7 @@ export class ResidentReviewAgent {
               return await this.options.execute({
                 descriptor,
                 signal: run.abort.signal,
+                deadlineAt: executionClock.deadlineMs,
                 retainResult,
                 retainOperatorStopped: (proof) => {
                   if (!(run.abort.signal.reason instanceof OperatorRequeueAbort))

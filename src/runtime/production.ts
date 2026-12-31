@@ -91,6 +91,7 @@ import {
 } from "./gjc-controller-worktree.js";
 import {
   CheckoutPolicyBlockedError,
+  DEFAULT_GJC_REVIEW_POLICY_MODE,
   GjcReviewSessionExitError,
   gjcReviewPolicyDigest,
   isCommentReviewCompletion,
@@ -3238,6 +3239,7 @@ async function createProductionRoleRuntime(
       let localProgressCheck: (() => ReviewProgressStatus) | undefined;
       let localExecutionClockStartedAtMs: number | undefined;
       let localExecutionClockDurationMs: number | undefined;
+      let localExecutionDeadlineAt: number | undefined;
       let localExecutionClockRecorded = false;
       let localExecutionClockWarned = false;
       let localExecutionBudget: LocalReviewExecutionBudget | undefined;
@@ -3693,6 +3695,7 @@ async function createProductionRoleRuntime(
         if (!remote) {
           localExecutionClockStartedAtMs = Date.now();
           localExecutionClockDurationMs = executionTimeoutMs;
+          localExecutionDeadlineAt = localExecutionClockStartedAtMs + localExecutionClockDurationMs;
           localExecutionBudget = new LocalReviewExecutionBudget({
             startedAtMs: localExecutionClockStartedAtMs,
             reviewAborted: reviewAborter.signal,
@@ -4095,11 +4098,13 @@ async function createProductionRoleRuntime(
                     cwd: worktree!.path,
                     agentDir: required(environment, "PARANG_GJC_AGENT_DIR"),
                     preset,
+                    policyMode: DEFAULT_GJC_REVIEW_POLICY_MODE,
                     pullRequestUrl,
                     repositoryId: repository.id,
                     headSha: job.headSha,
                     baseSha: job.baseSha,
                     mergeBaseSha: worktree!.mergeBaseSha,
+                    ...(localExecutionDeadlineAt === undefined ? {} : { deadlineAt: localExecutionDeadlineAt }),
                     onRunnerHandoff: recordLocalExecutionAdmission,
                     onProgressCheckReady: (check) => {
                       localProgressCheck = check;

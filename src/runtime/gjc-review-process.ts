@@ -42,17 +42,34 @@ import {
   steerableCounterchecks,
   stripTaskDuplicatePolicy,
 } from "./gjc-review-adjudication.js";
-import { ReviewDiagnosticsObserver } from "./gjc-review-diagnostics.js";
+import { ReviewDiagnosticsObserver, type ReviewEquivalenceCounter } from "./gjc-review-diagnostics.js";
+import {
+  applyEquivalenceConfirmation,
+  confirmEquivalenceProofs,
+  type EquivalenceGroup,
+  type EquivalenceSnapshot,
+  equivalenceModelResponseMatches,
+} from "./gjc-review-equivalence.js";
+import {
+  buildEquivalenceProofCitationVerifier,
+  equivalenceResubmissionDiffersOnlyByExplanationOrOrder,
+  parseEquivalenceDeadlineAt,
+  prepareEquivalenceBatch,
+  validateEquivalenceReplacement,
+} from "./gjc-review-equivalence-finalize.js";
 import {
   REVIEW_CRITIC_EVIDENCE_ERROR,
   ReviewCriticEvidence,
   ReviewCriticEvidenceError,
+  type ReviewEquivalenceBatch,
 } from "./gjc-review-evidence.js";
 import {
   GJC_REVIEW_EXECUTION_POLICY,
+  type GjcReviewPolicyMode,
   INITIAL_CRITIC_TASK_POLICY,
   REVIEW_CONFIG_EXIT_CODE,
   REVIEW_PREVIEW_POLICY,
+  resolveGjcReviewPolicyMode,
 } from "./gjc-review-policy.js";
 import {
   REVIEW_CREDENTIAL_HEADER,
@@ -448,6 +465,17 @@ export async function runReviewProcess(
   // this cached call keeps the guarantee if that import order is ever changed.
   const hardened = disableProcessDumpable();
   if (credentials !== undefined) detachReviewStdin();
+  const rawPolicyMode = process.env.PARANG_REVIEW_POLICY_MODE;
+  delete process.env.PARANG_REVIEW_POLICY_MODE;
+  let policyMode: GjcReviewPolicyMode;
+  try {
+    policyMode = resolveGjcReviewPolicyMode(rawPolicyMode);
+  } catch (error) {
+    throw new ReviewConfigurationError(error instanceof Error ? error.message : "Unsupported GJC review policy mode");
+  }
+  const rawDeadlineAt = process.env.PARANG_REVIEW_DEADLINE_AT_MS;
+  delete process.env.PARANG_REVIEW_DEADLINE_AT_MS;
+  const optionalDeadlineAt = parseEquivalenceDeadlineAt(rawDeadlineAt);
   let attributionMetadata: ReviewAttributionMetadata | undefined;
   if (options.attributionContext !== undefined) {
     try {
@@ -547,9 +575,120 @@ export async function runReviewProcess(
   criticEvidence = new ReviewCriticEvidence(
     () => session.getSubagentLifecycleStatuses(),
     (axes) => diagnostics?.observeAcceptedAxes(axes),
+    { equivalenceOrigins: policyMode === "v4/equivalence-v1" },
   );
+  type PendingEquivalence = {
+    readonly batch: ReviewEquivalenceBatch;
+    readonly snapshot: EquivalenceSnapshot;
+    readonly groups: readonly EquivalenceGroup[];
+    readonly hostText: string;
+    readonly hostAnalysis: NativeReviewAnalysis;
+    readonly hostAssignments: Set<string>;
+    readonly childIds: Set<string>;
+  };
+  const CUTOFF_TOKEN = Symbol("review-equivalence-cutoff");
+  let pendingEquivalence: PendingEquivalence | undefined;
+  let equivalenceRequested = false;
+  // Frozen F_host kept apart from the optional batch until a required gate
+  // either passes its first evaluation or discards it on a required re-steer.
+  let requiredFrozenHost: string | undefined;
+  let cutoffReached = false;
+  let cutoffFallbackText: string | undefined;
+  let cutoffSignal: Promise<typeof CUTOFF_TOKEN> | undefined;
+  let cutoffTimer: ReturnType<typeof setTimeout> | undefined;
+  let cancelOptionalChild: (id: string) => boolean = () => false;
+  const cancelTrackedOptionalChildren = (): void => {
+    if (!pendingEquivalence) return;
+    for (const id of [...pendingEquivalence.childIds]) cancelOptionalChild(id);
+  };
+  const disarmOptionalCutoff = (): void => {
+    if (cutoffTimer !== undefined) {
+      clearTimeout(cutoffTimer);
+      cutoffTimer = undefined;
+    }
+    cutoffSignal = undefined;
+  };
+  const armOptionalCutoff = (cutoffAt: number, hostText: string): void => {
+    cutoffFallbackText = hostText;
+    let resolveCutoff!: () => void;
+    cutoffSignal = new Promise<typeof CUTOFF_TOKEN>((resolve) => {
+      resolveCutoff = () => resolve(CUTOFF_TOKEN);
+    });
+    const schedule = (delay: number): void => {
+      cutoffTimer = setTimeout(
+        () => {
+          const remaining = cutoffAt - Date.now();
+          if (remaining > 0) {
+            schedule(remaining);
+            return;
+          }
+          if (cutoffReached) return;
+          cutoffReached = true;
+          cancelTrackedOptionalChildren();
+          diagnostics?.observeEquivalence("cutoff");
+          diagnostics?.observeEquivalence("fallback");
+          const pending = pendingEquivalence;
+          pending?.snapshot.groupIds.forEach(() => {
+            diagnostics?.observeEquivalence("unintegrated");
+          });
+          pending?.batch.dispose();
+          if (pendingEquivalence === pending) pendingEquivalence = undefined;
+          resolveCutoff();
+        },
+        Math.min(Math.max(0, delay), 2_147_483_647),
+      );
+      cutoffTimer.unref();
+    };
+    schedule(cutoffAt - Date.now());
+  };
+  const recordEquivalenceAssignments = (args: unknown): void => {
+    const pending = pendingEquivalence;
+    if (!pending) return;
+    const tasks = (args as { tasks?: unknown } | null | undefined)?.tasks;
+    if (!Array.isArray(tasks)) return;
+    for (const task of tasks) {
+      const assignment = task && typeof task === "object" ? (task as { assignment?: unknown }).assignment : undefined;
+      if (typeof assignment !== "string") continue;
+      if (
+        pending.snapshot.pairs.some(
+          (pair) =>
+            assignment.includes(pending.snapshot.snapshotDigest) &&
+            assignment.includes(pair.pairId) &&
+            assignment.includes(pair.assignment),
+        )
+      )
+        pending.hostAssignments.add(assignment);
+    }
+  };
+  const observeEquivalenceProgress = (event: unknown): void => {
+    const pending = pendingEquivalence;
+    if (!pending) return;
+    const payload = event && typeof event === "object" ? (event as Record<string, unknown>) : undefined;
+    const progress =
+      payload && payload.progress && typeof payload.progress === "object"
+        ? (payload.progress as Record<string, unknown>)
+        : undefined;
+    const assignment =
+      typeof payload?.assignment === "string"
+        ? payload.assignment
+        : typeof progress?.assignment === "string"
+          ? progress.assignment
+          : undefined;
+    const id = progress && typeof progress.id === "string" ? progress.id : undefined;
+    if (!assignment || !id || !pending.hostAssignments.has(assignment)) return;
+    if (cutoffReached) {
+      cancelOptionalChild(id);
+      return;
+    }
+    pending.childIds.add(id);
+  };
   const priorStream = session.agent.streamFn;
   const reviewStream: typeof priorStream = (model, context, options) => {
+    // After the local optional cutoff the frozen F_host is already the terminal
+    // result. Cancelling the stalled optional child can resolve the coordinator's
+    // await, so reject any new coordinator model request before it is dispatched
+    // to the provider; disposal aborts this pending stream without a provider call.
+    if (cutoffReached) return new Promise<never>(() => {});
     const initialCohortPending = criticEvidence.initialCohortPending();
     if (initialCohortPending || criticEvidence.state().kind === "rejected") {
       // SDK custom tools are always included; do not advertise preview without an accepted cohort.
@@ -603,8 +742,9 @@ export async function runReviewProcess(
     }
     if (context.toolCall.name === "task") {
       stripTaskDuplicatePolicy(context.args);
-      const denied = criticEvidence.canonicalizeTaskArgs(context.toolCall.id, context.args);
+      const denied = criticEvidence.canonicalizeTaskArgs(context.toolCall.id, context.args, pendingEquivalence?.batch);
       if (denied?.block) return denied;
+      recordEquivalenceAssignments(context.args);
       return guarded;
     }
     if (context.toolCall.name !== "subagent") return guarded;
@@ -713,6 +853,8 @@ export async function runReviewProcess(
       import("@gajae-code/coding-agent/task/types"),
       import("@gajae-code/coding-agent/async/job-manager"),
     ]);
+    // Only subagent ids whose assignment was host-issued for the frozen equivalence batch are cancelled at cutoff.
+    cancelOptionalChild = (id) => AsyncJobManager.instance()?.cancelSubagent(id) ?? false;
     // The session's job manager is the process-global one: this process runs one top-level session.
     const watchdog = new ReviewCriticWatchdog(
       (id) => AsyncJobManager.instance()?.cancelSubagent(id) ?? false,
@@ -726,14 +868,15 @@ export async function runReviewProcess(
     // from inside a listener never precedes the event that listener carries.
     unsubscribers.push(
       eventBus.on(channels.TASK_SUBAGENT_LIFECYCLE_CHANNEL, (event) => {
-        gate(() => criticEvidence.observeLifecycle(event));
+        gate(() => criticEvidence.observeLifecycle(event, pendingEquivalence?.batch));
         observe(() => diagnostics?.observeLifecycle(event));
         watchdog.observeLifecycle(event);
       }),
       eventBus.on(channels.TASK_SUBAGENT_PROGRESS_CHANNEL, (event) => {
-        gate(() => criticEvidence.observeProgress(event));
+        gate(() => criticEvidence.observeProgress(event, pendingEquivalence?.batch));
         observe(() => diagnostics?.observeProgress(event));
         watchdog.observeProgress(event);
+        observeEquivalenceProgress(event);
       }),
       // A critic's buffered events can arrive in one burst that runs no timer
       // until it ends; this listener runs on each of them.
@@ -832,7 +975,9 @@ export async function runReviewProcess(
         await Bun.sleep(100);
       }
     };
-    type Step = { text: string } | { reason: ReviewSteeringReason; message: string; fail: () => never };
+    type Step =
+      | { text: string; frozenAccepted?: true }
+      | { reason: ReviewSteeringReason; message: string; fail: () => never };
     const failWith = (message: string) => (): never => {
       throw new Error(`${message} after ${steering.turns} steering turns`);
     };
@@ -852,6 +997,170 @@ export async function runReviewProcess(
         throw new Error(REVIEW_CRITIC_EVIDENCE_ERROR);
       },
     });
+    const observeCounter = (counter: ReviewEquivalenceCounter): void => {
+      diagnostics?.observeEquivalence(counter);
+    };
+    const fallbackTerminal = (pending: PendingEquivalence, frozenAccepted = false): Step => {
+      disarmOptionalCutoff();
+      observeCounter("fallback");
+      pending.snapshot.groupIds.forEach(() => {
+        observeCounter("unintegrated");
+      });
+      pending.batch.dispose();
+      if (pendingEquivalence === pending) pendingEquivalence = undefined;
+      return frozenAccepted ? { text: pending.hostText, frozenAccepted: true } : { text: pending.hostText };
+    };
+    // The optional batch ends before a required gate steers the resubmission:
+    // its work, cutoff timer and proofs stop and are never resumed or re-armed.
+    const closeOptionalEquivalence = (): void => {
+      const pending = pendingEquivalence;
+      requiredFrozenHost = pending?.hostText;
+      disarmOptionalCutoff();
+      cancelTrackedOptionalChildren();
+      pending?.batch.dispose();
+      pendingEquivalence = undefined;
+    };
+    const raceOptionalCutoff = async <T>(work: Promise<T>): Promise<T | typeof CUTOFF_TOKEN> => {
+      const signal = cutoffSignal;
+      if (signal === undefined) return work;
+      return Promise.race([work, signal]);
+    };
+    const cutoffTerminal = (): string => {
+      if (cutoffFallbackText === undefined) throw new Error("Review optional cutoff had no frozen fallback");
+      return cutoffFallbackText;
+    };
+    /**
+     * One terminal finalizer for every accepted host return point: freezes F_model
+     * and F_host, requests the single optional equivalence batch when allowed,
+     * then compares the resubmitted model text directly with F_model before
+     * accepting a host-validated replacement or keeping F_host unchanged.
+     */
+    const terminalAccepted = async (
+      hostText: string,
+      hostAnalysis: NativeReviewAnalysis,
+      modelText: string,
+    ): Promise<Step> => {
+      if (policyMode !== "v4/equivalence-v1" || attributionContext === undefined || commits === undefined)
+        return { text: hostText };
+      if (optionalDeadlineAt === undefined) return { text: hostText };
+      if (!equivalenceRequested) {
+        const origins = criticEvidence.equivalenceOrigins(hostAnalysis.findings);
+        const prepared = prepareEquivalenceBatch({
+          policyMode,
+          deadlineAt: optionalDeadlineAt,
+          now: Date.now(),
+          remainingSteeringTurns: REVIEW_STEERING_TURN_LIMIT - steering.turns,
+          headSha: commits.headSha,
+          baseSha: commits.baseSha,
+          origins,
+          hostFindings: hostAnalysis.findings,
+          modelText,
+          ...(diagnostics ? { observe: observeCounter } : {}),
+        });
+        if (prepared === undefined) return { text: hostText };
+        let createdBatch: ReviewEquivalenceBatch | undefined;
+        gate(() => {
+          createdBatch = criticEvidence.requireEquivalenceBatch(prepared.snapshot, prepared.groups);
+        });
+        const batch = createdBatch;
+        if (batch === undefined) throw new Error(REVIEW_CRITIC_EVIDENCE_ERROR);
+        if (cutoffReached) {
+          batch.dispose();
+          return { text: hostText };
+        }
+        const frozenHostAnalysis = JSON.parse(JSON.stringify(hostAnalysis)) as NativeReviewAnalysis;
+        pendingEquivalence = {
+          batch,
+          snapshot: prepared.snapshot,
+          groups: prepared.groups,
+          hostText,
+          hostAnalysis: frozenHostAnalysis,
+          hostAssignments: new Set(),
+          childIds: new Set(),
+        };
+        equivalenceRequested = true;
+        armOptionalCutoff(prepared.cutoffAt, hostText);
+        prepared.snapshot.pairs.forEach(() => {
+          observeCounter("requested");
+        });
+        return {
+          reason: "equivalence",
+          message: prepared.message,
+          fail: failWith("Optional equivalence work did not complete"),
+        };
+      }
+      const pending = pendingEquivalence;
+      if (pending === undefined) return { text: hostText };
+      if (cutoffReached) return { text: pending.hostText };
+      if (!equivalenceModelResponseMatches(pending.snapshot, modelText)) {
+        pending.snapshot.pairs.forEach(() => {
+          observeCounter("rejected");
+        });
+        return fallbackTerminal(pending);
+      }
+      let finalText: string | undefined;
+      try {
+        const rawProofs = pending.batch.equivalenceProofs();
+        const verifier = await buildEquivalenceProofCitationVerifier({
+          rawProofs,
+          headSha: commits.headSha,
+          baseSha: commits.baseSha,
+          mergeBaseSha: attributionMetadata?.mergeBaseSha ?? commits.baseSha,
+          readEvidence,
+          signal: evidenceAborter.signal,
+        });
+        if (cutoffReached) return { text: pending.hostText };
+        const confirmation = confirmEquivalenceProofs(pending.snapshot, rawProofs, verifier);
+        confirmation.rejections.forEach((rejection) => {
+          if (rejection.reason === "missing") observeCounter("confirmationMissing");
+        });
+        if (!confirmation.confirmed) {
+          confirmation.rejections.forEach(() => {
+            observeCounter("rejected");
+          });
+          return fallbackTerminal(pending);
+        }
+        pending.snapshot.pairs.forEach(() => {
+          observeCounter("confirmed");
+        });
+        const replacement = applyEquivalenceConfirmation(pending.snapshot, pending.groups, confirmation);
+        if (!replacement.replaced) return fallbackTerminal(pending);
+        finalText = await validateEquivalenceReplacement({
+          snapshot: pending.snapshot,
+          groups: pending.groups,
+          replacement,
+          hostAnalysis: pending.hostAnalysis,
+          headSha: commits.headSha,
+          baseSha: commits.baseSha,
+          readEvidence,
+          signal: evidenceAborter.signal,
+          assertRequiredEvidence: () => criticEvidence.assertAccepted(),
+        });
+      } catch (error) {
+        if (aborted || evidenceAborter.signal.aborted) throw error;
+        finalText = undefined;
+      }
+      if (cutoffReached) return { text: pending.hostText };
+      if (finalText === undefined) return fallbackTerminal(pending);
+      disarmOptionalCutoff();
+      pending.snapshot.groupIds.forEach(() => {
+        observeCounter("integrated");
+      });
+      pending.batch.dispose();
+      if (pendingEquivalence === pending) pendingEquivalence = undefined;
+      return { text: finalText };
+    };
+    // A resubmission that enters the required gates after closing the optional
+    // batch keeps the frozen F_host only when its first evaluation passes them
+    // without steering; a required re-steer discards that fallback.
+    const acceptedTerminal = async (
+      hostText: string,
+      hostAnalysis: NativeReviewAnalysis,
+      modelText: string,
+    ): Promise<Step> => {
+      if (requiredFrozenHost !== undefined) return { text: requiredFrozenHost };
+      return terminalAccepted(hostText, hostAnalysis, modelText);
+    };
     /** Judges only an assistant message produced since the latest prompt. */
     const evaluate = async (): Promise<Step> => {
       const final = lastAssistant;
@@ -874,6 +1183,32 @@ export async function runReviewProcess(
               .map((part) => part.text)
               .join("")
           : "";
+      // A failed or empty optional follow-up abandons only the optional batch:
+      // the already accepted F_host stands without consuming a steering turn.
+      if (equivalenceRequested && pendingEquivalence !== undefined) {
+        const pending = pendingEquivalence;
+        if (cutoffReached) return { text: pending.hostText };
+        if (!text.trim()) return fallbackTerminal(pending, true);
+      }
+      // A resubmission after the optional equivalence batch is compared directly
+      // with the frozen F_model. An exact match was already host-validated and
+      // goes straight to proof checks; a reworded or reordered resubmission
+      // discards the proofs and keeps F_host. Any other mismatch must pass the
+      // existing result, evidence, adjudication and attribution gates first.
+      if (gate.kind === "accepted" && equivalenceRequested && pendingEquivalence !== undefined) {
+        const pending = pendingEquivalence;
+        if (equivalenceModelResponseMatches(pending.snapshot, text))
+          return terminalAccepted(pending.hostText, pending.hostAnalysis, text);
+        if (equivalenceResubmissionDiffersOnlyByExplanationOrOrder(pending.snapshot, text)) {
+          pending.snapshot.pairs.forEach(() => {
+            observeCounter("rejected");
+          });
+          return fallbackTerminal(pending);
+        }
+        // This resubmission must reach the required gates; the optional batch
+        // cannot later rescue a provider error, stall or F_model resubmission.
+        closeOptionalEquivalence();
+      }
       if (!text.trim())
         return {
           reason: "final_message",
@@ -1048,6 +1383,8 @@ export async function runReviewProcess(
           ? (receipt, detail) => {
               adjudicationFailure = receipt;
               adjudicationDetail = detail;
+              if (receipt.multiKey) observeCounter("premergeMultiKey");
+              if (receipt.sameTitle) observeCounter("premergeSameTitle");
             }
           : undefined,
       );
@@ -1115,9 +1452,9 @@ export async function runReviewProcess(
             ...(hostConfirmations === undefined ? {} : { hostConfirmations }),
           });
           if (attributionUnprovenWithdrawn && rebuilt.verdict === "APPROVED") failUnprovenApproval();
-          return { text: JSON.stringify(rebuilt) };
+          return acceptedTerminal(JSON.stringify(rebuilt), rebuilt, text);
         }
-        if (!hasHostConfirmation) return { text };
+        if (!hasHostConfirmation) return acceptedTerminal(text, checked.analysis, text);
         const confirmed = finalizeAttributionAnalysis(checked.analysis, classification.decisions, {
           assertRequiredEvidence: () => criticEvidence.assertAccepted(),
           ...(hostConfirmations === undefined ? {} : { hostConfirmations }),
@@ -1127,7 +1464,7 @@ export async function runReviewProcess(
             "regenerated_result_invalid",
             "Host-confirmed review analysis was not serialized for handoff",
           );
-        return { text: confirmed.text };
+        return acceptedTerminal(confirmed.text, confirmed.analysis, text);
       }
       const confirmationFailures = classification.failures.filter(
         (failure) => failure.reason === "independent_confirmation_required",
@@ -1221,25 +1558,46 @@ export async function runReviewProcess(
         (attributionUnprovenWithdrawn || classification.failures.some(({ index }) => movedConsequential.has(index)))
       )
         failUnprovenApproval();
-      return { text: finalized.text };
+      return acceptedTerminal(finalized.text, finalized.analysis, text);
     };
     lastAssistant = undefined;
     await session.prompt(prompt);
     let text: string;
+    let terminalFrozen = false;
     for (;;) {
       await abortTask;
       if (observationFailure) throw observationFailure;
       if (aborted) throw new Error("Review session was aborted");
+      if (cutoffReached) {
+        text = cutoffTerminal();
+        terminalFrozen = true;
+        break;
+      }
       // Background completions can start their own coordinator turn after `prompt` returns.
-      await settle();
-      const step = await evaluate();
+      const settled = await raceOptionalCutoff(settle());
+      if (observationFailure) throw observationFailure;
+      if (aborted) throw new Error("Review session was aborted");
+      if (cutoffReached || typeof settled === "symbol") {
+        text = cutoffTerminal();
+        terminalFrozen = true;
+        break;
+      }
+      const evaluated = await raceOptionalCutoff(evaluate());
       // An abort during the evidence check fails its reads; that is not a finding to steer.
       if (observationFailure) throw observationFailure;
       if (aborted) throw new Error("Review session was aborted");
-      if ("text" in step) {
-        text = step.text;
+      if (cutoffReached || typeof evaluated === "symbol") {
+        text = cutoffTerminal();
+        terminalFrozen = true;
         break;
       }
+      const step = evaluated as Step;
+      if ("text" in step) {
+        text = step.text;
+        terminalFrozen = step.frozenAccepted === true;
+        break;
+      }
+      requiredFrozenHost = undefined;
       if (steering.turns >= REVIEW_STEERING_TURN_LIMIT) {
         steering.unresolved = step.reason;
         step.fail();
@@ -1249,17 +1607,26 @@ export async function runReviewProcess(
       diagnostics?.setSteering(steering);
       lastAssistant = undefined;
       // A background completion may have started its own turn; the message then waits for it.
-      await session.prompt(step.message, { streamingBehavior: "followUp" });
+      const prompted = await raceOptionalCutoff(
+        session.prompt(step.message, { streamingBehavior: "followUp" }).then(() => undefined),
+      );
+      if (observationFailure) throw observationFailure;
+      if (aborted) throw new Error("Review session was aborted");
+      if (cutoffReached || typeof prompted === "symbol") {
+        text = cutoffTerminal();
+        terminalFrozen = true;
+        break;
+      }
     }
     if (observationFailure) throw observationFailure;
     if (abortRejected) throw new Error("Review abort cleanup failed");
     if (aborted) throw new Error("Review session was aborted");
-    criticEvidence.assertAccepted();
+    if (!terminalFrozen) criticEvidence.assertAccepted();
     if (terminalSocket) await sendReviewTerminalAnalysis(terminalSocket, text);
     if (observationFailure) throw observationFailure;
     if (abortRejected) throw new Error("Review abort cleanup failed");
     if (aborted) throw new Error("Review session was aborted");
-    criticEvidence.assertAccepted();
+    if (!terminalFrozen) criticEvidence.assertAccepted();
     completed = true;
     diagnostics?.finish("completed", true);
     await new Promise<void>((resolve) => process.stdout.write(text, () => resolve()));
@@ -1276,7 +1643,11 @@ export async function runReviewProcess(
     throw observationFailure ?? error;
   } finally {
     if (checkpointTimer) clearInterval(checkpointTimer);
-    if (watchdogTimer) clearInterval(watchdogTimer);
+    if (watchdogTimer) clearTimeout(watchdogTimer);
+    if (cutoffTimer) clearTimeout(cutoffTimer);
+    pendingEquivalence?.batch.dispose();
+    pendingEquivalence = undefined;
+    cutoffFallbackText = undefined;
     for (const unsubscribe of unsubscribers) unsubscribe();
     if (session.agent.streamFn === reviewStream) session.agent.streamFn = priorStream;
     if (session.agent.beforeToolCall === vetoSubagentControl) {

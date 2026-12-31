@@ -1,4 +1,5 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
+import type { GjcReviewPolicyMode } from "../runtime/gjc-review-policy.js";
 import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 
 export interface PolicyRepositoryIdentityV1 {
@@ -32,8 +33,12 @@ export interface PolicyRepositoryIdentityV1 {
  * host (`github.com` for api.github.com, however the file spells it) and the
  * single-turn review policy.
  */
-export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, githubHost: string): string {
-  const policyBinding = gjcReviewPolicyBinding();
+export function policyReviewConfigId(
+  repository: PolicyRepositoryIdentityV1,
+  githubHost: string,
+  mode?: GjcReviewPolicyMode,
+): string {
+  const policyBinding = gjcReviewPolicyBinding(mode);
   const generation = repository.ciEnforcementGeneration ?? 0;
   const policyRevision = repository.ciPolicyRevision ?? 0;
   // Keep the pre-generation field shape for generation 0 so an existing
@@ -68,7 +73,7 @@ export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, git
       githubHost,
       reviewPolicy: {
         policyBinding,
-        policyBindingDigest: gjcReviewPolicyDigest(),
+        policyBindingDigest: gjcReviewPolicyDigest(mode),
       },
     } as unknown as JsonValue),
   );
