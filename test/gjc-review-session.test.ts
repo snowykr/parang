@@ -1150,6 +1150,7 @@ test("#442 restore plan", () => {
     expect(instructions).toContain(
       "When carrying a candidate into the coordinator's initial result, preserve ledger identity: copy title, explanation, action and citation site exactly.",
     );
+    expect(instructions).toContain("Preserve the first candidate's complete attribution witness unchanged.");
   }
 });
 
@@ -1271,6 +1272,7 @@ test("requires actual lifecycle and downstream evidence while preserving immutab
   expect(GJC_REVIEW_PROMPT).toContain(
     "Mixed-conflict previews report only differing comparable field names, not values",
   );
+  expect(GJC_REVIEW_PROMPT).toContain("0-based draft positions distinct from 1-based candidate keys");
   expect(GJC_REVIEW_PROMPT).toContain("No host-owned IDs, publication events, body, marker, digest or provenance");
   expect(GJC_REVIEW_CRITIC).toContain("host renderer and deterministic publisher own the consolidated review");
 });

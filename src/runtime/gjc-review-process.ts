@@ -1287,9 +1287,8 @@ export async function runReviewProcess(
         const unappliedRestoration = confirmedKeys.some(
           (candidate) => !confirmed.some((match) => match.candidate === candidate),
         );
-        const blockedRestoration = confirmed.some(
-          ({ candidate }) => pendingRestoration.requested.includes(candidate) && blocked.includes(candidate),
-        );
+        // A frozen blocked key wins for any confirmed key, independent of whether the repair restored its disposition.
+        const blockedRestoration = confirmedKeys.some((candidate) => blocked.includes(candidate));
         if (
           !blockedRestoration &&
           !unappliedRestoration &&

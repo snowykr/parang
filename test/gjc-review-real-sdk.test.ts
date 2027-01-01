@@ -3769,6 +3769,31 @@ test.concurrent(
 );
 
 test.concurrent(
+  "#blocked35-red frozen blocked: leaving a confirmed blocked original unchanged is rejected with a blocked receipt and no unapplied fixed line",
+  async () => {
+    const overmerged: Finding = { ...ledgerCandidate, axes: ["A2", "A6"], severity: "P2", blocking: true };
+    const initial = analysis([overmerged]);
+    const result = await runLedgerAxesRestoration([initial, initial], initial);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "blocked");
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.terminalResults).toEqual([]);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    for (const message of messages) {
+      expect(message).toContain("Host ledger: A2:1 axes=A2 severity=P1 blocking=true.");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/);
+    }
+    expectSecondSteeringRestorationMismatch(messages, "A2:1=blocked");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
   "#442 restore plan: REPLACE targets the original downgrade even after the repair moves it to index zero",
   async () => {
     const unrelated: Finding = { ...movedSiteNewCandidate(), severity: "P2", blocking: false, axes: ["A4"] };
