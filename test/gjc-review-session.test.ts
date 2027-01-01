@@ -1269,7 +1269,7 @@ test("requires actual lifecycle and downstream evidence while preserving immutab
   expect(GJC_REVIEW_PROMPT).toContain("host independently verifies quotes against the admitted immutable revision");
   expect(GJC_REVIEW_PROMPT).toContain("invented or stale citations fail closed");
   expect(GJC_REVIEW_PROMPT).toContain(
-    "When a mixed-conflict preview reports differing field names for a draft position",
+    "Mixed-conflict previews report only differing comparable field names, not values",
   );
   expect(GJC_REVIEW_PROMPT).toContain("No host-owned IDs, publication events, body, marker, digest or provenance");
   expect(GJC_REVIEW_CRITIC).toContain("host renderer and deterministic publisher own the consolidated review");
