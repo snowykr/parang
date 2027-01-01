@@ -2304,6 +2304,95 @@ test("#461 receipt: preserves optional adjudication receipts across projection, 
   }
 });
 
+test("#35df evaluation classifies only an exact unapplied restoration receipt when the session kind is unknown", async () => {
+  const legacy = projectionRecord(diagnosticFailureSnapshot());
+  const flagsOff = {
+    overflow: false,
+    exact: false,
+    logical: false,
+    multiKey: false,
+    sameTitle: false,
+    missing: 0,
+  } as const;
+  const unapplied = { ...flagsOff, restoration: "unapplied" } as const;
+  const unmatchedDetail = {
+    site: false,
+    axes: false,
+    disposition: false,
+    blocked: false,
+    ambiguous: false,
+    unmatched: true,
+  } as const;
+  const cases = [
+    {
+      name: "unapplied",
+      failureKind: "unknown",
+      adjudication: unapplied,
+      detail: unmatchedDetail,
+      expected: "review_adjudication_error",
+    },
+    {
+      name: "baseline",
+      failureKind: "unknown",
+      adjudication: { ...flagsOff, restoration: "baseline" },
+      expected: "unknown",
+    },
+    {
+      name: "blocked",
+      failureKind: "unknown",
+      adjudication: { ...flagsOff, restoration: "blocked" },
+      expected: "unknown",
+    },
+    { name: "check", failureKind: "unknown", adjudication: { ...flagsOff, restoration: "check" }, expected: "unknown" },
+    { name: "none", failureKind: "unknown", adjudication: { ...flagsOff, restoration: null }, expected: "unknown" },
+    {
+      name: "known kind not overridden",
+      failureKind: "review_critic_evidence_error",
+      adjudication: unapplied,
+      expected: "review_critic_evidence_error",
+    },
+  ] as const;
+  for (const entry of cases) {
+    const snapshot = {
+      ...legacy,
+      adjudication: entry.adjudication,
+      ...("detail" in entry ? { adjudicationDetail: entry.detail } : {}),
+    };
+    const modules = diagnosticSessionModules({
+      snapshot,
+      outcome: "failed",
+      failureKind: entry.failureKind,
+    });
+    let workerResponse: EvaluationReviewWorkerResponse | undefined;
+    const transport: EvaluationWorkerTransport = async (request) => {
+      if (request.action === "preflight") return readyPreflight(request.policy.policySha);
+      workerResponse = (await executeEvaluationWorkerRequest(
+        request,
+        workerDependencies(modules),
+      )) as EvaluationReviewWorkerResponse;
+      return workerResponse;
+    };
+    const result = await runReviewEvaluationPilot(diagnosticPilotOptions(transport));
+
+    expect(workerResponse, entry.name).toBeDefined();
+    expect(workerResponse!.status, entry.name).toBe("failed");
+    expect(workerResponse!.errorCode, entry.name).toBe("session_failed");
+    expect(workerResponse!.failureKind, entry.name).toBe(entry.expected);
+    expect(result.run.status, entry.name).toBe("failed");
+    expect(result.run.errorCode, entry.name).toBe("session_failed");
+    expect(result.run.failureKind, entry.name).toBe(entry.expected);
+    expect(result.record.status, entry.name).toBe("failed");
+    expect(result.record.errorCode, entry.name).toBe("session_failed");
+    expect(result.record.failureKind, entry.name).toBe(entry.expected);
+    for (const output of [workerResponse, result.run, result.record]) {
+      const diagnostics = projectionRecord(diagnosticsOf(output));
+      assertBoundedFailureDiagnostics(diagnostics);
+      expect(diagnostics.adjudication, entry.name).toEqual(entry.adjudication);
+      if ("detail" in entry) expect(diagnostics.adjudicationDetail, entry.name).toEqual(entry.detail);
+    }
+  }
+});
+
 test("#461 receipt: rejects malformed adjudication receipts at projection and parse boundaries", () => {
   const legacy = projectionRecord(diagnosticFailureSnapshot());
   const flagsOff = {

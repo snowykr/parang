@@ -944,6 +944,8 @@ function expectFailed(result: RealReview, error: string, steering: ReviewSteerin
   expect(result.snapshot.steering).toEqual(steering);
 }
 
+const UNAPPLIED_RESTORATION_FIXED_LINE = "error: Review analysis repair did not apply the confirmed restoration";
+
 function expectRestorationReceipt(
   result: RealReview,
   restoration: "blocked" | "unapplied" | "check" | "baseline",
@@ -958,6 +960,8 @@ function expectRestorationReceipt(
     restoration,
   });
   if (restoration !== "unapplied") expect(Object.hasOwn(result.snapshot, "adjudicationDetail")).toBeFalse();
+  if (restoration === "unapplied") expect(result.stderr).toContain(UNAPPLIED_RESTORATION_FIXED_LINE);
+  else expect(result.stderr).not.toContain(UNAPPLIED_RESTORATION_FIXED_LINE);
 }
 
 function expectUnappliedDetail(
@@ -3604,6 +3608,7 @@ test.concurrent(
       "Review analysis repair changed its findings or verdict",
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
+    expect(result.stderr).toContain(UNAPPLIED_RESTORATION_FIXED_LINE);
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
   },
   RUN_TIMEOUT,
@@ -3664,6 +3669,7 @@ test.concurrent(
       "Review analysis repair changed its findings or verdict",
       steered({ adjudication: 1, substance: 1 }, "substance"),
     );
+    expect(result.stderr).toContain(UNAPPLIED_RESTORATION_FIXED_LINE);
     expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
     expectRestorePlan(result, "ADD");
   },
@@ -3758,6 +3764,31 @@ test.concurrent(
       expect(message).toContain("Host ledger: A2:1 axes=A2 severity=P1 blocking=true.");
       expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/);
     }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "#blocked35-red frozen blocked: leaving a confirmed blocked original unchanged is rejected with a blocked receipt and no unapplied fixed line",
+  async () => {
+    const overmerged: Finding = { ...ledgerCandidate, axes: ["A2", "A6"], severity: "P2", blocking: true };
+    const initial = analysis([overmerged]);
+    const result = await runLedgerAxesRestoration([initial, initial], initial);
+    expectFailed(
+      result,
+      "Review analysis repair changed its findings or verdict",
+      steered({ adjudication: 1, substance: 1 }, "substance"),
+    );
+    expectRestorationReceipt(result, "blocked");
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(7);
+    expect(result.terminalResults).toEqual([]);
+    const messages = steeringSent(result);
+    expect(messages).toHaveLength(2);
+    for (const message of messages) {
+      expect(message).toContain("Host ledger: A2:1 axes=A2 severity=P1 blocking=true.");
+      expect(message).not.toMatch(/A2:1 axes=A2 severity=P1 blocking=true (?:ADD\b|REPLACE findings\[\d+\])/);
+    }
+    expectSecondSteeringRestorationMismatch(messages, "A2:1=blocked");
   },
   RUN_TIMEOUT,
 );
@@ -5108,6 +5139,94 @@ const previewMixedCall: Turn = {
   tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify(previewMixedDraft) } }],
 };
 
+// #35df2a33: change only the explanation of the original A2:1 candidate in the
+// first draft while the second draft shares only its citation. A distinct
+// candidate is omitted from the final analysis so the missing-countercheck
+// path is independent of the mixed collision.
+const previewExplanationDraft: Finding[] = [
+  {
+    ...ledgerCandidate,
+    explanation: "Mixed preview changed explanation marker.",
+  },
+  previewMixedDraft[1]!,
+];
+const previewRestoredDraft: Finding[] = [ledgerCandidate, previewMixedDraft[1]!];
+const previewExplanationCall: Turn = {
+  tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify(previewExplanationDraft) } }],
+};
+const previewRestoredCall: Turn = {
+  tools: [{ name: "review_preview", arguments: { findingsJson: JSON.stringify(previewRestoredDraft) } }],
+};
+const previewSeparateOmittedCandidate = finding("export function add(a: number, b: number) {", {
+  title: "Exported signature contradicts the subtraction body",
+  explanation: "The declaration promises addition while the body subtracts.",
+  action: "Align the declaration with the subtraction contract.",
+  evidence: {
+    revision: "head",
+    path: "src/app.ts",
+    startLine: 1,
+    endLine: 1,
+    quote: "export function add(a: number, b: number) {",
+  },
+  attribution: {
+    trigger: "A caller invokes add expecting both arguments to be combined.",
+    before: "The function did not exist before this change.",
+    after: "The added declaration and subtraction body disagree.",
+    causalPath: "The added function introduces a subtraction contract under an addition name.",
+    anchors: [
+      {
+        revision: "head",
+        path: "src/app.ts",
+        startLine: 1,
+        endLine: 1,
+        quote: "export function add(a: number, b: number) {",
+      },
+    ],
+  },
+});
+const previewMixedMissingForbiddenText = [
+  ledgerCandidate.title,
+  ledgerCandidate.explanation,
+  ledgerCandidate.action,
+  previewExplanationDraft[0]!.explanation,
+  previewMixedDraft[1]!.title,
+  previewMixedDraft[1]!.explanation,
+  previewMixedDraft[1]!.action,
+  previewSeparateOmittedCandidate.title,
+  previewSeparateOmittedCandidate.explanation,
+  previewSeparateOmittedCandidate.action,
+  "src/app.ts",
+  "return a - b",
+] as const;
+function previewMixedMissingCritic(hold: ReturnType<typeof safetyHold>): Critic {
+  return async (axis, toolResults) => {
+    if (axis === "A5") await hold.wait();
+    if (toolResults.length > 0) return submitted;
+    return submit({
+      findings: axis === "A2" ? [ledgerCandidate, previewSeparateOmittedCandidate] : [],
+      coverage: { [axis]: "Scripted." },
+      limitations: [],
+    });
+  };
+}
+async function runPreviewMixedMissingReview(finalText: string, protocol: Protocol, preview: Turn) {
+  const hold = safetyHold();
+  try {
+    return await runRealReview(
+      [initialTask, awaitCritics, preview, { text: finalText }, { text: finalText }],
+      previewMixedMissingCritic(hold),
+      (requests) => {
+        if (requests.some((request) => !request.critic && request.toolResults.length === 1)) hold.release();
+        return false;
+      },
+      undefined,
+      { protocol },
+    );
+  } finally {
+    hold.release();
+  }
+}
+
 // #442 single synthetic union: the draft takes its title from one independent
 // candidate and its citation from another, so neither candidate has an owner
 // and both stay on the existing omission/countercheck path.
@@ -5234,7 +5353,10 @@ for (const protocol of ["completions", "codex"] as const) {
       const coordinator = expectPreviewAvailability(result);
       const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
       expect(previewResponse).toBe(
-        ["Review preview only; final validation required.", "A2:1 conflict=mixed title=[0] citation=[0,1]"].join("\n"),
+        [
+          "Review preview only; final validation required.",
+          "A2:1 conflict=mixed title=[0] citation=[0,1] diff=0:title,explanation,action;1:title,explanation,action",
+        ].join("\n"),
       );
       for (const forbidden of [
         previewMixedDraft[0]!.title,
@@ -5247,6 +5369,109 @@ for (const protocol of ["completions", "codex"] as const) {
         "return a - b",
       ])
         expect(previewResponse).not.toContain(forbidden);
+      expect(previewResponse).not.toContain("add subtracts");
+      expect(/[a-f0-9]{64}/i.test(previewResponse)).toBe(false);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: true });
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): changing only the original explanation with a shared citation and a separate omission rejects in zero steering turns`,
+    async () => {
+      const conflicting = analysis(previewExplanationDraft);
+      const result = await runPreviewMixedMissingReview(conflicting, protocol, previewExplanationCall);
+      expectFailed(result, "Review candidate adjudication is incomplete or invalid", steered());
+      expect(result.snapshot.adjudication).toEqual({
+        overflow: false,
+        exact: false,
+        logical: false,
+        multiKey: true,
+        sameTitle: false,
+        missing: 1,
+        restoration: null,
+      });
+      expect(result.snapshot.adjudicationDetail).toEqual({ titleOnly: false, citationOnly: false, mixed: true });
+      expect(steeringSent(result)).toEqual([]);
+      const coordinator = expectPreviewAvailability(result);
+      const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+      expect(previewResponse).toContain("A2:1 conflict=mixed");
+      expect(previewResponse).toContain("title=[0]");
+      expect(previewResponse).toContain("citation=[0,1]");
+      expect(previewResponse).toContain("A2:2 omitted");
+      for (const forbidden of previewMixedMissingForbiddenText) expect(previewResponse).not.toContain(forbidden);
+      expect(previewResponse).not.toContain("add subtracts");
+      expect(/[a-f0-9]{64}/i.test(previewResponse)).toBe(false);
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: true });
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): restoring the original explanation leaves only the omitted candidate countercheck`,
+    async () => {
+      const restored = analysis(previewRestoredDraft);
+      const result = await runPreviewMixedMissingReview(restored, protocol, previewRestoredCall);
+      expectFailed(
+        result,
+        "Review candidate adjudication is incomplete or invalid",
+        steered({ adjudication: 1 }, "adjudication"),
+      );
+      expect(result.snapshot.adjudication).toEqual({
+        overflow: false,
+        exact: false,
+        logical: false,
+        multiKey: false,
+        sameTitle: false,
+        missing: 1,
+        restoration: null,
+      });
+      expect(Object.hasOwn(result.snapshot, "adjudicationDetail")).toBeFalse();
+      const coordinator = result.requests.filter((request) => !request.critic);
+      expect(coordinator.map((request) => request.toolResults.length)).toEqual([0, 1, 2, 3, 3]);
+      const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+      expect(previewResponse).toBe(
+        ["Review preview only; final validation required.", "A2:1 retained findingIndex=0", "A2:2 omitted"].join("\n"),
+      );
+      expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: false });
+      const messages = steeringSent(result);
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toContain(
+        "Consequential critic candidate(s) A2:2 were dismissed or downgraded without a completed independent countercheck.",
+      );
+      expect(messages[0]).toContain("Host ledger: A2:2 axes=A2 severity=P1 blocking=true ADD.");
+      expect(messages[0]).not.toContain("A2:1");
+    },
+    RUN_TIMEOUT,
+  );
+
+  test.concurrent(
+    `#442 preview (${protocol}): #35df-red identifies the explanation mismatch for draft position 0 without exposing text`,
+    async () => {
+      const conflicting = analysis(previewExplanationDraft);
+      const result = await runPreviewMixedMissingReview(conflicting, protocol, previewExplanationCall);
+      expectFailed(result, "Review candidate adjudication is incomplete or invalid", steered());
+      expect(result.snapshot.adjudication).toEqual({
+        overflow: false,
+        exact: false,
+        logical: false,
+        multiKey: true,
+        sameTitle: false,
+        missing: 1,
+        restoration: null,
+      });
+      expect(result.snapshot.adjudicationDetail).toEqual({ titleOnly: false, citationOnly: false, mixed: true });
+      const coordinator = expectPreviewAvailability(result);
+      const previewResponse = coordinator[3]!.toolResults.at(-1) ?? "";
+      expect(previewResponse).toContain("A2:2 omitted");
+      const conflictLine = previewResponse.split("\n").find((line) => line.startsWith("A2:1 conflict=mixed"));
+      expect(conflictLine).toBeDefined();
+      // Do not pin the appended syntax: require the field name and position 0
+      // in the mismatch information after removing the existing key positions.
+      const mismatch = conflictLine!.replace(/title=\[[^\]]*\]/, "").replace(/citation=\[[^\]]*\]/, "");
+      expect(mismatch).toContain("explanation");
+      expect(mismatch).toMatch(/(?:0[^\n]{0,48}explanation|explanation[^\n]{0,48}0)/);
+      for (const forbidden of previewMixedMissingForbiddenText) expect(previewResponse).not.toContain(forbidden);
       expect(previewResponse).not.toContain("add subtracts");
       expect(/[a-f0-9]{64}/i.test(previewResponse)).toBe(false);
       expectPreviewDiagnostics(result, { attempted: true, rejected: false, conflictReturned: true });

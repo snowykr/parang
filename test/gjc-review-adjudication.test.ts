@@ -751,6 +751,84 @@ test("#442 preview: an exact duplicate draft finding renders conflict=exact", ()
   expect(output === ["Review preview only; final validation required.", "A2:1 conflict=exact"].join("\n")).toBe(true);
 });
 
+test("#35df mixed preview: compares each key position and reports only differing field names without raw text, hashes or internal keys", () => {
+  const candidate = finding({
+    title: `Candidate ${secret}`,
+    explanation: `Explanation ${secret}`,
+    action: `Action ${secret}`,
+    evidence: { ...baseFinding.evidence, path: `src/${secret}.ts`, quote: `quote ${secret}` },
+    attribution: {
+      ...baseFinding.attribution,
+      trigger: `Trigger ${secret}`,
+      anchors: [{ ...baseFinding.attribution.anchors[0]!, path: `src/${secret}.ts`, quote: `quote ${secret}` }],
+    },
+  });
+  const explanationChanged = { ...candidate, explanation: `Changed explanation ${secret}` };
+  const distinct = finding({
+    title: `Other title ${secret}`,
+    explanation: `Other explanation ${secret}`,
+    action: `Other action ${secret}`,
+    severity: "P2",
+    blocking: false,
+    axes: ["A2", "A6"],
+    evidence: { ...candidate.evidence, revision: "base" },
+    attribution: { ...candidate.attribution, trigger: `Other trigger ${secret}` },
+  });
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission([candidate])));
+  const beforeLedger = ledger.candidateLedger();
+  const beforeStatus = ledger.status(analysis([candidate]));
+  const output = ledger.previewFindings(JSON.stringify([explanationChanged, distinct]));
+  expect(
+    output ===
+      [
+        "Review preview only; final validation required.",
+        "A2:1 conflict=mixed title=[0] citation=[0,1] diff=0:explanation;1:title,explanation,action,axes,severity,blocking,evidence,attribution",
+      ].join("\n"),
+  ).toBe(true);
+  for (const forbidden of [
+    candidate.title,
+    candidate.explanation,
+    candidate.action,
+    candidate.attribution.trigger,
+    candidate.evidence.path,
+    candidate.evidence.quote,
+    explanationChanged.explanation,
+    distinct.title,
+    distinct.explanation,
+    distinct.action,
+    distinct.attribution.trigger,
+    secret,
+  ])
+    expect(output.includes(forbidden)).toBe(false);
+  expect(/[a-f0-9]{64}/i.test(output)).toBe(false);
+  for (const internal of ["title:", "citation:", "rootIdentity", "ownership", "witness", "keys"])
+    expect(output.includes(internal)).toBe(false);
+  expect(ledger.status(analysis([candidate]))).toEqual(beforeStatus);
+  expect(ledger.candidateLedger()).toBe(beforeLedger);
+});
+
+test("#35df mixed preview: keeps the 4096-byte rejection bound while preserving key positions", () => {
+  const sharedTitle = "Shared mixed candidate title";
+  const candidates = Array.from({ length: 6 }, (_, index) =>
+    finding({
+      title: sharedTitle,
+      explanation: `Candidate explanation ${index}`,
+      action: `Candidate action ${index}`,
+    }),
+  );
+  const drafts = Array.from({ length: 30 }, (_, index) =>
+    finding({
+      title: index === 0 ? sharedTitle : `Draft title ${index}`,
+      explanation: `Draft explanation ${index}`,
+      action: `Draft action ${index}`,
+    }),
+  );
+  const ledger = new ReviewAdjudicationLedger();
+  ledger.recordCandidates("A2", ledger.captureSubmission(submission(candidates)));
+  expect(ledger.previewFindings(JSON.stringify(drafts))).toBe("Review preview unavailable.");
+});
+
 test("#442 preview: more than 30 draft findings are rejected without leaking text or state", () => {
   const ledger = new ReviewAdjudicationLedger();
   ledger.recordCandidates("A2", ledger.captureSubmission(submission([finding()])));

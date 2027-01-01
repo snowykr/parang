@@ -215,7 +215,7 @@ Use only actual pinned source; never paste model-supplied diff text, and never u
 const expectedReviewPreviewPolicy = {
   name: "review_preview",
   description:
-    "Read-only diagnostic for the coordinator after the initial critic cohort. Before your first submission, check the actual v2 draft findings array through the single argument findingsJson, the JSON string of that array. When a conflict is reported, compare it against the original critic submissions; do not delete findings arbitrarily or fit them to the ledger. When a conflict is unresolved, report only the unresolved key's 0-based draft position and its current owner; treat key positions as diagnostic locations, not findings or proof. If a conflict is reported, compare the affected candidates with their original submissions and recheck the entire revised draft within the call limit. This preview is a diagnostic only, not a final judgment: final validation is still required, and it grants no approval, omission, restoration or equivalence authority. At most 2 calls per session and 4096 bytes.",
+    "Read-only diagnostic for the coordinator after the initial critic cohort. Before your first submission, check the actual v2 draft findings array through the single argument findingsJson, the JSON string of that array. When a conflict is reported, compare it against the original critic submissions; do not delete findings arbitrarily or fit them to the ledger. When a conflict is unresolved, report only the unresolved key's 0-based draft position and its current owner; treat key positions as diagnostic locations, not findings or proof. On a mixed conflict, each listed 0-based draft position is compared with the original candidate and only differing comparable field names (title, explanation, action, axes, severity, blocking, evidence, attribution) are reported; no raw text, hashes or internal keys are exposed. Compare those fields with the original critic submissions, restore fields changed accidentally, preserve distinct independent root causes and do not force edits just to fit the ledger. If a conflict is reported, compare the affected candidates with their original submissions and recheck the entire revised draft within the call limit. This preview is a diagnostic only, not a final judgment: final validation is still required, and it grants no approval, omission, restoration or equivalence authority. At most 2 calls per session and 4096 bytes.",
   limit: 2,
   maxBytes: 4096,
   positionBase: 0,
@@ -243,6 +243,8 @@ test("#442 preview binds every review preview field and key-position guidance in
   expect(binding).toHaveProperty("reviewPreviewPolicy", expectedReviewPreviewPolicy);
   expect(binding.reviewPreviewPolicy.name).toBe("review_preview");
   expect(binding.reviewPreviewPolicy.limit).toBe(2);
+  expect(binding.reviewPreviewPolicy.description).toContain("only differing comparable field names");
+  expect(binding.reviewPreviewPolicy.description).toContain("do not force edits just to fit the ledger");
   expect(GJC_REVIEW_EXECUTION_POLICY.toolNames).not.toContain(expectedReviewPreviewPolicy.name);
   expect(gjcReviewPolicyDigest()).toBe(sha256Hex(canonicalizeJson(binding)));
   for (const field of ["name", "description", "limit", "maxBytes", "positionBase"] as const) {
@@ -1148,6 +1150,7 @@ test("#442 restore plan", () => {
     expect(instructions).toContain(
       "When carrying a candidate into the coordinator's initial result, preserve ledger identity: copy title, explanation, action and citation site exactly.",
     );
+    expect(instructions).toContain("Preserve the first candidate's complete attribution witness unchanged.");
   }
 });
 
@@ -1266,6 +1269,10 @@ test("requires actual lifecycle and downstream evidence while preserving immutab
   expect(GJC_REVIEW_PROMPT).toContain("No unknown keys are permitted at any level");
   expect(GJC_REVIEW_PROMPT).toContain("host independently verifies quotes against the admitted immutable revision");
   expect(GJC_REVIEW_PROMPT).toContain("invented or stale citations fail closed");
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "Mixed-conflict previews report only differing comparable field names, not values",
+  );
+  expect(GJC_REVIEW_PROMPT).toContain("0-based draft positions distinct from 1-based candidate keys");
   expect(GJC_REVIEW_PROMPT).toContain("No host-owned IDs, publication events, body, marker, digest or provenance");
   expect(GJC_REVIEW_CRITIC).toContain("host renderer and deterministic publisher own the consolidated review");
 });
@@ -1830,6 +1837,28 @@ test("falls back to unknown for partial, stdout-only and model-like failure outp
       stderr: "",
     });
     expect((stdoutOnly.error as GjcReviewSessionExitError).failureKind).toBe("unknown");
+  });
+});
+
+test("#35df classifies only the exact fixed unapplied-restoration failure as review_adjudication_error", async () => {
+  await withCheckout(async (cwd) => {
+    // Contract: only the exact fixed line emitted when a confirmed restoration was
+    // not applied maps to review_adjudication_error. The current turn-suffixed
+    // repair line is shared with ordinary baseline changes and must stay unknown.
+    const unapplied = "error: Review analysis repair did not apply the confirmed restoration";
+    const { error } = await failedSessionJournal(cwd, { stdout: "", stderr: `${unapplied}\n` });
+    expect(error).toBeInstanceOf(GjcReviewSessionExitError);
+    expect((error as GjcReviewSessionExitError).failureKind).toBe("review_adjudication_error");
+
+    for (const line of [
+      "error: Review analysis repair changed its findings or verdict after 1 steering turns",
+      "error: Review analysis repair changed its findings or verdict after 2 steering turns",
+      `${unapplied} extra`,
+    ]) {
+      const baseline = await failedSessionJournal(cwd, { stdout: "", stderr: `${line}\n` });
+      expect(baseline.error).toBeInstanceOf(GjcReviewSessionExitError);
+      expect((baseline.error as GjcReviewSessionExitError).failureKind).toBe("unknown");
+    }
   });
 });
 

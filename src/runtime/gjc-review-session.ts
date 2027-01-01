@@ -232,6 +232,9 @@ const REVIEW_EXECUTION_FAILURE_MESSAGES = [
 
 const GJC_REVIEW_FAILURE_LINES: ReadonlyMap<string, GjcReviewFailureKind> = new Map<string, GjcReviewFailureKind>([
   [`${ReviewAdjudicationError.name}: ${REVIEW_ADJUDICATION_ERROR}`, "review_adjudication_error"],
+  // Separate fixed row emitted only on an actual unapplied restoration failure;
+  // the generic turn-suffixed repair line stays unknown.
+  ["error: Review analysis repair did not apply the confirmed restoration", "review_adjudication_error"],
   [`error: ${REVIEW_CRITIC_EVIDENCE_ERROR}`, "review_critic_evidence_error"],
   ...ATTRIBUTION_GATE_FAILURE_MESSAGES.map((message): readonly [string, GjcReviewFailureKind] => [
     `${AttributionGateError.name}: ${message}`,
