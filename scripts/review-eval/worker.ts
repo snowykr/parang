@@ -1840,13 +1840,21 @@ async function executeReview(
     }
     if (dependencies.signal?.aborted) return fail("cancelled", "aborted", "Evaluation review was cancelled", counters);
     const failure = normalizeFailure(error);
+    // A session that could not name its failure kind is the existing adjudication
+    // failure only when finalized bounded diagnostics prove an unapplied restoration.
+    const failureKind =
+      failure.errorCode === "session_failed" &&
+      failure.failureKind === "unknown" &&
+      diagnostics.adjudication?.restoration === "unapplied"
+        ? "review_adjudication_error"
+        : failure.failureKind;
     const status: RunStatus =
       failure.errorCode === "timeout" || failure.errorCode === "deadline_exceeded"
         ? "timeout"
         : failure.errorCode === "aborted"
           ? "cancelled"
           : "failed";
-    return fail(status, failure.errorCode, failure.message, counters, failure.failureKind);
+    return fail(status, failure.errorCode, failure.message, counters, failureKind);
   }
 }
 

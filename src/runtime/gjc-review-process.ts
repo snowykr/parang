@@ -211,6 +211,11 @@ function consequentialFinding(finding: NativeReviewAnalysis["findings"][number])
   return finding.blocking || finding.severity === "P0" || finding.severity === "P1";
 }
 
+// Classification line emitted only when a confirmed restoration was not applied;
+// gjc-review-session.ts maps this exact line to the existing adjudication kind.
+const UNAPPLIED_RESTORATION_ERROR = "Review analysis repair did not apply the confirmed restoration";
+const unappliedRestorationErrors = new WeakSet<Error>();
+
 function unappliedDetail(mismatches: readonly ReviewRestorationMismatch[]): ReviewAdjudicationDetail | undefined {
   if (!mismatches.length) return undefined;
   const reasons = new Set(mismatches.map(({ reason }) => reason));
@@ -1325,7 +1330,6 @@ export async function runReviewProcess(
       const changedBaseline =
         baseline !== undefined && !sameSubstance(baseline, substance) ? baseline : invalidRestoration;
       if (changedBaseline !== undefined) {
-        const fail = failWith("Review analysis repair changed its findings or verdict");
         let mismatches: readonly ReviewRestorationMismatch[] | undefined;
         const restorationMismatches = () => {
           if (!pendingRestoration || !confirmedKeys?.length) return [];
@@ -1343,7 +1347,11 @@ export async function runReviewProcess(
             restorationFailureReceipt(failedRestoration ?? "baseline"),
             failedRestoration === "unapplied" ? unappliedDetail(restorationMismatches()) : undefined,
           );
-          return fail();
+          const failure = new Error(
+            `Review analysis repair changed its findings or verdict after ${steering.turns} steering turns`,
+          );
+          if (failedRestoration === "unapplied") unappliedRestorationErrors.add(failure);
+          throw failure;
         };
         // One request to restore; a second change fails.
         if (steering.byReason.substance > 0) {
@@ -1697,6 +1705,13 @@ export async function reviewProcessMain(options: ReviewProcessOptions = {}): Pro
     // coordinator's last await timeout after the result was handed off.
     process.exit(0);
   } catch (error) {
+    // Keep the existing generic error line and emit the classification line as a
+    // separate fixed row only for an actual unapplied restoration failure.
+    if (error instanceof Error && unappliedRestorationErrors.has(error)) {
+      await new Promise<void>((resolve) =>
+        process.stderr.write(`error: ${UNAPPLIED_RESTORATION_ERROR}\n`, () => resolve()),
+      );
+    }
     if (error instanceof ReviewCriticEvidenceError || error instanceof ReviewAdjudicationError) {
       const line =
         error instanceof ReviewAdjudicationError

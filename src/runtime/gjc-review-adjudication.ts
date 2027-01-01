@@ -190,6 +190,36 @@ export interface ReviewCandidateReport {
   readonly axes: readonly string[];
 }
 
+type CandidateDiffFieldName =
+  | "title"
+  | "explanation"
+  | "action"
+  | "axes"
+  | "severity"
+  | "blocking"
+  | "evidence"
+  | "attribution";
+
+const CANDIDATE_DIFF_FIELD_ORDER: readonly CandidateDiffFieldName[] = [
+  "title",
+  "explanation",
+  "action",
+  "axes",
+  "severity",
+  "blocking",
+  "evidence",
+  "attribution",
+];
+
+/** Hashed comparable draft/candidate fields; raw text is never retained or rendered. */
+interface CandidateContentFields {
+  readonly title: string;
+  readonly explanation: string;
+  readonly action: string;
+  readonly evidence: string;
+  readonly attribution: string;
+}
+
 interface MutableCandidate {
   readonly candidate: string;
   readonly rootIdentity: string;
@@ -209,6 +239,7 @@ interface MutableCandidate {
   severity?: Severity;
   blocking: boolean;
   readonly axes: Set<string>;
+  candidateFields: CandidateContentFields | undefined;
 }
 
 interface MutableFinding {
@@ -223,6 +254,7 @@ interface MutableFinding {
   readonly keys: Set<string>;
   readonly severity?: Severity;
   readonly blocking: boolean;
+  readonly fields: CandidateContentFields | undefined;
 }
 
 interface RequestTaskBase {
@@ -410,6 +442,72 @@ function findingKeys(value: unknown): Set<string> {
     if (path && quote) keys.add(hashTuple("citation", [path, quote]));
   }
   return keys;
+}
+
+function candidateContentFields(value: unknown): CandidateContentFields | undefined {
+  const item = record(value);
+  if (!item) return undefined;
+  const text = (key: "title" | "explanation" | "action"): string =>
+    typeof item[key] === "string" ? (item[key] as string) : "";
+  const evidence = record(item.evidence);
+  const evidenceValue = evidence
+    ? [
+        typeof evidence.revision === "string" ? evidence.revision : "",
+        typeof evidence.path === "string" ? stripLeadingDotSlashes(evidence.path) : "",
+        Number.isSafeInteger(evidence.startLine) ? (evidence.startLine as number) : -1,
+        Number.isSafeInteger(evidence.endLine) ? (evidence.endLine as number) : -1,
+        typeof evidence.quote === "string" ? evidence.quote : "",
+      ]
+    : null;
+  const attribution = record(item.attribution);
+  const anchorValue = (entry: unknown): unknown => {
+    const anchor = record(entry);
+    return anchor
+      ? [
+          typeof anchor.revision === "string" ? anchor.revision : "",
+          typeof anchor.path === "string" ? stripLeadingDotSlashes(anchor.path) : "",
+          Number.isSafeInteger(anchor.startLine) ? (anchor.startLine as number) : -1,
+          Number.isSafeInteger(anchor.endLine) ? (anchor.endLine as number) : -1,
+          typeof anchor.quote === "string" ? anchor.quote : "",
+        ]
+      : null;
+  };
+  const attributionValue = attribution
+    ? [
+        typeof attribution.trigger === "string" ? attribution.trigger : "",
+        typeof attribution.before === "string" ? attribution.before : "",
+        typeof attribution.after === "string" ? attribution.after : "",
+        typeof attribution.causalPath === "string" ? attribution.causalPath : "",
+        Array.isArray(attribution.anchors) ? attribution.anchors.map(anchorValue) : null,
+      ]
+    : null;
+  return {
+    title: hashTuple("field-title", [text("title")]),
+    explanation: hashTuple("field-explanation", [text("explanation")]),
+    action: hashTuple("field-action", [text("action")]),
+    evidence: hashTuple("field-evidence", [JSON.stringify(evidenceValue) ?? ""]),
+    attribution: hashTuple("field-attribution", [JSON.stringify(attributionValue) ?? ""]),
+  };
+}
+
+function candidateFieldDifferences(
+  candidate: MutableCandidate,
+  finding: MutableFinding,
+): readonly CandidateDiffFieldName[] {
+  const candidateFields = candidate.candidateFields;
+  const findingFields = finding.fields;
+  if (candidateFields === undefined || findingFields === undefined) return [];
+  const differing = new Set<CandidateDiffFieldName>();
+  if (candidateFields.title !== findingFields.title) differing.add("title");
+  if (candidateFields.explanation !== findingFields.explanation) differing.add("explanation");
+  if (candidateFields.action !== findingFields.action) differing.add("action");
+  if (candidateFields.evidence !== findingFields.evidence) differing.add("evidence");
+  if (candidateFields.attribution !== findingFields.attribution) differing.add("attribution");
+  if (candidate.axes.size !== finding.axes.size || [...candidate.axes].some((axis) => !finding.axes.has(axis)))
+    differing.add("axes");
+  if (candidate.severity !== finding.severity) differing.add("severity");
+  if (candidate.blocking !== finding.blocking) differing.add("blocking");
+  return CANDIDATE_DIFF_FIELD_ORDER.filter((field) => differing.has(field));
 }
 
 function parseSeverity(value: unknown): Severity | undefined {
@@ -1449,7 +1547,8 @@ export class ReviewAdjudicationLedger {
     for (const report of reports) {
       const source = reportSource.get(report);
       const assignment = source === undefined ? undefined : countercheckAssignment(axis, report.ordinal, source);
-      const target = this.addCandidate(axis, report);
+      const fields = source === undefined ? undefined : candidateContentFields(source);
+      const target = this.addCandidate(axis, report, fields);
       if (target === undefined || assignment === undefined) continue;
       if (state.countercheckAssignments.has(target.candidate)) continue;
       state.countercheckAssignments.set(target.candidate, assignment);
@@ -1479,7 +1578,11 @@ export class ReviewAdjudicationLedger {
     return this.ambiguousOwnershipRoots.has(root);
   }
 
-  private addCandidate(axis: string, report: ReviewCandidateReport): MutableCandidate | undefined {
+  private addCandidate(
+    axis: string,
+    report: ReviewCandidateReport,
+    fields?: CandidateContentFields,
+  ): MutableCandidate | undefined {
     const candidate = `${axis}:${report.ordinal}`;
     const originKey = `${axis}:${report.ordinal - 1}`;
     const keys = new Set(report.keys);
@@ -1496,6 +1599,7 @@ export class ReviewAdjudicationLedger {
       existing.sources.add(axis);
       existing.originKeys.add(originKey);
       if (ambiguous) existing.ownershipAmbiguous = true;
+      if (existing.candidateFields === undefined) existing.candidateFields = fields;
       return existing;
     };
     const sameId = this.candidates.find((item) => item.candidate === candidate);
@@ -1531,6 +1635,7 @@ export class ReviewAdjudicationLedger {
       ...(report.severity === undefined ? {} : { severity: report.severity }),
       blocking: report.blocking,
       axes: new Set(report.axes),
+      candidateFields: fields,
     };
     this.candidates.push(added);
     return added;
@@ -1730,6 +1835,7 @@ export class ReviewAdjudicationLedger {
         keys: findingKeys(item),
         ...(severity === undefined ? {} : { severity }),
         blocking: item?.blocking === true,
+        fields: candidateContentFields(item),
       };
     });
   }
@@ -1894,8 +2000,18 @@ export class ReviewAdjudicationLedger {
             }
             return indexes;
           };
+          const titlePositions = positions("title:");
+          const citationPositions = positions("citation:");
+          const comparedPositions = [...new Set([...titlePositions, ...citationPositions])].sort((a, b) => a - b);
+          const differences: string[] = [];
+          for (const findingIndex of comparedPositions) {
+            const finding = findings[findingIndex];
+            if (finding === undefined) continue;
+            const differing = candidateFieldDifferences(candidate, finding);
+            if (differing.length > 0) differences.push(`${findingIndex}:${differing.join(",")}`);
+          }
           lines.push(
-            `${candidate.candidate} conflict=mixed title=[${positions("title:").join(",")}] citation=[${positions("citation:").join(",")}]`,
+            `${candidate.candidate} conflict=mixed title=[${titlePositions.join(",")}] citation=[${citationPositions.join(",")}]${differences.length > 0 ? ` diff=${differences.join(";")}` : ""}`,
           );
         } else {
           lines.push(`${candidate.candidate} conflict=${reason}`);
